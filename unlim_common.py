@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS unlim_files (
     storage_host TEXT,
     preview_path TEXT,
     file_time REAL,
-    dated REAL
+    dated REAL,
+    trashed_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_unlim_status ON unlim_files(status);
 CREATE TABLE IF NOT EXISTS unlim_clusters (
@@ -755,7 +756,8 @@ def ensure_unlim_schema(db_path: str | None = None) -> None:
                 _add_column(c, "ALTER TABLE unlim_files ADD COLUMN preview_path TEXT")
             # file_time — дата для копии (съёмки или загрузки, секунды эпохи); dated — с какой
             # file_time уже сверили дату скачанной копии (file_dates)
-            for col in ("file_time", "dated"):
+            # trashed_at — когда чистка (unlim_clean.py) убрала скачанный файл в Корзину Яндекса
+            for col in ("file_time", "dated", "trashed_at"):
                 if cols and col not in cols:
                     _add_column(c, f"ALTER TABLE unlim_files ADD COLUMN {col} REAL")
             if {"status", "attempts", "assigned_at"}.issubset(cols):
@@ -872,7 +874,8 @@ def requeue_verify_problems(db_path: str | None = None, kinds: tuple[str, ...] =
     имя, и по одному пути бывают записаны несколько файлов (verify._not_owners): если хоть один из них
     проверка не назвала пропавшим, файл может быть его — не трогаем, а новая копия ляжет рядом под
     свободным именем. Копия, которую переложить не вышло, остаётся в итоге проверки и в очередь
-    не возвращается.
+    не возвращается. Файл, чей оригинал чистка убрала в Корзину Яндекса (trashed_at), тоже
+    остаётся в итоге: воркер получил бы 404, а вернуть его можно только из Корзины веб-версии.
     """
     db_path = db_path or UNLIM_DB_FILE
     if not os.path.exists(db_path):
@@ -884,7 +887,9 @@ def requeue_verify_problems(db_path: str | None = None, kinds: tuple[str, ...] =
             return 0, 0, 0
         rows = c.execute(
             "SELECT p.file_id, p.kind, f.local_path FROM unlim_verify_problems p "
-            "JOIN unlim_files f ON f.file_id = p.file_id WHERE f.status='downloaded'").fetchall()
+            "JOIN unlim_files f ON f.file_id = p.file_id WHERE f.status='downloaded'"
+            # Оригинал убран чисткой в Корзину: качать нечего, пока его не вернут оттуда
+            " AND f.trashed_at IS NULL").fetchall()
         lost = {fid for fid, kind, _local in rows if kind == "missing"}
         # Сколько записей, чей файл может лежать по этому пути
         holders = Counter(path_key(local) for fid, local in c.execute(

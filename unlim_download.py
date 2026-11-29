@@ -179,7 +179,9 @@ def save_listed_files(items: list[dict]) -> int:
                 "status = CASE WHEN status = 'downloaded' AND ? IS NOT NULL AND md5 IS NOT NULL "
                 "AND md5 <> ? THEN 'pending' ELSE status END, "
                 "size = COALESCE(NULLIF(?, 0), size), md5 = COALESCE(?, md5), "
-                "mime = COALESCE(mime, ?), file_time = COALESCE(?, file_time) WHERE file_id IN (?, ?)",
+                "mime = COALESCE(mime, ?), file_time = COALESCE(?, file_time), "
+                # Файл снова в Безлимите (вернули из Корзины) — отметка чистки устарела
+                "trashed_at = NULL WHERE file_id IN (?, ?)",
                 (md5, md5, size, md5, mime, when, path, alt),
             ).rowcount
             if known:

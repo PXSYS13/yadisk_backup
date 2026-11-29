@@ -50,6 +50,7 @@ def task_kind(cmd: list[str]) -> str:
     return {
         "unlim_download.py": "unlim_collect",
         "unlim_worker.py": "unlim_worker",
+        "unlim_clean.py": "unlim_clean",
         "organize.py": "organize",
         "public_download.py": "links",
     }.get(script, script.removesuffix(".py") or "other")

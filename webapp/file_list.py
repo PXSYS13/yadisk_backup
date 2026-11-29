@@ -271,10 +271,11 @@ def _select_columns(source: str, cols: set[str], id_col: str) -> str:
     local_expr = "f.local_path AS local_path" if "local_path" in cols else "NULL AS local_path"
     dl_expr = "f.downloaded_at AS downloaded_at" if "downloaded_at" in cols else "NULL AS downloaded_at"
     prev_expr = "f.preview_path AS preview_path" if "preview_path" in cols else "NULL AS preview_path"
+    trash_expr = "f.trashed_at AS trashed_at" if "trashed_at" in cols else "NULL AS trashed_at"
     link_expr = ", f.link_id AS link_id, l.name AS link_name" if source == "links" else ""
     return (
         f"f.rowid AS _rid, f.{id_col} AS raw_path, {name_expr}, COALESCE(f.size, 0) AS size, "
-        f"f.status AS status, f.error AS error, {local_expr}, {dl_expr}, {prev_expr}{link_expr}"
+        f"f.status AS status, f.error AS error, {local_expr}, {dl_expr}, {prev_expr}, {trash_expr}{link_expr}"
     )
 
 
@@ -295,6 +296,8 @@ def _format_row(source: str, r: sqlite3.Row) -> dict:
         "downloaded_at": utc_ts(r["downloaded_at"]) if r["downloaded_at"] else None,
         "downloaded_at_raw": r["downloaded_at"] or "",
         "preview": bool(r["preview_path"]) and state != "downloaded",
+        # Чистка Безлимита убрала оригинал в Корзину Яндекса: копия на компьютере осталась
+        "trashed": r["trashed_at"] is not None,
     }
     if source == "links":
         item["link_id"] = r["link_id"]

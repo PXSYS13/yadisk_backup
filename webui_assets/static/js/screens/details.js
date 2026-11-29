@@ -308,6 +308,11 @@
   };
   const NOT_DONE_SUBS = ['not_downloaded', 'queued', 'deferred', 'failed'];
   const files = { status: 'not_downloaded', q: '', folder: '', sort: 'default', page: 1, limit: 100, data: null, at: 0, seq: 0 };
+  // Чистка Безлимита: отмеченные файлы (path из списка) живут, пока открыт этот экран, и не
+  // сбрасываются при листании; clean — счётчики /api/unlim/clean и почему кнопки сейчас выключены
+  const picked = new Set();
+  const clean = { data: null, at: 0, why: '', seen: null };
+  const canPick = () => source === 'unlim' && files.status === 'downloaded';
   let searchTimer = null;
 
   function filesParams(extra = {}) {
@@ -412,20 +417,27 @@
         return new Date(ts * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
       } catch (e) { return fmt.hhmm(ts); }
     };
+    const pick = canPick();
     const rows = items.map((x) => {
-      const [cls, label] = FILE_BADGE[x.state] || ['', x.state_label || x.state];
-      const detail = x.state === 'downloaded'
-        ? (x.downloaded_at ? fmtWhen(x.downloaded_at) : 'уже в папке')
-        : (x.reason || (x.state === 'queued' ? 'ждёт своей очереди' : ''));
+      const [cls, label] = x.trashed ? ['', 'в Корзине Яндекса'] : FILE_BADGE[x.state] || ['', x.state_label || x.state];
+      const detail = x.trashed ? 'копия на компьютере, оригинал в Корзине Яндекса'
+        : x.state === 'downloaded'
+          ? (x.downloaded_at ? fmtWhen(x.downloaded_at) : 'уже в папке')
+          : (x.reason || (x.state === 'queued' ? 'ждёт своей очереди' : ''));
       const dirLine = x.dir && x.dir !== '/' ? `<div class="file-path">${esc(x.dir)}</div>` : '';
-      return `<tr><td class="name">${esc(x.name)}${x.preview ? ' <span class="badge">есть превью</span>' : ''}${dirLine}</td>` +
+      const box = !pick ? '' : `<td class="pick">${x.trashed ? '' : `<input type="checkbox" data-action="clean-pick" ` +
+        `data-path="${esc(x.path)}" aria-label="Выбрать ${esc(x.name)}"${picked.has(x.path) ? ' checked' : ''}>`}</td>`;
+      return `<tr>${box}<td class="name">${esc(x.name)}${x.preview ? ' <span class="badge">есть превью</span>' : ''}${dirLine}</td>` +
         `<td>${x.size ? fmt.bytes(x.size) : '—'}</td>` +
         `<td><span class="badge ${cls}">${esc(label)}</span></td>` +
         `<td class="small muted">${esc(detail)}</td></tr>`;
     }).join('');
     const prevScroll = bodyBox.querySelector ? bodyBox.querySelector('.scroll') : null;
     const savedScrollTop = prevScroll ? prevScroll.scrollTop : 0;
-    App.html(bodyBox, `<div class="scroll"><table class="list"><thead><tr><th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th></tr></thead>` +
+    const free = items.filter((x) => !x.trashed);
+    const pageBox = !pick ? '' : `<th class="pick">${free.length ? `<input type="checkbox" data-action="clean-pick-page" ` +
+      `aria-label="Выбрать все на этой странице"${free.every((x) => picked.has(x.path)) ? ' checked' : ''}>` : ''}</th>`;
+    App.html(bodyBox, `<div class="scroll"><table class="list"><thead><tr>${pageBox}<th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th></tr></thead>` +
       `<tbody>${rows}</tbody></table></div>`);
     if (savedScrollTop) {
       const nextScroll = bodyBox.querySelector ? bodyBox.querySelector('.scroll') : null;
@@ -442,6 +454,111 @@
         `<button type="button" class="small" data-action="files-page" data-page="${d.page + 1}"${d.page >= d.pages ? ' disabled' : ''}>Далее</button></div>`
       : `<span class="tiny">Всего: ${fmt.files(total)}</span>`;
     App.html(pagerBox, pager);
+    paintCleanBar();
+  }
+
+  // ── Чистка Безлимита: скачанное — в Корзину Яндекса (unlim_clean.py в слоте unlim_collect) ──
+  const CLEAN_SKIPPED = [
+    ['missing', 'нет на компьютере'],
+    ['size', 'на компьютере другой размер, чем у Яндекса'],
+    ['problem', 'проверка нашла проблему, или на их месте лежит другой файл'],
+    ['not_downloaded', 'ещё не скачаны'],
+    ['trashed', 'уже в Корзине'],
+    ['unknown', 'их больше нет в списке Безлимита'],
+    ['gone', 'их уже не было на Безлимите — отмечены как убранные'],
+  ];
+
+  async function loadClean() {
+    if (source !== 'unlim') return;
+    clean.at = Date.now();
+    const res = await App.api.get('/api/unlim/clean');
+    if (source !== 'unlim') return;
+    clean.data = res && res.ok && res.data && res.data.ok !== false ? res.data : null;
+    App.render();
+  }
+
+  function paintCleanBar() {
+    const box = byId('det-clean-bar');
+    if (!box) return;
+    box.classList.toggle('hidden', !canPick());
+    if (!canPick()) return;
+    const off = clean.why ? ' disabled' : '';
+    App.html(box, picked.size
+      ? `<span class="small"><b>Выбрано: ${fmt.files(picked.size)}</b></span>
+        <button class="danger" data-action="clean-start" data-mode="picked"${off}>${App.icon('trash')}Убрать выбранные в Корзину</button>
+        <button class="small ghost" data-action="clean-pick-none">Снять выбор</button>${clean.why ? `<span class="tiny">${esc(clean.why)}</span>` : ''}`
+      : '<span class="tiny">Отметьте файлы, оригиналы которых больше не нужны на Безлимите, — их можно убрать в Корзину Яндекса.</span>');
+  }
+
+  function cleanResult(sum, task) {
+    const head = sum.trashed ? `В Корзине Яндекса: ${fmt.files(sum.trashed)} (${fmt.bytes(sum.trashed_bytes)})` : 'Ничего не убрано в Корзину';
+    const parts = [`<p class="verify-head ${sum.failed ? 'err' : 'ok'}">${App.icon(sum.failed ? 'alert' : 'check')}<span>${esc(head)}</span></p>`];
+    const skipped = CLEAN_SKIPPED.filter(([k]) => (sum.skipped || {})[k])
+      .map(([k, why]) => `<li>${esc(fmt.files(sum.skipped[k]))} — ${esc(why)}</li>`).join('');
+    if (skipped) parts.push(`<p class="small muted">Не тронуты, потому что:</p><ul class="reasons">${skipped}</ul>`);
+    if (sum.failed) {
+      const ex = (sum.failed_examples || []).map((x) => `<tr><td class="name">${esc(x.name)}</td><td class="small muted">${esc(x.error)}</td></tr>`).join('');
+      parts.push(`<p class="safety-note">${App.icon('alert')}<span>Яндекс не убрал ${esc(fmt.files(sum.failed))} — они остались на Безлимите. Попробуйте ещё раз позже.</span></p>` +
+        (ex ? `<details class="verify-list"><summary>Какие это файлы</summary><div class="body"><div class="scroll"><table class="list"><tbody>${ex}</tbody></table></div></div></details>` : ''));
+    }
+    if (task.finished_at) parts.push(`<p class="tiny verify-when">Чистка закончилась в ${esc(fmt.hhmm(task.finished_at))}.</p>`);
+    return parts.join('');
+  }
+
+  function paintClean(s) {
+    const card = byId('det-clean-card');
+    if (!card) return;
+    card.classList.toggle('hidden', source !== 'unlim');
+    if (source !== 'unlim') return;
+    const t = (s.tasks || {}).unlim_collect;
+    const task = t && t.kind === 'unlim_clean' ? t : null;
+    const lines = (task && task.log_tail) || [];
+    clean.why = s.pipeline && s.pipeline.running ? 'Можно, когда скачивание остановлено или закончено'
+      : t && !task && t.running ? (t.kind === 'unlim_verify' ? 'Сейчас идёт проверка скачанных файлов' : 'Сейчас собирается список файлов — можно после')
+        : task && task.running ? 'Чистка уже идёт' : '';
+    // Чистка закончилась — обновить счётчики и отметки «в Корзине» в списке
+    const seen = task && !task.running ? String(task.finished_at) : null;
+    if (seen && seen !== clean.seen) {
+      if (clean.seen !== null) { loadClean(); loadFiles(); }
+      clean.seen = seen;
+    }
+    const d = clean.data || {};
+    const off = clean.why ? ' disabled' : '';
+    let main = '';
+    let actions = '';
+    if (task && task.running) {
+      const p = lastJson(lines, 'clean_progress | ');
+      const text = p ? `Убираю в Корзину: ${fmt.num(p.done)} из ${fmt.files(p.total)}` : 'Проверяю, что файлы лежат на компьютере…';
+      const pct = p ? fmt.pct(p.done, p.total) : 0;
+      main = `<div class="activity live">${App.icon('activity')}<span>${esc(text)}</span></div>
+        <div class="bar verify-bar" role="img" aria-label="${esc(text)}"><span class="done" style="width:${pct.toFixed(2)}%"></span></div>`;
+      actions = `<button data-action="clean-stop">${App.icon('stop')}Остановить</button>`;
+    } else {
+      const sum = task ? lastJson(lines, 'clean_summary | ') : null;
+      // Код 1 — часть файлов Яндекс не убрал, это скажет итог; остальное — чистка прервалась
+      const code = task && !task.was_stopped ? task.exit_code : 0;
+      const warn = !code || (code === 1 && sum) ? ''
+        : code === 2 ? 'Нужен новый вход в Безлимит: обновите доступ в «Настройках» и запустите чистку снова.'
+          : code === 3 ? 'Яндекс не ответил или отказал. Уже убранное отмечено в списке, остальное можно убрать позже.'
+            : `Чистка прервалась (код ${code}). Уже убранное отмечено в списке, остальное можно убрать позже.`;
+      if (warn) main = `<p class="safety-note">${App.icon('alert')}<span>${esc(warn)}</span></p>`;
+      if (sum && (!warn || sum.trashed || sum.failed)) main += cleanResult(sum, task);
+      main += `<p class="small muted">Программа уберёт в Корзину Яндекса оригиналы файлов, которые уже скачаны на компьютер, и
+        освободит место на Безлимите. Копии на компьютере останутся. Нескачанные файлы программа не трогает. Перед этим она
+        ещё раз проверит, что каждый файл лежит в папке и совпадает по размеру с Яндексом. Из Корзины файлы можно вернуть
+        в веб-версии Диска, пока Корзина не очищена.</p>`;
+      if (d.trashed) {
+        main += `<p class="tiny">Уже в Корзине: ${esc(fmt.files(d.trashed))} (${fmt.bytes(d.trashed_bytes)}). Вернуть их можно
+          в <a href="https://disk.yandex.ru/client/trash" target="_blank" rel="noopener">Корзине Диска</a>.</p>`;
+      }
+      actions = (d.ready ? `<button class="danger" data-action="clean-start" data-mode="all" data-count="${d.ready}" data-bytes="${d.ready_bytes}"${off}>` +
+        `${App.icon('trash')}Убрать в Корзину всё скачанное (${fmt.num(d.ready)} · ${fmt.bytes(d.ready_bytes)})</button>` : '') +
+        `<button data-action="clean-choose">${App.icon('list')}Выбрать файлы</button>`;
+      if (clean.why && d.ready) actions += `<span class="tiny">${esc(clean.why)}</span>`;
+    }
+    App.html(byId('det-clean'), main);
+    App.html(byId('det-clean-actions'), actions);
+    paintCleanBar();
   }
 
   function scrollToFiles() {
@@ -490,7 +607,11 @@
               <a class="btn small ghost" id="det-export-txt" href="#">${App.icon('file')}TXT</a>
             </div>
             <div id="det-files-body"></div>
-            <div class="pager" id="det-files-pager"></div></div>
+            <div class="pager" id="det-files-pager"></div>
+            <div class="row clean-bar hidden" id="det-clean-bar"></div></div>
+          <div class="card hidden" id="det-clean-card">${head('trash', 'err', 'Чистка Безлимита',
+            'Скачанные файлы — в Корзину Яндекса: выбранные или все сразу')}
+            <div id="det-clean"></div><div class="row verify-actions" id="det-clean-actions"></div></div>
           <div class="card">${head('alert', 'wait', 'Что не скачалось и почему', 'Файлы, которые ждут Яндекса, программа повторяет сама')}<div id="det-problems"></div></div>
           <div class="card">${head('check', 'ok', 'Последние скачанные', 'Эти файлы уже лежат в вашей папке')}<div id="det-recent"></div></div>
           <div class="card" id="det-verify-card">${head('shield-check', 'info', 'Проверка скачанных файлов',
@@ -527,6 +648,9 @@
       searchTimer = null;
       source = params.source === 'unlim' ? 'unlim' : 'disk';
       problems = null;
+      picked.clear();
+      clean.data = null;
+      clean.seen = null;
       files.status = 'not_downloaded';
       files.folder = '';
       files.q = '';
@@ -542,6 +666,7 @@
       loadProblems();
       paintFiles();
       loadFiles();
+      loadClean();
       // У Безлимита папок нет: все фото лежат в одной папке «_unlim»
       byId('det-folders-card').classList.toggle('hidden', source !== 'disk');
       if (source === 'disk') {
@@ -578,9 +703,11 @@
       const slot = (s.tasks || {})[VERIFY[source].slot];
       byId('det-relist').disabled = !!(slot && slot.running && slot.kind === VERIFY[source].kind);
       paintVerify(s);
+      paintClean(s);
       App.text(byId('det-log'), taskLog(s));
       if (Date.now() - problemsAt > 20000) loadProblems();
       if (Date.now() - files.at > 30000) loadFiles();
+      if (source === 'unlim' && Date.now() - clean.at > 30000) loadClean();
       if (source === 'disk' && Date.now() - foldersAt > 30000) loadFolders();
     },
   };
@@ -655,6 +782,42 @@
       requeued[name] = back;
       App.render();
     }
+  });
+
+  App.action('clean-pick', (box) => {
+    if (box.checked) picked.add(box.dataset.path); else picked.delete(box.dataset.path);
+    paintFiles();
+  });
+  App.action('clean-pick-page', (box) => {
+    const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
+    for (const x of free) { if (box.checked) picked.add(x.path); else picked.delete(x.path); }
+    paintFiles();
+  });
+  App.action('clean-pick-none', () => { picked.clear(); paintFiles(); });
+  App.action('clean-choose', () => {
+    files.status = 'downloaded';
+    files.page = 1;
+    paintFiles();
+    loadFiles();
+    scrollToFiles();
+  });
+  App.action('clean-start', async (btn) => {
+    const all = btn.dataset.mode === 'all';
+    const count = all ? Number(btn.dataset.count) || 0 : picked.size;
+    const size = all && Number(btn.dataset.bytes) ? ` (${fmt.bytes(Number(btn.dataset.bytes))})` : '';
+    const yes = await App.confirm({ danger: true, ok: 'Убрать в Корзину',
+      title: all ? `Убрать в Корзину всё скачанное: ${fmt.files(count)}?` : `Убрать в Корзину: ${fmt.files(count)}?`,
+      text: `Оригиналы${size} уйдут с Безлимита в Корзину Яндекса, копии на компьютере останутся. Программа тронет только ` +
+        'файлы, которые лежат в папке скачивания целыми; остальные, и всё нескачанное, останутся на Безлимите. ' +
+        'Вернуть файлы можно в Корзине веб-версии Диска, пока она не очищена.' });
+    if (!yes) return;
+    const res = await App.run(btn, () => App.api.post('/api/unlim/clean/start', all ? { all: true } : { ids: [...picked] }));
+    if (res && res.ok) { picked.clear(); paintFiles(); }
+  });
+  App.action('clean-stop', async (btn) => {
+    const yes = await App.confirm({ title: 'Остановить чистку?', ok: 'Остановить',
+      text: 'Уже убранные файлы останутся в Корзине Яндекса и отмечены в списке. Остальные останутся на Безлимите.' });
+    if (yes) App.run(btn, () => App.api.post('/api/unlim/clean/stop', {}));
   });
 
   // Тот же путь, что «Обновить список» на Главной: с выбранными папками, и ход сбора виден на Главной

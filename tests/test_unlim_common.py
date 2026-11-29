@@ -265,6 +265,16 @@ def test_save_listed_files_does_not_duplicate_photoslice_rows(unlim_db):
     assert len(rows) == 2
 
 
+def test_listing_forgets_trash_mark_of_a_restored_file(unlim_db):
+    """Файл вернули из Корзины — он снова в списке Яндекса, и чистка снова может его предложить."""
+    ud = unlim_db
+    ud.save_listed_files([_unlim_item("a.jpg", 10)])
+    ud.db().execute("UPDATE unlim_files SET status='downloaded', trashed_at=1")
+    ud.save_listed_files([_unlim_item("a.jpg", 10)])
+    row = ud.db().execute("SELECT status, trashed_at FROM unlim_files").fetchone()
+    assert tuple(row) == ("downloaded", None)
+
+
 def test_reset_failed_files_migrates_a_database_from_an_old_version(tmp_path):
     """Web UI сбрасывает ошибки до сбора списка: база без attempts не должна ронять его."""
     db_path = str(tmp_path / "unlim_state.db")
