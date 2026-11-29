@@ -34,6 +34,7 @@ def _isolate_project_files(tmp_path, monkeypatch):
     monkeypatch.setattr(webapp.paths, "PEOPLE_CACHE_DIR", tmp_path / ".cache")
     monkeypatch.setattr(webapp.paths, "PEOPLE_CROPS_DIR", tmp_path / ".cache" / "crops")
     monkeypatch.setattr(webapp.paths, "PEOPLE_THUMBS_DIR", tmp_path / ".cache" / "thumbs")
+    monkeypatch.setattr(webapp.paths, "UNLIM_THUMBS_DIR", tmp_path / ".cache" / "unlim_thumbs")
     monkeypatch.setattr(public_download, "DB_FILE", tmp_path / "links_state.db")
     monkeypatch.setattr(public_download, "ENV_FILE", tmp_path / ".env")
     monkeypatch.setattr(webapp.paths, "LOG_DIR", tmp_path / "logs")

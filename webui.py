@@ -25,8 +25,8 @@ from fastapi.staticfiles import StaticFiles
 
 from utils import APP_VERSION, TELEGRAM_CHANNEL, YOUTUBE_VIDEO_URL, ensure_utf8_stdio
 from webapp import paths  # первым: читает .env, в нём бывает YADISK_PORT
-from webapp import (access, config, control, diagnostics, file_list, folders, guide, links, logs, pages, people, ports,
-                    selfupdate, status, upload_unlim)
+from webapp import (access, config, control, diagnostics, file_list, folders, gallery, guide, links, logs, pages,
+                    people, ports, selfupdate, status, upload_unlim)
 
 log = logging.getLogger("webui")
 
@@ -37,7 +37,7 @@ app = FastAPI(title="Yandex.Disk Backup UI")
 app.middleware("http")(ports.csrf_guard)
 # Конкретные роутеры (/api/upload/*, /api/people/*) регистрируем ДО file_list (/api/{source}/files),
 # чтобы шаблон {source} не перехватывал префикс /api/upload/files.
-for _module in (status, control, access, upload_unlim, people, file_list, folders, links, logs, guide, pages,
+for _module in (status, control, access, upload_unlim, people, gallery, file_list, folders, links, logs, guide, pages,
                 selfupdate):
     app.include_router(_module.router)
 

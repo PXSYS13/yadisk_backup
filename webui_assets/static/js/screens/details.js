@@ -313,6 +313,13 @@
   const picked = new Set();
   const clean = { data: null, at: 0, why: '', seen: null };
   const canPick = () => source === 'unlim' && files.status === 'downloaded';
+  // Скачанное Безлимита по умолчанию плитками: человек смотрит фото, прежде чем убрать их в Корзину
+  const VIEW_KEY = 'yadisk-clean-view';
+  let view = 'grid';
+  try { view = localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'grid'; } catch (e) { /* без хранилища — плитки */ }
+  let viewerAt = -1;
+  const VIDEO_RE = /\.(mp4|mov|m4v|avi|mkv|3gp|webm|mts|m2ts|wmv)$/i;
+  const thumbUrl = (x, size) => `/api/unlim/thumb?id=${encodeURIComponent(x.path)}${size ? `&size=${size}` : ''}`;
   let searchTimer = null;
 
   function filesParams(extra = {}) {
@@ -432,9 +439,21 @@
         `<td><span class="badge ${cls}">${esc(label)}</span></td>` +
         `<td class="small muted">${esc(detail)}</td></tr>`;
     }).join('');
+    const free = items.filter((x) => !x.trashed);
+    if (pick && view === 'grid') {
+      App.html(bodyBox, `<div class="gallery">${items.map((x, i) => {
+        const pic = VIDEO_RE.test(x.name) ? `<span class="tile-ph">${App.icon('video')}</span>`
+          : `<img loading="lazy" decoding="async" alt="" src="${thumbUrl(x)}" data-thumb="1">`;
+        const box = x.trashed ? '<span class="tile-tag">в Корзине</span>' : `<input type="checkbox" data-action="clean-pick" ` +
+          `data-path="${esc(x.path)}" aria-label="Выбрать ${esc(x.name)}"${picked.has(x.path) ? ' checked' : ''}>`;
+        return `<div class="tile${picked.has(x.path) ? ' on' : ''}${x.trashed ? ' gone' : ''}">` +
+          `<button type="button" class="tile-img" data-action="gallery-open" data-index="${i}" aria-label="Открыть ${esc(x.name)}">${pic}</button>` +
+          `${box}<div class="tile-cap"><span class="name" title="${esc(x.name)}">${esc(x.name)}</span>` +
+          `<span class="tiny">${x.size ? fmt.bytes(x.size) : ''}</span></div></div>`;
+      }).join('')}</div>`);
+    } else {
     const prevScroll = bodyBox.querySelector ? bodyBox.querySelector('.scroll') : null;
     const savedScrollTop = prevScroll ? prevScroll.scrollTop : 0;
-    const free = items.filter((x) => !x.trashed);
     const pageBox = !pick ? '' : `<th class="pick">${free.length ? `<input type="checkbox" data-action="clean-pick-page" ` +
       `aria-label="Выбрать все на этой странице"${free.every((x) => picked.has(x.path)) ? ' checked' : ''}>` : ''}</th>`;
     App.html(bodyBox, `<div class="scroll"><table class="list"><thead><tr>${pageBox}<th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th></tr></thead>` +
@@ -442,6 +461,7 @@
     if (savedScrollTop) {
       const nextScroll = bodyBox.querySelector ? bodyBox.querySelector('.scroll') : null;
       if (nextScroll) nextScroll.scrollTop = savedScrollTop;
+    }
     }
 
     const total = d.total || 0;
@@ -483,11 +503,17 @@
     box.classList.toggle('hidden', !canPick());
     if (!canPick()) return;
     const off = clean.why ? ' disabled' : '';
-    App.html(box, picked.size
+    const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
+    const allHere = free.length && free.every((x) => picked.has(x.path));
+    const views = `<span class="seg-tabs view-switch">` +
+      `<button type="button" class="seg-tab${view === 'grid' ? ' active' : ''}" data-action="files-view" data-view="grid">${App.icon('grid')}Плитки</button>` +
+      `<button type="button" class="seg-tab${view === 'list' ? ' active' : ''}" data-action="files-view" data-view="list">${App.icon('list')}Список</button></span>` +
+      (free.length ? `<button type="button" class="small ghost" data-action="clean-pick-shown">${allHere ? 'Снять отметки на странице' : 'Отметить все на странице'}</button>` : '');
+    App.html(box, views + (picked.size
       ? `<span class="small"><b>Выбрано: ${fmt.files(picked.size)}</b></span>
         <button class="danger" data-action="clean-start" data-mode="picked"${off}>${App.icon('trash')}Убрать выбранные в Корзину</button>
         <button class="small ghost" data-action="clean-pick-none">Снять выбор</button>${clean.why ? `<span class="tiny">${esc(clean.why)}</span>` : ''}`
-      : '<span class="tiny">Отметьте файлы, оригиналы которых больше не нужны на Безлимите, — их можно убрать в Корзину Яндекса.</span>');
+      : '<span class="tiny">Отметьте файлы, оригиналы которых больше не нужны на Безлимите, — их можно убрать в Корзину Яндекса.</span>'));
   }
 
   function cleanResult(sum, task) {
@@ -606,9 +632,16 @@
               <a class="btn small" id="det-export-csv" href="#">${App.icon('download')}Скачать CSV</a>
               <a class="btn small ghost" id="det-export-txt" href="#">${App.icon('file')}TXT</a>
             </div>
+            <div class="row clean-bar hidden" id="det-clean-bar"></div>
             <div id="det-files-body"></div>
-            <div class="pager" id="det-files-pager"></div>
-            <div class="row clean-bar hidden" id="det-clean-bar"></div></div>
+            <div class="pager" id="det-files-pager"></div></div>
+          <div class="viewer hidden" id="det-viewer" role="dialog" aria-modal="true" aria-label="Просмотр фото">
+            <div class="viewer-top"><span class="viewer-cap" id="det-viewer-cap"></span>
+              <button type="button" class="small" data-action="gallery-close" aria-label="Закрыть">${App.icon('x')}Закрыть</button></div>
+            <div class="viewer-stage"><button type="button" class="viewer-nav" data-action="gallery-step" data-step="-1" aria-label="Предыдущее">‹</button>
+              <div class="viewer-pic" id="det-viewer-pic"></div>
+              <button type="button" class="viewer-nav" data-action="gallery-step" data-step="1" aria-label="Следующее">›</button></div>
+            <div class="viewer-bottom" id="det-viewer-actions"></div></div>
           <div class="card hidden" id="det-clean-card">${head('trash', 'err', 'Чистка Безлимита',
             'Скачанные файлы — в Корзину Яндекса: выбранные или все сразу')}
             <div id="det-clean"></div><div class="row verify-actions" id="det-clean-actions"></div></div>
@@ -623,6 +656,26 @@
               <a class="btn" href="/api/logs/bundle">${App.icon('download')}Скачать отчёт для поддержки</a></div>
             <div class="console" id="det-log"></div></div></details></div>
         </div>`;
+      // Миниатюру не сделать (видео, HEIC без Pillow, битый файл) — плитка показывает значок
+      if (el.addEventListener) {
+        el.addEventListener('error', (ev) => {
+          const img = ev.target;
+          if (img && img.dataset && img.dataset.thumb) {
+            const ph = document.createElement('span');
+            ph.className = 'tile-ph';
+            ph.innerHTML = App.icon('image');
+            img.replaceWith(ph);
+          }
+        }, true);
+      }
+      if (document.addEventListener) {
+        document.addEventListener('keydown', (ev) => {
+          if (viewerAt < 0) return;
+          if (ev.key === 'Escape') closeViewer();
+          else if (ev.key === 'ArrowLeft') stepViewer(-1);
+          else if (ev.key === 'ArrowRight') stepViewer(1);
+        });
+      }
       const qEl = byId('det-files-q');
       if (qEl && qEl.addEventListener) {
         qEl.addEventListener('input', () => {
@@ -648,6 +701,7 @@
       searchTimer = null;
       source = params.source === 'unlim' ? 'unlim' : 'disk';
       problems = null;
+      closeViewer();
       picked.clear();
       clean.data = null;
       clean.seen = null;
@@ -786,7 +840,59 @@
 
   App.action('clean-pick', (box) => {
     if (box.checked) picked.add(box.dataset.path); else picked.delete(box.dataset.path);
+    // В плитках не перерисовываем сетку: картинки не мигают
+    const tile = box.closest ? box.closest('.tile') : null;
+    if (tile) { tile.classList.toggle('on', box.checked); paintCleanBar(); } else paintFiles();
+  });
+  App.action('clean-pick-shown', () => {
+    const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
+    const all = free.every((x) => picked.has(x.path));
+    for (const x of free) { if (all) picked.delete(x.path); else picked.add(x.path); }
     paintFiles();
+  });
+  App.action('files-view', (btn) => {
+    view = btn.dataset.view === 'list' ? 'list' : 'grid';
+    try { localStorage.setItem(VIEW_KEY, view); } catch (e) { /* не запомнится — не страшно */ }
+    paintFiles();
+  });
+
+  // ── Просмотр фото крупно: стрелки листают страницу, отметка — та же, что на плитке ──
+  function paintViewer() {
+    const items = (files.data || {}).items || [];
+    const x = items[viewerAt];
+    const box = byId('det-viewer');
+    if (!box) return;
+    if (!x) { closeViewer(); return; }
+    box.classList.remove('hidden');
+    App.text(byId('det-viewer-cap'), `${x.name} · ${x.size ? fmt.bytes(x.size) : ''} · ${viewerAt + 1} из ${items.length}`);
+    App.html(byId('det-viewer-pic'), VIDEO_RE.test(x.name)
+      ? `<div class="empty">${App.icon('video')}Видео можно посмотреть в папке скачивания, в «_unlim».</div>`
+      : `<img alt="${esc(x.name)}" src="${thumbUrl(x, 'big')}" data-thumb="1">`);
+    App.html(byId('det-viewer-actions'), x.trashed
+      ? '<span class="small">Оригинал уже в Корзине Яндекса</span>'
+      : `<button type="button" class="${picked.has(x.path) ? 'primary' : ''}" data-action="gallery-pick">${App.icon('trash')}${
+        picked.has(x.path) ? 'Отмечено для Корзины' : 'Отметить для Корзины'}</button>`);
+  }
+  function closeViewer() {
+    viewerAt = -1;
+    const box = byId('det-viewer');
+    if (box) box.classList.add('hidden');
+  }
+  function stepViewer(step) {
+    const n = ((files.data || {}).items || []).length;
+    if (!n) return;
+    viewerAt = (viewerAt + step + n) % n;
+    paintViewer();
+  }
+  App.action('gallery-open', (btn) => { viewerAt = Number(btn.dataset.index) || 0; paintViewer(); });
+  App.action('gallery-close', () => closeViewer());
+  App.action('gallery-step', (btn) => stepViewer(Number(btn.dataset.step) || 1));
+  App.action('gallery-pick', () => {
+    const x = ((files.data || {}).items || [])[viewerAt];
+    if (!x || x.trashed) return;
+    if (picked.has(x.path)) picked.delete(x.path); else picked.add(x.path);
+    paintFiles();
+    paintViewer();
   });
   App.action('clean-pick-page', (box) => {
     const free = ((files.data || {}).items || []).filter((x) => !x.trashed);

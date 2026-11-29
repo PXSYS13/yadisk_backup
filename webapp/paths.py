@@ -26,6 +26,7 @@ PEOPLE_MODELS_DIR = PROJECT / ".models"
 PEOPLE_CACHE_DIR = PROJECT / ".cache"
 PEOPLE_CROPS_DIR = PEOPLE_CACHE_DIR / "crops"
 PEOPLE_THUMBS_DIR = PEOPLE_CACHE_DIR / "thumbs"
+UNLIM_THUMBS_DIR = PEOPLE_CACHE_DIR / "unlim_thumbs"  # миниатюры плиток «Чистки Безлимита»
 COOKIES_FILE = PROJECT / "cookies.json"
 TEMPLATES_DIR = PROJECT / "webui_assets"
 LOG_DIR = PROJECT / "logs"
