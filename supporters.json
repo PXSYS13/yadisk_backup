@@ -1,10 +1,123 @@
 {
   "_как_заполнять": "Донаты DonationAlerts (записи с id «da-…») добавляет tools/sync_supporters.py: --from-widget со страницей виджета «Последние оповещения», сохранённой из браузера, или GitHub Actions по ключу. Записи без id можно добавлять руками: name — имя, как человек подписался (без имени — «Аноним»), amount — сумма числом, currency — RUB/USD/EUR, date — ГГГГ-ММ-ДД, message — короткие слова или null. Скрыть донат целиком — добавьте его номер в hidden (da-123 → 123), скрыть только сообщение — в no_message. top_min_rub — с какой суммы в рублях (все донаты человека вместе) имя попадает в «Больше всех помогли»; анонимы туда не попадают. Программы людей подхватят список с GitHub в течение получаса после того, как он попадёт в main.",
-  "updated": "2026-11-27",
+  "updated": "2026-12-03",
   "top_min_rub": 500,
+  "ny_goal_rub": 20000,
   "hidden": [],
   "no_message": [],
   "supporters": [
+    {
+      "id": "da-195135986",
+      "name": "Мирон",
+      "amount": 500,
+      "currency": "RUB",
+      "date": "2026-12-02",
+      "message": null
+    },
+    {
+      "id": "da-195098002",
+      "name": "Аноним",
+      "amount": 1.5,
+      "currency": "USD",
+      "date": "2026-12-02",
+      "message": null
+    },
+    {
+      "id": "da-195055455",
+      "name": "Suboshi",
+      "amount": 500,
+      "currency": "RUB",
+      "date": "2026-12-01",
+      "message": null
+    },
+    {
+      "id": "da-195027502",
+      "name": "vanchoPedro",
+      "amount": 300,
+      "currency": "RUB",
+      "date": "2026-11-30",
+      "message": null
+    },
+    {
+      "id": "da-195006077",
+      "name": "Mike_kum",
+      "amount": 1000,
+      "currency": "RUB",
+      "date": "2026-11-30",
+      "message": null
+    },
+    {
+      "id": "da-194987216",
+      "name": "Pavel Ts",
+      "amount": 100,
+      "currency": "RUB",
+      "date": "2026-11-29",
+      "message": null
+    },
+    {
+      "id": "da-194977565",
+      "name": "Mc2chip",
+      "amount": 1000,
+      "currency": "RUB",
+      "date": "2026-11-29",
+      "message": null
+    },
+    {
+      "id": "da-194949418",
+      "name": "Аноним",
+      "amount": 100,
+      "currency": "RUB",
+      "date": "2026-11-28",
+      "message": null
+    },
+    {
+      "id": "da-194936706",
+      "name": "Власенко Денис",
+      "amount": 100,
+      "currency": "RUB",
+      "date": "2026-11-28",
+      "message": null
+    },
+    {
+      "id": "da-194918952",
+      "name": "Аноним",
+      "amount": 100,
+      "currency": "RUB",
+      "date": "2026-11-28",
+      "message": "Tak derzhat'!"
+    },
+    {
+      "id": "da-194894606",
+      "name": "Аноним",
+      "amount": 100,
+      "currency": "RUB",
+      "date": "2026-11-28",
+      "message": null
+    },
+    {
+      "id": "da-194879697",
+      "name": "Семёнчик",
+      "amount": 1000,
+      "currency": "RUB",
+      "date": "2026-11-27",
+      "message": null
+    },
+    {
+      "id": "da-194851917",
+      "name": "Erixez",
+      "amount": 100,
+      "currency": "RUB",
+      "date": "2026-11-27",
+      "message": null
+    },
+    {
+      "id": "da-194827151",
+      "name": "Аноним",
+      "amount": 500,
+      "currency": "RUB",
+      "date": "2026-11-26",
+      "message": null
+    },
     {
       "id": "da-194749263",
       "name": "Аноним",

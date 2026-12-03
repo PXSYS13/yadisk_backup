@@ -540,9 +540,10 @@ def test_author_flag_after_a_finished_download(monkeypatch):
     assert "От автора" in out["unhidden"]["pennant"]
     # В хранилище одна запись: время, счётчик и отметки
     final = out["final_store"]
-    assert set(final) <= {"lastFullAt", "lastBackupId", "visits", "expanded", "dismissed", "clickedAt", "hidden", "owned"}
+    assert set(final) <= {"lastFullAt", "lastBackupId", "visits", "expanded", "dismissed", "clickedAt", "hidden", "owned", "seasonShown"}
     assert final["owned"] == {"vk": True, "icloud": True}
-    assert all(v is None or isinstance(v, (bool, int, float)) for k, v in final.items() if k != "owned")
+    assert all(v is None or isinstance(v, (bool, int, float)) for k, v in final.items() if k not in ("owned", "seasonShown"))
+    assert final.get("seasonShown") is None or re.fullmatch(r"ny-\d{4}", final["seasonShown"])
     # Хранилище недоступно — флажок работает и помнит до перезагрузки страницы
     assert "Будем на связи" in out["broken"]["card"] and out["broken_later"]["card"] == ""
 
@@ -1251,3 +1252,602 @@ def test_details_file_list_tabs_folder_filter_and_export_links():
     assert "status=downloaded" in out["done"]["csv"]
     assert "/Фото" in out["filtered"]["folder"] and "folder=disk%3A%2F" in out["filtered"]["csv"]
     assert "status=not_downloaded" in out["afterSwitch"]["csv"] and "/api/unlim/files/export" in out["afterSwitch"]["csv"]
+
+
+# Новогоднее оформление: сезон с 1 декабря по 14 января, отсчёт до праздника, ключ сезона и пасхалка
+_FESTIVE_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '', pathname: '/' };
+const nodes = {};
+const el = () => {
+  const cls = new Set();
+  return { innerHTML: '', textContent: '', className: '', title: '', dataset: {}, style: {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {},
+    classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c),
+      toggle: (c, on) => { if (on === undefined ? !cls.has(c) : on) cls.add(c); else cls.delete(c); } } };
+};
+global.document = Object.assign(el(), { documentElement: el(), body: el(), createElement: el,
+  querySelectorAll: () => [], querySelector: () => null, getElementById: (id) => (nodes[id] = nodes[id] || el()) });
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+require(path.join(process.env.JS_DIR, 'core.js'));
+const App = window.App;
+const F = App.festive;
+const days = [[2026, 10, 30], [2026, 11, 1], [2026, 11, 3], [2026, 11, 29], [2026, 11, 31], [2027, 0, 1], [2027, 0, 14], [2027, 0, 15]];
+const dec = new Date(2026, 11, 3, 12);
+const nov = new Date(2026, 10, 30, 12);
+const toasts = [];
+App.toast = (msg, kind, ms) => toasts.push({ msg, kind, ms });
+let pulseTimer = null;
+const realSetTimeout = global.setTimeout;
+global.setTimeout = (fn, ms) => { pulseTimer = { fn, ms }; return 42; };
+global.clearTimeout = () => { pulseTimer = null; };
+const RealDate = Date;
+function withDate(y, m, d, fn) {
+  global.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [y, m, d, 12])); }
+  };
+  try { return fn(); } finally { global.Date = RealDate; }
+}
+withDate(2026, 11, 3, () => F.paint());
+const paintedIn = {
+  side: nodes['side-festive'].innerHTML,
+  sideTitle: nodes['side-festive'].title,
+  bar: nodes['home-festive-bar'].innerHTML,
+};
+App.actions['festive-wish']();
+const pulseOn = ['side-festive', 'home-festive-bar', 'garland'].map((id) => nodes[id].classList.contains('festive-pulse'));
+const pulseMs = pulseTimer && pulseTimer.ms;
+if (pulseTimer) pulseTimer.fn();
+const pulseOff = ['side-festive', 'home-festive-bar', 'garland'].map((id) => nodes[id].classList.contains('festive-pulse'));
+App.actions['festive-wish']();
+withDate(2026, 10, 30, () => F.paint());
+const barOut = nodes['home-festive-bar'].innerHTML;
+global.setTimeout = realSetTimeout;
+process.stdout.write(JSON.stringify({
+  days: days.map(([y, m, d]) => {
+    const t = new Date(y, m, d, 12);
+    return [F.season(t), F.greeting(t).title, F.greeting(t).sub, F.seasonKey(t)];
+  }),
+  isSeasonDate: {
+    dec1: F.isSeasonDate('2026-12-01', dec),
+    jan14: F.isSeasonDate('2027-01-14', dec),
+    nov30: F.isSeasonDate('2026-11-30', dec),
+    jan15: F.isSeasonDate('2027-01-15', dec),
+    nullVal: F.isSeasonDate(null, dec),
+    outside: F.isSeasonDate('2026-12-01', nov),
+  },
+  icons: { gift: App.icon('gift'), star: App.icon('star'), info: App.icon('info') },
+  wishesCount: Array.isArray(F.WISHES) ? F.WISHES.length : 0,
+  toasts,
+  pulseOn,
+  pulseMs,
+  pulseOff,
+  paintedIn,
+  barOut,
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_festive_season_and_countdown():
+    res = subprocess.run(["node", "-e", _FESTIVE_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    days = out["days"]
+    assert [s for s, _, _, _ in days] == [False, True, True, True, True, True, True, False]
+    assert [k for _, _, _, k in days] == [None, "ny-2026", "ny-2026", "ny-2026", "ny-2026", "ny-2026", "ny-2026", None]
+    assert days[1][1:3] == ["С наступающим 2027!", "До Нового года 31 день"]
+    assert days[2][2] == "До Нового года 29 дней"
+    assert days[3][2] == "До Нового года 3 дня"
+    assert days[4][2] == "Новый год — уже этой ночью"
+    assert days[5][1] == "С Новым 2027 годом!"
+    assert out["isSeasonDate"] == {
+        "dec1": True,
+        "jan14": True,
+        "nov30": False,
+        "jan15": False,
+        "nullVal": False,
+        "outside": False,
+    }
+    icons = out["icons"]
+    for name in ("gift", "star"):
+        assert "<svg" in icons[name] and icons[name] != icons["info"], name
+    assert "<rect" in icons["gift"] and "<polygon" in icons["star"]
+    assert out["wishesCount"] == 6
+    assert len(out["toasts"]) == 2 and out["toasts"][0]["msg"] != out["toasts"][1]["msg"]
+    assert out["toasts"][0]["kind"] == "ok" and out["toasts"][0]["ms"] == 4200
+    assert out["pulseOn"] == [True, True, True] and out["pulseMs"] == 1500
+    assert out["pulseOff"] == [False, False, False]
+    assert out["paintedIn"]["sideTitle"] == "Нажмите для новогоднего пожелания"
+    assert "С наступающим 2027!" in out["paintedIn"]["side"]
+    bar = out["paintedIn"]["bar"]
+    assert 'class="festive-wish-btn" data-action="festive-wish"' in bar
+    assert 'class="festive-support-link" href="#/support"' in bar and "Поддержать" in bar
+    assert out["barOut"] == ""
+
+
+_SEASONAL_DONATE_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '', pathname: '/' };
+const nodes = {};
+const mkEl = () => {
+  const cls = new Set();
+  let childIco = null;
+  return {
+    innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {},
+    querySelector: (q) => (q === '.ico' ? (childIco = childIco || mkEl()) : null),
+    _ico: () => childIco,
+    classList: {
+      add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c),
+      toggle: (c, on) => { if (on === undefined ? !cls.has(c) : on) cls.add(c); else cls.delete(c); },
+    },
+  };
+};
+global.document = Object.assign(mkEl(), {
+  documentElement: mkEl(), body: mkEl(), createElement: mkEl,
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl()),
+});
+const store = {};
+global.localStorage = {
+  getItem: (k) => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+};
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+for (const f of ['core.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
+const App = window.App;
+const RealDate = Date;
+function withDate(y, m, d, fn) {
+  global.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [y, m, d, 12])); }
+  };
+  try { return fn(); } finally { global.Date = RealDate; }
+}
+const r = (state, files, extra) => Object.assign({ state, summary: { downloaded_files: files, downloaded_bytes: files * 1e6 } }, extra || {});
+const keyOf = (m) => (m ? `${m.kind}:${m.key}` : null);
+
+store['yadisk-donate'] = JSON.stringify({ donated: true, closed: ['m-0'] });
+const normalized = App.donateSeen.get();
+const doneReengage = App.donateMoment(r('done', 12), { donated: true, closed: ['m-0'] }, 'ny-2026');
+const runReengage = App.donateMoment(r('running', 1500), { donated: true, closed: ['m-1000'], season: [] }, 'ny-2026');
+const runSmall = App.donateMoment(r('running', 999), { donated: true, closed: [], season: [] }, 'ny-2026');
+const alreadySeason = App.donateMoment(r('done', 12), { donated: true, closed: [], season: ['ny-2026'] }, 'ny-2026');
+const cardDec = withDate(2026, 11, 10, () => App.donateCard(doneReengage, 'https://dalink.to/x', 'ny-2026'));
+const cardJan = withDate(2027, 0, 5, () => App.donateCard(doneReengage, 'https://dalink.to/x', 'ny-2026'));
+
+const sideInEmpty = withDate(2026, 11, 10, () => {
+  App.supporters = { people: 0, supporters: [] };
+  App.renderHeader({}, false);
+  return {
+    hidden: nodes['side-thanks'].classList.contains('hidden'),
+    festive: nodes['side-thanks'].classList.contains('festive'),
+    text: nodes['side-thanks-text'].textContent,
+    ico: nodes['side-thanks']._ico() ? nodes['side-thanks']._ico().innerHTML : '',
+  };
+});
+const sideInFive = withDate(2026, 11, 10, () => {
+  App.supporters = { people: 5, supporters: [{ name: 'Анна', amount: 500, currency: 'RUB' }] };
+  App.renderHeader({}, false);
+  return {
+    hidden: nodes['side-thanks'].classList.contains('hidden'),
+    festive: nodes['side-thanks'].classList.contains('festive'),
+    text: nodes['side-thanks-text'].textContent,
+    strip: App.thanksStrip(),
+  };
+});
+const sideOutFive = withDate(2026, 9, 10, () => {
+  App.supporters = { people: 5, supporters: [{ name: 'Анна', amount: 500, currency: 'RUB' }] };
+  App.renderHeader({}, false);
+  return {
+    hidden: nodes['side-thanks'].classList.contains('hidden'),
+    festive: nodes['side-thanks'].classList.contains('festive'),
+    text: nodes['side-thanks-text'].textContent,
+    ico: nodes['side-thanks']._ico() ? nodes['side-thanks']._ico().innerHTML : '',
+    strip: App.thanksStrip(),
+  };
+});
+process.stdout.write(JSON.stringify({
+  normalized,
+  doneReengage: keyOf(doneReengage),
+  runReengage: keyOf(runReengage),
+  runSmall: keyOf(runSmall),
+  alreadySeason: keyOf(alreadySeason),
+  cardDec, cardJan, sideInEmpty, sideInFive, sideOutFive,
+  giftIcon: App.icon('gift'), heartIcon: App.icon('heart'), treeIcon: App.icon('tree'),
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_seasonal_donate_reengages_previous_donors():
+    res = subprocess.run(["node", "-e", _SEASONAL_DONATE_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["normalized"] == {"donated": True, "closed": ["m-0"], "season": []}
+    assert out["doneReengage"] == "season:ny-2026"
+    assert out["runReengage"] == "season:ny-2026"
+    assert out["runSmall"] is None
+    assert out["alreadySeason"] is None
+    dec = out["cardDec"]
+    assert "banner donate festive" in dec
+    assert 'data-kind="season"' in dec and 'data-key="ny-2026"' in dec
+    assert "С наступающим! Поддержите проект к Новому году" in dec
+    assert "Больше всех помогли" in dec and "доске поздравлений" in dec
+    assert "Уже поддержал в этом сезоне" in dec
+    assert "С Новым годом! Поддержите проект" in out["cardJan"]
+    assert out["sideInEmpty"]["hidden"] is False and out["sideInEmpty"]["festive"] is True
+    assert out["sideInEmpty"]["text"] == "Новогодний сбор"
+    assert out["sideInEmpty"]["ico"] == out["giftIcon"]
+    assert out["sideInFive"]["text"] == "Новогодний сбор · 5 помощников"
+    assert 'class="thanks-strip festive"' in out["sideInFive"]["strip"]
+    assert out["treeIcon"] in out["sideInFive"]["strip"]
+    assert out["sideOutFive"]["festive"] is False
+    assert out["sideOutFive"]["text"] == "Спасибо 5 помощникам"
+    assert out["sideOutFive"]["ico"] == out["heartIcon"]
+    assert 'class="thanks-strip"' in out["sideOutFive"]["strip"]
+    assert out["heartIcon"] in out["sideOutFive"]["strip"]
+
+
+_SEASONAL_HOME_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '', pathname: '/' };
+const nodes = {};
+const mkEl = () => {
+  const cls = new Set();
+  return {
+    innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {},
+    querySelector: () => null,
+    classList: {
+      add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c),
+      toggle: (c, on) => { if (on === undefined ? !cls.has(c) : on) cls.add(c); else cls.delete(c); },
+    },
+  };
+};
+global.document = Object.assign(mkEl(), {
+  documentElement: mkEl(), body: mkEl(), createElement: mkEl,
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl()),
+});
+const store = {};
+global.localStorage = {
+  getItem: (k) => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+};
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+const RealDate = Date;
+let fixedNow = new RealDate(2026, 11, 5, 12).getTime();
+global.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [fixedNow])); }
+  static now() { return fixedNow; }
+};
+for (const f of ['core.js', 'components.js', 'flag.js', 'screens/home.js']) require(path.join(process.env.JS_DIR, f));
+const App = window.App;
+App.toast = () => {};
+const stDone = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const DAY = 86400;
+const octId = Math.floor(new RealDate(2026, 9, 15, 12).getTime() / 1000);
+const decId = Math.floor(new RealDate(2026, 11, 5, 12).getTime() / 1000);
+const withFin = (fin) => Object.assign({}, stDone, { rescue: Object.assign({}, stDone.rescue, { finished_at: fin }) });
+
+// 1. Осенний бэкап: карточка автора свёрнута, пользователь уже донатил → сезонный #home-donate появляется
+store['ydb.flag'] = JSON.stringify({ lastFullAt: octId * 1000, lastBackupId: octId, visits: 3, expanded: null, dismissed: octId, clickedAt: null });
+store['yadisk-donate'] = JSON.stringify({ donated: true, closed: ['m-0'] });
+App.state.status = withFin(octId);
+App.screens.home.update(App.state.status);
+const autumnCollapsed = {
+  flagCard: nodes['home-flag-card'].innerHTML,
+  donate: nodes['home-donate'].innerHTML,
+  visual: nodes['home-visual'].innerHTML,
+  heroCls: nodes['home-hero'].className,
+};
+
+// Закрываем сезонный баннер кнопкой «Уже поддержал в этом сезоне» → donated сохраняется, season содержит ny-2026
+App.actions['donate-done']({ dataset: { key: 'ny-2026', kind: 'season' } });
+const afterCloseStore = JSON.parse(store['yadisk-donate']);
+App.screens.home.update(App.state.status);
+const afterCloseDonate = nodes['home-donate'].innerHTML;
+
+// 2. Осенний бэкап + скрытый флажок (hidden: true), новый сезон не закрыт → сезонный #home-donate появляется
+store['ydb.flag'] = JSON.stringify({ hidden: true, lastFullAt: octId * 1000, lastBackupId: octId });
+store['yadisk-donate'] = JSON.stringify({ donated: true, closed: ['m-0'], season: [] });
+App.screens.home.update(withFin(octId));
+const autumnHiddenDonate = nodes['home-donate'].innerHTML;
+
+// 3. Новый декабрьский бэкап при недавнем осеннем клике (10 дней назад, кулдаун 90 дней) → разовый сезонный сброс
+const novClick = Math.floor(new RealDate(2026, 10, 25, 12).getTime() / 1000);
+store['ydb.flag'] = JSON.stringify({ lastFullAt: novClick * 1000, lastBackupId: novClick, visits: 3, dismissed: novClick, clickedAt: novClick * 1000 });
+store['yadisk-donate'] = JSON.stringify({ donated: true, closed: ['m-0'], season: [] });
+App.screens.home.update(withFin(decId));
+const decReset = {
+  flagCard: nodes['home-flag-card'].innerHTML,
+  donate: nodes['home-donate'].innerHTML,
+  flagStore: JSON.parse(store['ydb.flag']),
+};
+
+// Ещё один декабрьский бэкап через 5 дней в том же сезоне → кулдаун снова действует
+fixedNow = new RealDate(2026, 11, 10, 12).getTime();
+App.actions['flag-later']();
+App.screens.home.update(withFin(decId + 5 * DAY));
+const decSecond = {
+  flagCard: nodes['home-flag-card'].innerHTML,
+  donate: nodes['home-donate'].innerHTML,
+};
+
+// Calm-режим отключает festive-burst на #home-hero
+store['yadisk-festive'] = 'off';
+App.screens.home.update(withFin(decId + 5 * DAY));
+const calmHeroCls = nodes['home-hero'].className;
+
+process.stdout.write(JSON.stringify({
+  autumnCollapsed, afterCloseStore, afterCloseDonate, autumnHiddenDonate, decReset, decSecond, calmHeroCls,
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_seasonal_home_donate_and_flag_cooldown_reset(monkeypatch):
+    done_status = _demo_statuses(monkeypatch)["done"]
+    res = subprocess.run(["node", "-e", _SEASONAL_HOME_HARNESS], input=json.dumps(done_status), capture_output=True,
+                         text=True, encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    ac = out["autumnCollapsed"]
+    assert ac["flagCard"] == ""
+    assert 'data-kind="season"' in ac["donate"] and 'data-key="ny-2026"' in ac["donate"]
+    assert "hero-art ok festive" in ac["visual"] and "festive-star" in ac["visual"]
+    assert "festive-burst" in ac["heroCls"]
+    assert out["afterCloseStore"] == {"donated": True, "closed": ["m-0"], "season": ["ny-2026"]}
+    assert out["afterCloseDonate"] == ""
+    assert 'data-kind="season"' in out["autumnHiddenDonate"]
+    # Разовый сброс 90-дневного кулдауна флажка в декабре; пока #flag-card открыт, #home-donate молчит
+    assert "Будем на связи" in out["decReset"]["flagCard"]
+    assert "праздничную доску в разделе «Поддержать»" in out["decReset"]["flagCard"]
+    assert out["decReset"]["donate"] == ""
+    assert out["decReset"]["flagStore"]["seasonShown"] == "ny-2026"
+    # Второй бэкап в том же сезоне уважает обычный кулдаун
+    assert out["decSecond"]["flagCard"] == ""
+    assert out["decSecond"]["donate"] == ""
+    assert "festive-burst" not in out["calmHeroCls"]
+
+
+_SUPPORT_SCREEN_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '#/support', pathname: '/' };
+const nodes = {};
+const makeEl = (id) => {
+  const classes = new Set();
+  return {
+    id: id || '',
+    innerHTML: '',
+    textContent: '',
+    href: '',
+    src: '',
+    className: '',
+    dataset: {},
+    style: {},
+    addEventListener() {},
+    setAttribute() {},
+    removeAttribute() {},
+    classList: {
+      add(...xs) { xs.forEach((c) => classes.add(c)); },
+      remove(...xs) { xs.forEach((c) => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); }
+        else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+  };
+};
+global.document = Object.assign(makeEl('doc'), {
+  documentElement: makeEl('html'),
+  body: makeEl('body'),
+  createElement: makeEl,
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || makeEl(id)),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+for (const f of ['core.js', 'components.js', 'flag.js', 'screens/support.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const RealDate = Date;
+function withDate(y, m, d, fn) {
+  global.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [y, m, d, 12])); }
+  };
+  try { return fn(); } finally { global.Date = RealDate; }
+}
+const root = makeEl('screen-support');
+App.screens.support.mount(root);
+const mountedHtml = root.innerHTML;
+const status = { app_version: '3.4.0', donation_url: 'https://dalink.to/davronsvv', telegram_url: 'https://t.me/davronsv' };
+const supportersWithGoal = {
+  updated: '2026-12-03',
+  people: 4,
+  top_min_rub: 500,
+  season: { key: 'ny-2026', year: 2026, donations: 3, people: 2, wishes: 2, rub: 2400, goal_rub: 20000 },
+  top: [
+    { name: 'Анна', donations: 2, since: '2026-10-10', sums: [{ amount: 1500, currency: 'RUB' }] },
+    { name: 'Олег', donations: 1, since: '2026-10-15', sums: [{ amount: 1000, currency: 'RUB' }] },
+  ],
+  supporters: [
+    { name: 'Сергей', amount: 400, currency: 'RUB', date: '2026-12-03', message: null },
+    { name: 'Анна', amount: 1000, currency: 'RUB', date: '2026-12-02', message: 'С наступающим!' },
+    { name: 'Аноним', amount: 1000, currency: 'RUB', date: '2026-12-01', message: 'Удачи в 2027!' },
+    { name: 'Олег', amount: 1000, currency: 'RUB', date: '2026-10-15', message: 'Осенний донат' },
+  ],
+};
+
+const inSeasonGoal = withDate(2026, 11, 3, () => {
+  App.supporters = supportersWithGoal;
+  App.screens.support.update(status);
+  return {
+    heroFestive: nodes['support-hero'].classList.contains('festive'),
+    heroTitle: nodes['support-hero-title'].textContent,
+    goalHtml: nodes['support-season-goal'].innerHTML,
+    goalHidden: nodes['support-season-goal'].classList.contains('hidden'),
+    previewHidden: nodes['support-wish-preview'].classList.contains('hidden'),
+    seasonWrapHidden: nodes['support-season-wrap'].classList.contains('hidden'),
+    seasonList: nodes['support-season-list'].innerHTML,
+    topHtml: nodes['support-top'].innerHTML,
+    listHtml: nodes['support-list'].innerHTML,
+  };
+});
+
+const inSeasonNoGoal = withDate(2026, 11, 3, () => {
+  App.supporters = Object.assign({}, supportersWithGoal, {
+    season: { key: 'ny-2026', year: 2026, donations: 3, people: 2, wishes: 2, rub: 2400, goal_rub: null },
+  });
+  App.screens.support.update(status);
+  return {
+    goalHtml: nodes['support-season-goal'].innerHTML,
+    goalHidden: nodes['support-season-goal'].classList.contains('hidden'),
+  };
+});
+
+const outOfSeason = withDate(2026, 9, 15, () => {
+  App.supporters = Object.assign({}, supportersWithGoal, { season: null });
+  App.screens.support.update(status);
+  return {
+    heroFestive: nodes['support-hero'].classList.contains('festive'),
+    heroTitle: nodes['support-hero-title'].textContent,
+    goalHidden: nodes['support-season-goal'].classList.contains('hidden'),
+    previewHidden: nodes['support-wish-preview'].classList.contains('hidden'),
+    seasonWrapHidden: nodes['support-season-wrap'].classList.contains('hidden'),
+  };
+});
+
+process.stdout.write(JSON.stringify({ mountedHtml, inSeasonGoal, inSeasonNoGoal, outOfSeason }));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_support_screen_renders_season_goal_and_wishes():
+    res = subprocess.run(["node", "-e", _SUPPORT_SCREEN_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.replace("\u00a0", " ").replace(" ", " "))
+    # QR alt больше не привязан жёстко к dalink.to/davronsvv
+    assert 'alt="QR-код: поддержать проект через DonationAlerts"' in out["mountedHtml"]
+    g = out["inSeasonGoal"]
+    assert g["heroFestive"] is True
+    assert "Новогодний сбор" in g["heroTitle"]
+    assert g["goalHidden"] is False and "2 400 ₽" in g["goalHtml"] and "20 000 ₽" in g["goalHtml"] and "12%" in g["goalHtml"]
+    assert g["previewHidden"] is False and g["seasonWrapHidden"] is False
+    # В «Новогодние поздравления» записи с текстом идут первыми, осенняя запись не попадает
+    assert g["seasonList"].index("С наступающим!") < g["seasonList"].index("Сергей")
+    assert "Осенний донат" not in g["seasonList"]
+    # В топе бейдж «НГ» только у Анны (она донатила в декабре), не у Олега
+    top_anna, top_oleg = g["topHtml"].split("Олег", 1)
+    assert "season-badge" in top_anna and "season-badge" not in top_oleg
+    # В общем списке осенняя карточка Олега без сезонного бейджа
+    assert "season-badge" in g["listHtml"]
+    assert "season-badge" not in g["listHtml"].split("Олег", 1)[1]
+    # Без goal_rub показывается счётчик участников без пустого прогресс-бара
+    ng = out["inSeasonNoGoal"]
+    assert ng["goalHidden"] is False and "season-counter" in ng["goalHtml"] and "season-progress" not in ng["goalHtml"]
+    # Вне сезона возвращается обычный вид
+    o = out["outOfSeason"]
+    assert o["heroFestive"] is False and o["heroTitle"] == "Поддержать проект"
+    assert o["goalHidden"] is True and o["previewHidden"] is True and o["seasonWrapHidden"] is True
+
+
+_FESTIVE_TREE_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '#/support', pathname: '/' };
+const nodes = {};
+const makeEl = (id) => {
+  const classes = new Set();
+  return {
+    id: id || '', innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {},
+    querySelector: () => null,
+    classList: {
+      add(...xs) { xs.forEach((c) => classes.add(c)); },
+      remove(...xs) { xs.forEach((c) => classes.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+  };
+};
+global.document = Object.assign(makeEl('doc'), {
+  documentElement: makeEl('html'), body: makeEl('body'), createElement: makeEl,
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || makeEl(id)),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+for (const f of ['core.js', 'festive.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
+const App = window.App;
+const toasts = [];
+App.toast = (msg) => toasts.push(msg);
+const html = App.festive.art.communityTreeHtml([
+  { name: 'Анна П.', amount: 500, currency: 'RUB', message: 'С Новым годом!' },
+], 1);
+App.actions['tree-ornament']({ dataset: { idx: '0' } });
+const filledCap = nodes['support-tree-caption'].textContent;
+App.actions['tree-ornament']({ dataset: { idx: '-1' } });
+const emptyCap = nodes['support-tree-caption'].textContent;
+process.stdout.write(JSON.stringify({
+  html,
+  full: App.festive.art.communityTreeHtml(Array.from({ length: 20 }, (_, i) => ({ name: 'Гость ' + i })), 20),
+  scene: App.festive.art.sceneSvg(),
+  mini: App.festive.art.miniTreeSvg(),
+  filledCap,
+  emptyCap,
+  toasts,
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_festive_community_tree_and_art_helpers():
+    res = subprocess.run(["node", "-e", _FESTIVE_TREE_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.replace("\u00a0", " ").replace(" ", " "))
+    assert "season-tree-svg" in out["html"] and 'data-action="tree-ornament"' in out["html"]
+    assert "АП" in out["html"] and "fx-mini-tree" in out["mini"]
+    # Игрушки — настоящие кнопки (работают с клавиатуры); одна игрушка и одно «ваше место»
+    assert out["html"].count("<button") == 2 and 'aria-label="Ваше место на ёлке"' in out["html"]
+    # Мест на ёлке 12: лишние имена не рисуются, подпись говорит об этом честно
+    assert out["full"].count("<button") == 12 and "поддержали 20 раз" in out["full"]
+    # Опушка — украшение: скрыта от экранных дикторов, со снеговиком и огоньками
+    assert 'aria-hidden="true"' in out["scene"] and "fx-sm-wave" in out["scene"] and "fx-l " in out["scene"]
+    assert "Анна П." in out["filledCap"] and "С Новым годом!" in out["filledCap"]
+    assert "Свободное место на ёлке" in out["emptyCap"]
+    assert len(out["toasts"]) == 2
+
+
+def test_festive_css_moves_only_when_switched_on():
+    """Праздничный блок: движение только при data-festive="on" (в «calm» всё стоит), снег под страницей."""
+    css = (ASSETS / "static" / "app.css").read_text(encoding="utf-8")
+    block = css[css.index("Новогоднее оформление"):]
+    rules = re.sub(r"@keyframes[^{]+\{(?:[^{}]*\{[^{}]*\})*\s*\}", "", block)
+    animated = [sel for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", rules) if "animation" in body]
+    assert animated
+    for selectors in animated:
+        for sel in selectors.split(","):
+            assert 'data-festive="on"' in sel, sel.strip()
+    # Снег поверх содержимого закрывал просмотр фото: canvas живёт под страницей, .app без z-index
+    assert re.search(r"\.festive-canvas\{[^}]*z-index:-1", block)
+    assert not re.search(r"\.app\{[^}]*z-index", block)
+    assert "transition:all" not in block

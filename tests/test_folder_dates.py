@@ -258,3 +258,15 @@ def test_public_links_sync_file_and_folder_dates(tmp_path, monkeypatch):
             assert abs(ct_r - T_2019) < 2
     finally:
         conn.close()
+
+
+def test_folder_dates_reach_folders_with_cleaned_names(tmp_path):
+    """«Встреча: итоги» лежит на компьютере как «Встреча_ итоги» без хеша — дата ставится ей."""
+    dl = tmp_path / "dl"
+    (dl / "Встреча_ итоги" / "sub").mkdir(parents=True)
+    with State(str(tmp_path / "state.db")) as st:
+        st.save_folders_batch([("disk:/Встреча: итоги", T_2019, T_2020),
+                               ("disk:/Встреча: итоги/sub", T_2019, T_2021)])
+        assert downloader.restore_folder_dates(st, str(dl)) == 2
+    assert abs((dl / "Встреча_ итоги" / "sub").stat().st_mtime - T_2021) < 2
+    assert abs((dl / "Встреча_ итоги").stat().st_mtime - T_2020) < 2

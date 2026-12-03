@@ -492,11 +492,14 @@
   App.thanksStrip = () => {
     const sp = App.supporters;
     if (!sp) return '';
+    const festive = !!(App.festive && App.festive.season());
+    const cls = festive ? 'thanks-strip festive' : 'thanks-strip';
+    const ico = icon(festive ? 'tree' : 'heart');
     const list = sp.supporters || [];
     if (!list.length) {
-      return `<aside class="thanks-strip" aria-label="Поддержка проекта"><div class="thanks-who">
+      return `<aside class="${cls}" aria-label="Поддержка проекта"><div class="thanks-who">
         <p>Программа бесплатная и живёт на поддержке тех, кому она помогла. Имена поддержавших появляются здесь.</p></div>
-        <a href="#/support">${icon('heart')}Поддержать</a></aside>`;
+        <a href="#/support">${ico}Поддержать</a></aside>`;
     }
     // Сначала те, кто помог больше всех, потом последние по времени
     const seen = new Set();
@@ -507,66 +510,114 @@
     const text = names
       ? `Проект живёт благодаря вам: ${names}${rest ? ` и ещё ${fmt.num(rest)}` : ''}`
       : `Проект живёт благодаря вам: спасибо ${fmt.num(rest)} ${fmt.plural(rest, 'человеку', 'людям', 'людям')}`;
-    return `<aside class="thanks-strip" aria-label="Поддержка проекта"><div class="thanks-who">
+    return `<aside class="${cls}" aria-label="Поддержка проекта"><div class="thanks-who">
       ${first.length ? `<span class="avatars">${first.map((x, i) => App.avatar(x.name, i, true)).join('')}</span>` : ''}
-      <p>${text}</p></div><a href="#/support">${icon('heart')}Поддержать</a></aside>`;
+      <p>${text}</p></div><a href="#/support">${ico}Поддержать</a></aside>`;
   };
 
   function paintThanks() {
     const link = App.byId('side-thanks');
     if (!link) return;
+    const festive = !!(App.festive && App.festive.season());
     const people = (App.supporters && App.supporters.people) || 0;
-    link.classList.toggle('hidden', !people);
-    if (people) App.text(App.byId('side-thanks-text'), `Спасибо ${fmt.num(people)} ${fmt.plural(people, 'помощнику', 'помощникам', 'помощникам')}`);
+    link.classList.toggle('hidden', !festive && !people);
+    link.classList.toggle('festive', festive);
+    const ico = typeof link.querySelector === 'function' ? link.querySelector('.ico') : null;
+    if (ico) App.html(ico, icon(festive ? 'gift' : 'heart'));
+    if (festive) {
+      App.text(App.byId('side-thanks-text'), people
+        ? `Новогодний сбор · ${fmt.num(people)} ${fmt.plural(people, 'помощник', 'помощника', 'помощников')}`
+        : 'Новогодний сбор');
+    } else if (people) {
+      App.text(App.byId('side-thanks-text'), `Спасибо ${fmt.num(people)} ${fmt.plural(people, 'помощнику', 'помощникам', 'помощникам')}`);
+    }
   }
 
   // ── «Помогло? Поддержите» — в момент результата: после «Готово» и на круглых числах ──
-  // Каждый порог спрашиваем один раз: «Не сейчас» закрывает его, «Уже поддерживаю» — навсегда
+  // Каждый порог спрашиваем один раз: «Не сейчас» закрывает его, «Уже поддерживаю» — навсегда,
+  // но в новогодний сезон (seasonKey) показываем один мягкий сезонный повод
   App.DONATE_MILESTONES = [1000, 10000, 50000, 100000];
   const DONATE_KEY = 'yadisk-donate';
-  let donateMemory = { donated: false, closed: [] };
+  let donateMemory = { donated: false, closed: [], season: [] };
   App.donateSeen = {
     get() {
       try {
         const v = JSON.parse(localStorage.getItem(DONATE_KEY) || 'null');
-        if (v && Array.isArray(v.closed)) donateMemory = { donated: !!v.donated, closed: v.closed.slice(-50) };
+        if (v && Array.isArray(v.closed)) {
+          donateMemory = {
+            donated: !!v.donated,
+            closed: v.closed.slice(-50),
+            season: Array.isArray(v.season) ? v.season.slice(-12) : [],
+          };
+        }
       } catch (e) { /* без хранилища помним до перезагрузки страницы */ }
       return donateMemory;
     },
     save(next) {
-      donateMemory = next;
-      try { localStorage.setItem(DONATE_KEY, JSON.stringify(next)); } catch (e) { /* то же */ }
+      donateMemory = {
+        donated: !!(next && next.donated),
+        closed: Array.isArray(next && next.closed) ? next.closed.slice(-50) : [],
+        season: Array.isArray(next && next.season) ? next.season.slice(-12) : [],
+      };
+      try { localStorage.setItem(DONATE_KEY, JSON.stringify(donateMemory)); } catch (e) { /* то же */ }
     },
   };
 
-  App.donateMoment = (r, seen) => {
+  App.donateMoment = (r, seen, seasonKey = null) => {
     const sm = (r && r.summary) || {};
     const files = sm.downloaded_files || 0;
-    if (!r || !seen || seen.donated || !files || r.action) return null;
+    if (!r || !seen || !files || r.action) return null;
     const reached = App.DONATE_MILESTONES.filter((m) => files >= m);
     const milestone = reached.length ? reached[reached.length - 1] : 0;
+    const closed = Array.isArray(seen.closed) ? seen.closed : [];
+    const season = Array.isArray(seen.season) ? seen.season : [];
     const key = `m-${milestone}`;
-    if (seen.closed.includes(key)) return null;
-    const moment = { key, milestone, files, bytes: sm.downloaded_bytes || 0 };
-    if (r.state === 'done') return { ...moment, kind: 'done' };
-    if ((r.state === 'running' || r.state === 'waiting') && milestone) return { ...moment, kind: 'milestone' };
+    const eligible = r.state === 'done' || ((r.state === 'running' || r.state === 'waiting') && milestone);
+    if (!eligible) return null;
+    if (!seen.donated && !closed.includes(key)) {
+      const moment = { key, milestone, files, bytes: sm.downloaded_bytes || 0 };
+      if (r.state === 'done') return { ...moment, kind: 'done' };
+      return { ...moment, kind: 'milestone' };
+    }
+    if (seasonKey && !season.includes(seasonKey)) {
+      return { key: seasonKey, milestone, files, bytes: sm.downloaded_bytes || 0, kind: 'season' };
+    }
     return null;
   };
 
-  App.donateCard = (m, url) => {
+  App.donateCard = (m, url, seasonKey = null) => {
     if (!m) return '';
-    // В «Готово» цифры уже крупно написаны выше — здесь не повторяем
-    const title = m.kind === 'done' ? 'Программа помогла? Поддержите её'
-      : `Уже ${fmt.files(m.milestone)} на вашем компьютере`;
-    return `<section class="banner donate" aria-label="Поддержать проект"><span class="b-icon">${icon('heart')}</span>
+    const festive = m.kind === 'season' || !!seasonKey;
+    const isJan = new Date().getMonth() === 0;
+    let title;
+    if (m.kind === 'season') {
+      title = isJan ? 'С Новым годом! Поддержите проект' : 'С наступающим! Поддержите проект к Новому году';
+    } else if (m.kind === 'done') {
+      title = festive
+        ? (isJan ? 'Программа помогла? С Новым годом — поддержите проект' : 'Программа помогла? Поддержите проект к Новому году')
+        : 'Программа помогла? Поддержите её';
+    } else {
+      // В «Готово» цифры уже крупно написаны выше — здесь не повторяем
+      title = `Уже ${fmt.files(m.milestone)} на вашем компьютере`;
+    }
+    const body = festive
+      ? 'Программа бесплатная, её делает один человек в свободное время. Поддерживали раньше? Все донаты под одним именем суммируются в «Больше всех помогли», а ваше новогоднее пожелание появится на доске поздравлений.'
+      : 'Программа бесплатная, её делает один человек в свободное время. Любая сумма помогает её развивать, а ваше имя появится в «Нас поддерживают».';
+    const doneLabel = m.kind === 'season' ? 'Уже поддержал в этом сезоне' : 'Уже поддерживаю';
+    const openLabel = festive ? 'Поддержать к Новому году' : 'Поддержать проект';
+    // В сезон вместо значка — ёлка с огоньками (festive.js); без неё остаётся подарок
+    const art = festive && App.festive && App.festive.art;
+    const ico = art ? art.miniTreeSvg() : icon(festive ? 'gift' : 'heart');
+    const kind = esc(m.kind || '');
+    const key = esc(m.key || '');
+    return `<section class="banner donate${festive ? ' festive' : ''}" aria-label="Поддержать проект"><span class="b-icon">${ico}</span>
       <div><h3>${esc(title)}</h3>
-        <p>Программа бесплатная, её делает один человек в свободное время. Любая сумма помогает её развивать,
-          а ваше имя появится в «Нас поддерживают».</p>
+        <p>${body}</p>
         <div class="row actions">
           <a class="btn primary" href="${esc(url || 'https://dalink.to/davronsvv')}" target="_blank" rel="noopener"
-            data-action="donate-open" data-key="${esc(m.key)}">${icon('heart')}Поддержать проект</a>
-          <button data-action="donate-later" data-key="${esc(m.key)}">Не сейчас</button>
-          <button class="link" data-action="donate-done">Уже поддерживаю</button>
+            data-action="donate-open" data-key="${key}" data-kind="${kind}">${ico}${openLabel}</a>
+          <button data-action="donate-later" data-key="${key}" data-kind="${kind}">Не сейчас</button>
+          <button class="link" data-action="donate-done" data-key="${key}" data-kind="${kind}">${doneLabel}</button>
         </div></div></section>`;
   };
 

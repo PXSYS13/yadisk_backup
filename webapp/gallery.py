@@ -13,6 +13,7 @@ import hashlib
 import logging
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -73,17 +74,19 @@ def _thumb(src: Path, side: int) -> Path | None:
     out = paths.UNLIM_THUMBS_DIR / f"{key}.jpg"
     if out.exists():
         return out
+    # Свой временный файл на каждый запрос: плитки одного фото просят миниатюру параллельно
+    tmp = out.with_suffix(f".{uuid.uuid4().hex}.tmp")
     try:
         with Image.open(src) as im:
             im = ImageOps.exif_transpose(im)
             im.thumbnail((side, side))
             out.parent.mkdir(parents=True, exist_ok=True)
-            tmp = out.with_suffix(f".{os.getpid()}.tmp")
             im.convert("RGB").save(tmp, "JPEG", quality=82)
         os.replace(tmp, out)
         return out
     except Exception as e:  # noqa: BLE001 — видео, битый или неизвестный формат: плитка нарисует значок
         log.debug("миниатюра не вышла для %s: %s", src.name, e)
+        tmp.unlink(missing_ok=True)
         return None
 
 

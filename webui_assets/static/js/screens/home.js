@@ -9,6 +9,8 @@
 
   // Столько секунд без единой строки от задач — повод сказать, что Яндекс отвечает медленно
   const STALE_SEC = 180;
+  let lastCelebratedAt = null;
+  let burstUntil = 0;
 
   const isSetup = (r) => !!(r.action && r.action.id === 'setup');
   const nowOf = (r) => r.now || Date.now() / 1000;
@@ -89,6 +91,9 @@
     const total = sm.selected_files || 0;
     if (r.state === 'idle' && !sm.downloaded_files) return `<div class="hero-art">${icon('download')}</div>`;
     if (r.state === 'done' && sm.complete) {
+      if (App.festive && App.festive.season()) {
+        return `<div class="hero-art ok festive" role="img" aria-label="Все файлы сохранены"><span>${icon('check')}</span><span class="festive-star" aria-hidden="true">${icon('star')}</span></div>`;
+      }
       return `<div class="hero-art ok" role="img" aria-label="Все файлы сохранены"><span>${icon('check')}</span></div>`;
     }
     return App.ring({ done: sm.downloaded_files || 0, wait: sm.deferred_files || 0, fail: sm.failed_files || 0, total,
@@ -188,20 +193,33 @@
   }
 
   // Карточка «Поддержать» прячется сразу, не дожидаясь следующего опроса статуса
-  function closeDonate(key, donated) {
+  function closeDonate(key, donated, kind = '') {
     const seen = App.donateSeen.get();
-    App.donateSeen.save({ donated: seen.donated || donated, closed: key ? [...seen.closed, key] : seen.closed });
+    const season = Array.isArray(seen.season) ? seen.season : [];
+    const sKey = App.festive && App.festive.seasonKey ? App.festive.seasonKey() : null;
+    if (kind === 'season') {
+      const nextSeason = key && !season.includes(key) ? [...season, key] : season;
+      App.donateSeen.save({ donated: seen.donated, closed: seen.closed, season: nextSeason });
+    } else {
+      const nextClosed = key && !seen.closed.includes(key) ? [...seen.closed, key] : seen.closed;
+      const nextSeason = sKey && !season.includes(sKey) ? [...season, sKey] : season;
+      App.donateSeen.save({ donated: seen.donated || donated, closed: nextClosed, season: nextSeason });
+    }
     App.html(byId('home-donate'), '');
     byId('home-donate').classList.add('hidden');
   }
 
   App.action('donate-open', (el) => {
     window.open(el.href, '_blank', 'noopener');
-    closeDonate(el.dataset.key, false);
+    closeDonate(el.dataset.key, false, el.dataset.kind);
   });
-  App.action('donate-later', (el) => closeDonate(el.dataset.key, false));
-  App.action('donate-done', () => {
-    closeDonate('', true);
+  App.action('donate-later', (el) => closeDonate(el.dataset.key, false, el.dataset.kind));
+  App.action('donate-done', (el) => {
+    if (el && el.dataset && el.dataset.kind === 'season') {
+      closeDonate(el.dataset.key, false, 'season');
+    } else {
+      closeDonate('', true, '');
+    }
     App.toast('Спасибо, что поддерживаете проект!', 'ok');
   });
 
@@ -242,8 +260,9 @@
         </div>
         <div id="home-thanks"></div>`;
     },
-    // Заход на Главную: флажок «От автора» считает их, чтобы карточка не висела вечно
-    show() { App.flag.visit(); },
+    // Заход на Главную: флажок «От автора» считает их, чтобы карточка не висела вечно;
+    // салют завершённого скачивания при повторном возврате на экран не перезапускается
+    show() { App.flag.visit(); burstUntil = 0; },
     update(s) {
       const r = s.rescue || {};
       const offline = App.state.offline;
@@ -251,7 +270,18 @@
       App.html(byId('home-banner'), offline ? '' : App.actionBanner(r.action, s));
       // «Вышла версия X.Y.Z» и кнопка «Обновить программу»: не мешает, пока нужно ваше действие
       App.html(byId('home-update'), offline ? '' : App.updateBlock(s, true));
-      byId('home-hero').className = `card hero state-${offline ? 'needs_action' : r.state || 'idle'}`;
+      const hero = byId('home-hero');
+      const festive = !!(App.festive && App.festive.season());
+      const canBurst = !offline && r.state === 'done' && !!((r.summary || {}).complete)
+        && festive && !(App.festive.calm && App.festive.calm());
+      const finKey = r.finished_at || 'done';
+      if (canBurst && lastCelebratedAt !== finKey) {
+        lastCelebratedAt = finKey;
+        burstUntil = Date.now() + 2200;
+      }
+      const showBurst = canBurst && Date.now() < burstUntil;
+      const nextHeroCls = `card hero state-${offline ? 'needs_action' : r.state || 'idle'}${showBurst ? ' festive-burst' : ''}`;
+      if (hero.className !== nextHeroCls) hero.className = nextHeroCls;
       App.html(byId('home-pill'), pill(r, offline));
       App.html(byId('home-beat'), heartbeat(r, offline));
       App.html(byId('home-visual'), visual(r, offline));
@@ -269,13 +299,23 @@
       const showSafety = r.state !== 'idle' && !((r.summary || {}).complete) && !r.notice;
       App.html(byId('home-safety'), showSafety && !offline ? App.safetyNote() : '');
       App.html(byId('home-notice'), offline ? '' : App.noticeBanner(r.notice));
-      // Флажок «От автора» (flag.js) — только после удачного скачивания целиком. Тогда он и просит:
-      // плашка «Программа помогла?» рядом была бы второй просьбой подряд
+      // Флажок «От автора» (flag.js) — только после удачного скачивания целиком. Пока карточка
+      // автора раскрыта (flag.card), вторую просьбу рядом не показываем; в новогодний сезон
+      // осенние завершения с закрытой/скрытой карточкой всё равно видят сезонный баннер один раз
       const flag = App.flag.home(s, offline);
       App.html(byId('home-flag'), flag.pennant);
       App.html(byId('home-flag-card'), flag.card);
-      const moment = offline || flag.finished ? null : App.donateMoment(r, App.donateSeen.get());
-      App.html(byId('home-donate'), App.donateCard(moment, s.donation_url));
+      const sKey = App.festive && App.festive.seasonKey ? App.festive.seasonKey() : null;
+      let moment = null;
+      if (!offline && !flag.card) {
+        if (!flag.finished) {
+          moment = App.donateMoment(r, App.donateSeen.get(), sKey);
+        } else if (sKey && !flag.seasonHandled) {
+          const seen = App.donateSeen.get();
+          moment = App.donateMoment(r, { ...seen, donated: true }, sKey);
+        }
+      }
+      App.html(byId('home-donate'), App.donateCard(moment, s.donation_url, sKey));
       byId('home-donate').classList.toggle('hidden', !moment);
       const src = r.sources || {};
       App.html(byId('home-sources'), setup ? '' : App.sourceBlock('disk', src.disk, r) + App.sourceBlock('unlim', src.unlim, r));

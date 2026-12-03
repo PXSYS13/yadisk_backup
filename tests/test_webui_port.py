@@ -223,3 +223,10 @@ def test_moved_port_is_trusted_by_the_csrf_guard(monkeypatch):
     assert TestClient(webui.app, headers={"Host": "127.0.0.1:8000"}).get("/api/hello").status_code == 403
     client = TestClient(webui.app, headers={"Host": "127.0.0.1:8001", "Origin": "http://127.0.0.1:8001"})
     assert client.post("/api/settings", json={}).status_code == 200
+
+
+@pytest.mark.parametrize("value, port", [("8016", 8016), ("abc", None), ("80", None), ("99999", None), ("", None)])
+def test_only_a_valid_yadisk_port_is_fixed(monkeypatch, value, port):
+    # Ошибочный YADISK_PORT: программа берёт 8000 и может уйти с него, если он занят
+    monkeypatch.setenv("YADISK_PORT", value)
+    assert webapp.ports._env_port() == port

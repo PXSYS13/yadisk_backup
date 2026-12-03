@@ -27,19 +27,20 @@ APP_ID = "yadisk-backup"
 PORT_TRIES = 20
 
 
-def _port_from_env() -> int:
-    """Порт интерфейса. YADISK_PORT — для разработки и второй копии программы."""
+def _env_port() -> int | None:
+    """YADISK_PORT (для разработки и второй копии программы), если это допустимый порт."""
     try:
-        port = int(os.environ.get("YADISK_PORT") or 8000)
+        port = int(os.environ.get("YADISK_PORT") or 0)
     except ValueError:
-        return 8000
-    return port if 1024 <= port <= 65535 else 8000
+        return None
+    return port if 1024 <= port <= 65535 else None
 
 
 # paths уже прочитал .env: YADISK_PORT оттуда тоже учитывается
-PORT = _port_from_env()
-# Порт задан явно — не подменяем его, даже если он занят
-PORT_FIXED = bool((os.environ.get("YADISK_PORT") or "").strip())
+PORT = _env_port() or 8000
+# Порт задан явно — не подменяем его, даже если он занят. Ошибочный YADISK_PORT=abc — не «явно»:
+# программа взяла 8000 и должна уметь уйти с него, если он занят
+PORT_FIXED = _env_port() is not None
 
 # ── Защита от чужих сайтов: Host и Origin ──
 

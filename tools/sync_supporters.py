@@ -230,9 +230,11 @@ def merge(current: dict, donations: list[dict], today: str | None = None,
         "_как_заполнять": HOWTO,
         "updated": (today or date.today().isoformat()) if changed else current.get("updated"),
     }
-    # Порог «Больше всех помогли» автор ставит руками — переносим как есть
+    # Порог «Больше всех помогли» и новогоднюю цель автор ставит руками — переносим как есть
     if "top_min_rub" in current:
         out["top_min_rub"] = current["top_min_rub"]
+    if "ny_goal_rub" in current:
+        out["ny_goal_rub"] = current["ny_goal_rub"]
     out.update({
         "hidden": sorted(hidden, key=int),
         "no_message": sorted(no_message, key=int),

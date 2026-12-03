@@ -177,6 +177,10 @@
     'shield-check': '<path d="M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.6 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1.2 1.2 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
     search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
     upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
+    tree: '<path d="m17 14 3 3.3a1 1 0 0 1-.7 1.7H4.7a1 1 0 0 1-.7-1.7L7 14h-.3a1 1 0 0 1-.7-1.7L9 9h-.2A1 1 0 0 1 8 7.3L12 3l4 4.3a1 1 0 0 1-.8 1.7H15l3 3.3a1 1 0 0 1-.7 1.7z"/><path d="M12 22v-3"/>',
+    snowflake: '<path d="M2 12h20"/><path d="M12 2v20"/><path d="m4.9 4.9 14.2 14.2"/><path d="m19.1 4.9-14.2 14.2"/><path d="m9 4 3 3 3-3"/><path d="m9 20 3-3 3 3"/><path d="m4 9 3 3-3 3"/><path d="m20 9-3 3 3 3"/>',
+    gift: '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/>',
+    star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
   };
   App.icon = (name, cls = '') =>
     `<svg class="i${cls ? ` ${cls}` : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ` +
@@ -195,6 +199,8 @@
       document.documentElement.setAttribute('data-theme', theme);
       try { localStorage.setItem('yadisk-theme', theme); } catch (e) { /* приватный режим — тема до перезагрузки */ }
       App.theme.paint();
+      // Стоящий снег («меньше движения») нарисован один раз — перекрасить под новую тему
+      if (App.festive && App.festive.syncCanvas) App.festive.syncCanvas();
     },
     paint() {
       const btn = App.byId('theme-toggle');
@@ -203,6 +209,96 @@
       const label = dark ? 'Светлая тема' : 'Тёмная тема';
       App.html(btn, `${App.icon(dark ? 'sun' : 'moon')}<span>${label}</span>`);
       btn.setAttribute('aria-label', label);
+    },
+  };
+
+  // ── Новогоднее оформление: с 1 декабря по 14 января (до Старого Нового года) ──
+  // Снег и гирлянда двигаются всё время — по WCAG их должно быть можно убрать; выбор помнит браузер.
+  // Здесь сезон, тексты и выключатель; графика (снег, ёлки, снеговик) — в festive.js
+  let festiveWishIdx = 0;
+  let festivePulseTimer = null;
+  App.festive = {
+    WISHES: [
+      'Пусть все семейные фотографии и памятные видео всегда будут под рукой и в целости.',
+      'Уютной зимы, тёплого дома и побольше поводов пересматривать любимые снимки.',
+      'Пусть в новом году ни один важный файл не потеряется, а на диске всегда хватает места.',
+      'Спокойных праздников и ровной работы: пусть архив собирается тихо и без единой заботы.',
+      'Пусть новый год принесёт только добрые кадры, светлые встречи и тёплые воспоминания.',
+      'С праздником! Пусть всё дорогое сердцу хранится надёжно — и в памяти, и на компьютере.',
+    ],
+    season: (d = new Date()) => d.getMonth() === 11 || (d.getMonth() === 0 && d.getDate() <= 14),
+    seasonKey(d = new Date()) {
+      return App.festive.season(d) ? 'ny-' + (d.getMonth() === 11 ? d.getFullYear() : d.getFullYear() - 1) : null;
+    },
+    isSeasonDate(iso, d = new Date()) {
+      if (!iso || typeof iso !== 'string') return false;
+      const k = App.festive.seasonKey(d);
+      if (!k) return false;
+      const y = Number(k.slice(3));
+      return iso >= `${y}-12-01` && iso <= `${y + 1}-01-14`;
+    },
+    greeting(d = new Date()) {
+      if (d.getMonth() === 0) return { title: `С Новым ${d.getFullYear()} годом!`, sub: 'Пусть все фото и файлы будут целы' };
+      const days = 32 - d.getDate();  // 31 декабря → 1
+      return {
+        title: `С наступающим ${d.getFullYear() + 1}!`,
+        sub: days === 1 ? 'Новый год — уже этой ночью' : `До Нового года ${days} ${plural(days, 'день', 'дня', 'дней')}`,
+      };
+    },
+    wish() {
+      const list = App.festive.WISHES;
+      const msg = list[festiveWishIdx % list.length];
+      festiveWishIdx += 1;
+      App.toast(msg, 'ok', 4200);
+      const els = ['side-festive', 'home-festive-bar', 'garland']
+        .map((id) => App.byId(id))
+        .filter((el) => el && el.classList);
+      for (const el of els) el.classList.add('festive-pulse');
+      clearTimeout(festivePulseTimer);
+      festivePulseTimer = setTimeout(() => {
+        for (const el of els) el.classList.remove('festive-pulse');
+      }, 1500);
+    },
+    calm() {
+      try { return localStorage.getItem('yadisk-festive') === 'off'; } catch (e) { return false; }
+    },
+    toggle() {
+      try { localStorage.setItem('yadisk-festive', App.festive.calm() ? 'on' : 'off'); } catch (e) { /* приватный режим */ }
+      App.festive.paint();
+    },
+    paint() {
+      const root = document.documentElement;
+      const bar = App.byId('home-festive-bar');
+      // Графика и снег — в festive.js; без него остаются приветствие и обычные иконки
+      const art = App.festive.art;
+      const syncSnow = App.festive.syncCanvas || (() => {});
+      if (!App.festive.season()) {
+        root.removeAttribute('data-festive');
+        if (bar) App.html(bar, '');
+        syncSnow();
+        return;
+      }
+      const calm = App.festive.calm();
+      root.setAttribute('data-festive', calm ? 'calm' : 'on');
+      const scene = App.byId('festive-scene');
+      if (scene && art) App.html(scene, art.sceneSvg());
+      const tree = art ? art.miniTreeSvg() : App.icon('tree');
+      const g = App.festive.greeting();
+      const box = App.byId('side-festive');
+      if (box) {
+        App.html(box, `<span class="ico">${tree}</span><span class="fx-text"><b>${App.esc(g.title)}</b><span>${App.esc(g.sub)}</span></span>`);
+        box.title = 'Нажмите для новогоднего пожелания';
+      }
+      if (bar) {
+        App.html(bar, `<button type="button" class="festive-wish-btn" data-action="festive-wish"><span class="ico">${tree}</span><span class="fx-text"><b>${App.esc(g.title)}</b><span>${App.esc(g.sub)}</span></span></button><a class="festive-support-link" href="#/support">${App.icon('gift')}<span>Поддержать</span></a>`);
+      }
+      syncSnow();
+      const btn = App.byId('festive-toggle');
+      if (btn) {
+        const label = calm ? 'Вернуть снег и гирлянду' : 'Убрать снег и гирлянду';
+        App.html(btn, `${App.icon('snowflake')}<span>${label}</span>`);
+        btn.setAttribute('aria-label', label);
+      }
     },
   };
 
@@ -313,6 +409,8 @@
   // ── Действия: <button data-action="имя"> → App.actions.имя(кнопка, событие) ──
   App.action = (name, fn) => { App.actions[name] = fn; };
   App.action('theme-toggle', () => App.theme.set(App.theme.get() === 'dark' ? 'light' : 'dark'));
+  App.action('festive-toggle', () => App.festive.toggle());
+  App.action('festive-wish', () => App.festive.wish());
   document.addEventListener('click', (ev) => {
     const el = ev.target.closest('[data-action]');
     if (!el || el.disabled) return;

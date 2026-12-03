@@ -1472,12 +1472,12 @@ class Worker:
         if deferred:
             # Доступное скачано; остальное лежит на молчащих серверах — повторит Rescue
             self.say(f"storage_down | Всё доступное скачано. Ждут, когда серверы хранения Яндекса "
-                     f"оживут: {deferred} файлов. Попытки не сожжены.")
+                     f"оживут: {files_text(deferred)}. Попытки не сожжены.")
             return EXIT_DEFERRED
         failed = count_failed(DB_FILE)
         if failed:
             # Очередь пройдена, но часть файлов так и не скачалась — код 1, как у Диска
-            self.say(f"Очередь пройдена, не скачалось: {failed} файлов (см. «Подробнее» в интерфейсе)")
+            self.say(f"Очередь пройдена, не скачалось: {files_text(failed)} (см. «Подробнее» в интерфейсе)")
             return EXIT_PARTIAL
         self.say("нет работы, выход")
         return 0
@@ -1708,7 +1708,7 @@ class Worker:
                      "хранения Яндекса, которые не отвечают (пострадавшие дата-центры). Попытки не сожжены: "
                      f"файлы скачает следующая попытка. Новости: {TELEGRAM_CHANNEL}")
             self._exit(EXIT_DEFERRED)
-        self.say(f"batch {self.batch_idx}: все {deferred} файлов пачки на серверах хранения, которые не отвечают. "
+        self.say(f"batch {self.batch_idx}: все файлы пачки ({deferred}) на серверах хранения, которые не отвечают. "
                  f"Пауза {pause} с (без успеха {int(without_success // 60)} мин)")
         time.sleep(pause)
 
@@ -2026,7 +2026,7 @@ def _main_run(worker: Worker, args: argparse.Namespace) -> int:
     if args.retry_failed:
         n_res = reset_failed()
         if n_res:
-            worker.say(f"сброшено {n_res} файлов с ошибками обратно в очередь")
+            worker.say(f"вернул в очередь {files_text(n_res)} с ошибками")
 
     n_rec = recover_stuck(worker_id=worker.id)
     if n_rec:

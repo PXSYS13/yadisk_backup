@@ -152,3 +152,20 @@ def test_upload_cookies_cache_invalidates_on_file_update_and_logs_redact_json(tm
     assert "3:17000.secret" not in scrubbed
     assert "u123456789" not in scrubbed
     assert "987654" not in scrubbed
+
+
+def test_remote_dedup_counts_each_local_file_once(tmp_path: Path) -> None:
+    """Две копии одного фото в Безлимите — пропущен всё равно один локальный файл, не два."""
+    import sqlite3
+
+    from uploader.state import UploadState
+
+    st = UploadState(tmp_path / "up.db")
+    st.add_remote_entry("/photounlim/a.jpg", "a.jpg", 10, "ab" * 16)
+    st.add_remote_entry("/photounlim/a_1.jpg", "a_1.jpg", 10, "ab" * 16)
+    c = sqlite3.connect(tmp_path / "up.db")
+    c.execute("INSERT INTO upload_files (local_path, path_key, rel_path, name, size, md5) "
+              "VALUES ('x/a.jpg', 'x/a.jpg', 'a.jpg', 'a.jpg', 10, ?)", ("ab" * 16,))
+    c.commit()
+    c.close()
+    assert st.apply_remote_dedup() == 1

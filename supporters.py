@@ -23,6 +23,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import requests
+import urllib3
 
 PROJECT = Path(__file__).resolve().parent
 LOCAL_FILE = PROJECT / "supporters.json"
@@ -107,7 +108,36 @@ def normalize(raw) -> dict:
     top_min = raw.get("top_min_rub") if isinstance(raw, dict) else None
     if isinstance(top_min, int) and not isinstance(top_min, bool) and 0 <= top_min < 10 ** 9:
         result["top_min_rub"] = top_min
+    ny_goal = raw.get("ny_goal_rub") if isinstance(raw, dict) else None
+    if isinstance(ny_goal, int) and not isinstance(ny_goal, bool) and 0 <= ny_goal < 10 ** 9:
+        result["ny_goal_rub"] = ny_goal
     return result
+
+
+def active_season_year(today: date | None = None) -> int | None:
+    """Год начала новогоднего сезона (1 декабря — 14 января), иначе None."""
+    today = today or date.today()
+    if today.month == 12:
+        return today.year
+    if today.month == 1 and today.day <= 14:
+        return today.year - 1
+    return None
+
+
+def season_summary(items: list[dict], season_year: int, goal_rub: int | None = None) -> dict:
+    """Итоги новогоднего сезона (1 декабря season_year — 14 января season_year + 1)."""
+    start = f"{season_year}-12-01"
+    end = f"{season_year + 1}-01-14"
+    season_items = [x for x in items if x.get("date") and start <= x["date"] <= end]
+    return {
+        "key": f"ny-{season_year}",
+        "year": season_year,
+        "donations": len(season_items),
+        "people": count_people(season_items),
+        "wishes": sum(1 for x in season_items if x.get("message")),
+        "rub": round(sum((x["amount"] or 0) * RUB_RATE.get(x["currency"], 0) for x in season_items)),
+        "goal_rub": goal_rub if isinstance(goal_rub, int) and not isinstance(goal_rub, bool) and goal_rub > 0 else None,
+    }
 
 
 def count_people(items: list[dict]) -> int:
@@ -182,7 +212,8 @@ def fetch_remote(url: str | None = None) -> dict | None:
         if not isinstance(raw, dict) or not isinstance(raw.get("supporters"), list):
             return None
         return normalize(raw)
-    except (requests.RequestException, OSError, ValueError, UnicodeDecodeError):
+    # r.raw.read бросает ошибки urllib3 (замолчал посреди ответа, оборвал связь), а не requests
+    except (requests.RequestException, urllib3.exceptions.HTTPError, OSError, ValueError):
         return None
 
 
@@ -218,11 +249,24 @@ _DEMO = (
 )
 
 
+_DEMO_FESTIVE_MESSAGES = (
+    "С наступающим! Спасибо, что вернули все фото мамы!",
+    "С Новым годом! Пусть проект развивается и дальше",
+    "Лучшая программа, удачи и тепла в новом году!",
+)
+
+
 def demo(today: date | None = None) -> dict:
     today = today or date.today()
+    in_season = active_season_year(today) is not None
+    items = []
+    for i, (n, a, d, m) in enumerate(_DEMO):
+        msg = _DEMO_FESTIVE_MESSAGES[i] if in_season and i < len(_DEMO_FESTIVE_MESSAGES) else m
+        items.append({"name": n, "amount": a, "currency": "RUB", "date": (today - timedelta(days=d)).isoformat(),
+                      "message": msg})
     return {
         "updated": today.isoformat(),
         "source": "demo",
-        "supporters": [{"name": n, "amount": a, "currency": "RUB", "date": (today - timedelta(days=d)).isoformat(),
-                        "message": m} for n, a, d, m in _DEMO],
+        "ny_goal_rub": 20000,
+        "supporters": items,
     }

@@ -257,7 +257,7 @@ def resume_after_restart() -> bool:
 
 
 class RetryFailedPayload(BaseModel):
-    source: str = "all"  # disk | unlim | all
+    source: str = Field(default="all", pattern="^(disk|unlim|all)$")
 
 
 @router.post("/api/rescue/retry_failed")
@@ -282,13 +282,13 @@ def api_rescue_retry_failed(p: RetryFailedPayload):
     if rescue.is_running():
         ok, msg = rescue.requeue_now(p.source)
         if ok is not None:
-            return {"ok": ok, "msg": f"Вернул в очередь {n} файлов: {msg}" if ok else msg, "count": n}
+            return {"ok": ok, "msg": f"Вернул в очередь {files_text(n)}: {msg}" if ok else msg, "count": n}
         # Спасение уже заканчивало — даём ему закрыться и запускаем заново
         rescue.wait_finished(3)
     res = api_rescue_start()
     res["count"] = n
     if res.get("ok"):
-        res["msg"] = f"Вернул в очередь {n} файлов и запустил скачивание"
+        res["msg"] = f"Вернул в очередь {files_text(n)} и запустил скачивание"
     return res
 
 
@@ -570,6 +570,7 @@ def disk_clear():
     config.set_resume_pending(False)
     if rescue.is_running():
         rescue.stop()
+    rescue.forget()
     stop_and_wait(tm.stop_matching(SLOT_DISK))
     return _resp(safe_remove_db_files(paths.DB_FILE))
 
@@ -580,6 +581,7 @@ def unlim_clear():
     config.set_resume_pending(False)
     if rescue.is_running():
         rescue.stop()
+    rescue.forget()
     stop_and_wait(tm.stop_matching(UNLIM_SLOT_PREFIX))
     return _resp(safe_remove_db_files(paths.UNLIM_DB_FILE))
 

@@ -378,14 +378,16 @@ def cmd_scan(cfg: dict, args: argparse.Namespace) -> int:
         _print_note(kind, names)
     forbidden = notes.get("forbidden_folders") or []
     if forbidden:
-        print(f"Нет доступа к {len(forbidden)} папкам — их файлы не скачаются: "
+        n = len(forbidden)
+        print(f"Нет доступа к {n} {plural(n, 'папке', 'папкам', 'папкам')} — их файлы не скачаются: "
               f"{', '.join(forbidden[:5])}{' …' if len(forbidden) > 5 else ''}", flush=True)
     print(f"\nИтого: {total_files} файлов, {human_bytes(total_bytes)}")
     log.info("scan итого: %d файлов, %s; в БД %s", total_files, human_bytes(total_bytes), _stats_line())
     if unreadable:
         # Список без этих папок неполный: код 3, чтобы Web UI не запомнил его как собранный,
         # а найденные файлы всё равно уже в базе и скачаются
-        print(f"server_50x | Не удалось прочитать {len(unreadable)} папок — Яндекс не ответил. "
+        print(f"server_50x | Не удалось прочитать {len(unreadable)} "
+              f"{plural(len(unreadable), 'папку', 'папки', 'папок')} — Яндекс не ответил. "
               f"Список файлов неполный, соберу его заново при следующей попытке.", flush=True)
         log.warning("scan: не прочитано папок: %d", len(unreadable))
         return EXIT_OUTAGE
@@ -482,7 +484,8 @@ def _scan_if_empty(cfg: dict, state: State, args: argparse.Namespace) -> int | N
         return _scan_failed(code, e)
     if unreadable:
         # Найденное уже в очереди и скачается; непрочитанные папки соберутся в следующий раз
-        print(f"server_50x | Не удалось прочитать {len(unreadable)} папок — Яндекс не ответил. "
+        print(f"server_50x | Не удалось прочитать {len(unreadable)} "
+              f"{plural(len(unreadable), 'папку', 'папки', 'папок')} — Яндекс не ответил. "
               f"Скачиваю найденное, список соберу заново при следующем запуске.", flush=True)
     return None
 

@@ -1,6 +1,7 @@
 """«Нас поддерживают»: проверка списка, GitHub с запасной копией, эндпоинт."""
 
 import json
+from datetime import date
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -57,6 +58,8 @@ def test_repository_file_is_valid():
     assert data["updated"]
     if "top_min_rub" in raw:
         assert data.get("top_min_rub") == raw["top_min_rub"], "top_min_rub — целое число рублей"
+    if "ny_goal_rub" in raw:
+        assert data.get("ny_goal_rub") == raw["ny_goal_rub"], "ny_goal_rub — целое число рублей"
 
 
 def test_top_adds_up_one_person_and_skips_anonymous():
@@ -211,3 +214,87 @@ def test_invisible_characters_are_dropped_from_names_and_messages():
     raw = {"supporters": [{"name": "Ан​на‮", "message": "t​.me/канал⁦ спасибо"}]}
     item = supporters.normalize(raw)["supporters"][0]
     assert item["name"] == "Анна" and "​" not in item["message"] and "⁦" not in item["message"]
+
+
+def test_fetch_remote_survives_a_stalled_body(monkeypatch):
+    # GitHub прислал заголовки и замолчал: urllib3 бросает свою ошибку, не OSError — раньше это был 500
+    import urllib3
+
+    class Stalled:
+        status_code = 200
+
+        def __init__(self):
+            self.raw = self
+
+        def read(self, n, decode_content=True):
+            raise urllib3.exceptions.ReadTimeoutError(None, "/s.json", "read timed out")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(supporters.requests, "get", lambda url, **kw: Stalled())
+    assert supporters.fetch_remote("https://example.test/s.json") is None
+
+
+def test_ny_goal_rub_validation_and_season_summary():
+    raw = {
+        "ny_goal_rub": 20000,
+        "supporters": [
+            {"name": "Анна", "amount": 1000, "currency": "RUB", "date": "2026-12-02", "message": "С Новым годом!"},
+            {"name": "анна", "amount": 500, "currency": "RUB", "date": "2027-01-10", "message": None},
+            {"name": "Аноним", "amount": 10, "currency": "USD", "date": "2026-12-20", "message": "Удачи!"},
+            {"name": "Осенний", "amount": 5000, "currency": "RUB", "date": "2026-11-30", "message": "Осень"},
+            {"name": "Поздний", "amount": 5000, "currency": "RUB", "date": "2027-01-15", "message": "Поздно"},
+        ],
+    }
+    data = supporters.normalize(raw)
+    assert data["ny_goal_rub"] == 20000
+    assert supporters.normalize({"ny_goal_rub": 0, "supporters": []})["ny_goal_rub"] == 0
+    for bad in ("20000", -1, True, 1.5, 10 ** 9):
+        assert "ny_goal_rub" not in supporters.normalize({"ny_goal_rub": bad, "supporters": []})
+
+    assert supporters.active_season_year(date(2026, 11, 30)) is None
+    assert supporters.active_season_year(date(2026, 12, 1)) == 2026
+    assert supporters.active_season_year(date(2027, 1, 14)) == 2026
+    assert supporters.active_season_year(date(2027, 1, 15)) is None
+
+    summary = supporters.season_summary(data["supporters"], 2026, data["ny_goal_rub"])
+    assert summary == {
+        "key": "ny-2026",
+        "year": 2026,
+        "donations": 3,
+        "people": 2,
+        "wishes": 2,
+        "rub": 2400,
+        "goal_rub": 20000,
+    }
+    assert supporters.season_summary(data["supporters"], 2026, 0)["goal_rub"] is None
+    assert supporters.season_summary(data["supporters"], 2026, True)["goal_rub"] is None
+
+
+def test_api_supporters_returns_season_and_demo_wishes(monkeypatch):
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+    monkeypatch.setenv("YADISK_DEMO", "1")
+
+    monkeypatch.setattr(supporters, "active_season_year", lambda today=None: 2026)
+    monkeypatch.setattr(supporters, "demo", lambda today=None, _orig=supporters.demo: _orig(date(2026, 12, 3)))
+    in_season = client.get("/api/supporters?demo=1").json()
+    assert in_season["ny_goal_rub"] == 20000
+    assert in_season["season"] == {
+        "key": "ny-2026",
+        "year": 2026,
+        "donations": 3,
+        "people": 3,
+        "wishes": 3,
+        "rub": 1800,
+        "goal_rub": 20000,
+    }
+    assert all(item["message"] for item in in_season["supporters"][:3])
+
+    monkeypatch.setattr(supporters, "active_season_year", lambda today=None: None)
+    off_season = client.get("/api/supporters?demo=1").json()
+    assert off_season["season"] is None
+    assert off_season["supporters"][1]["message"] is None

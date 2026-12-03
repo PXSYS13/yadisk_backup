@@ -56,6 +56,7 @@ from utils import (
     classify_dir,
     compute_md5,
     ensure_utf8_stdio,
+    files_text,
     human_bytes,
     is_safe_dir,
     keep_awake,
@@ -539,7 +540,7 @@ def _run_organize(root: str, action: str) -> int:
     for cat in [DIR_PHOTO, DIR_VIDEO, DIR_AUDIO, DIR_DOC, DIR_ARCHIVE,
                 DIR_PROGRAM, DIR_OTHER]:
         if cat_n[cat]:
-            print(f"    {cat:<12} {cat_n[cat]:>6} файлов ({human_bytes(cat_b[cat])})")
+            print(f"    {cat:<12} {files_text(cat_n[cat]):>13} ({human_bytes(cat_b[cat])})")
     if examples:
         print("\n  Например:")
         for ex in examples:
@@ -566,6 +567,7 @@ def _run_organize(root: str, action: str) -> int:
     last = time.time()
     uniq_counters: dict[str, int] = {}
     moved_pairs: list[tuple[str, str]] = []
+    db_updated = 0
     for src, dst, _is_dup in plan:
         if path_key(os.path.abspath(src)) == path_key(os.path.abspath(dst)):
             continue  # Файл уже лежит в нужной папке
@@ -583,9 +585,13 @@ def _run_organize(root: str, action: str) -> int:
                 print(_printable(f"  err: {src}: {e}"))
         if time.time() - last > 5:
             print(f"  progress: {moved}/{len(plan)} (err={err})")
+            # «Остановить» обрывает процесс: новые пути — в базу по ходу, а не только в конце,
+            # иначе проверка скачанного сочтёт перенесённое пропавшим и предложит скачать заново
+            db_updated += sync_moved_paths_in_dbs(moved_pairs)
+            moved_pairs.clear()
             last = time.time()
 
-    db_updated = sync_moved_paths_in_dbs(moved_pairs)
+    db_updated += sync_moved_paths_in_dbs(moved_pairs)
     if db_updated:
         print(f"  Обновлено путей в базе: {db_updated}")
 

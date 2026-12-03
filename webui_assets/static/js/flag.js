@@ -57,13 +57,19 @@
   }
 
   // Закончилось новое удачное скачивание: пора ли снова раскрыть карточку. Пауза считается от прошлого
-  // показа до конца этого скачивания — просто зайти через месяц, без нового скачивания, мало
+  // показа до конца этого скачивания — просто зайти через месяц, без нового скачивания, мало.
+  // В новогодний сезон (seasonKey) до-сезонная пауза один раз сбрасывается
   function noteBackup(id) {
     const f = read();
     if (f.lastBackupId === id) return;
+    const sKey = App.festive && App.festive.seasonKey ? App.festive.seasonKey() : null;
+    const seasonalReset = !!(sKey && f.seasonShown !== sKey);
     const pause = (f.clickedAt ? AGAIN_CLICKED : AGAIN_DAYS) * DAY_MS;
-    if (f.lastFullAt && id * 1000 < f.lastFullAt + pause) return;
-    save({ lastFullAt: Date.now(), lastBackupId: id, visits: 0, expanded: null, dismissed: null, clickedAt: null });
+    if (!seasonalReset && f.lastFullAt && id * 1000 < f.lastFullAt + pause) return;
+    save({
+      lastFullAt: Date.now(), lastBackupId: id, visits: 0, expanded: null, dismissed: null, clickedAt: null,
+      seasonShown: sKey || f.seasonShown || null,
+    });
   }
 
   let visitPending = false;  // зашли на Главную: заход засчитаем, когда станет известно скачивание
@@ -96,11 +102,13 @@
     aria-expanded="${open}"${open ? ' aria-controls="flag-card"' : ''}>${icon('flag')}От автора</button>`;
 
   function card(s) {
+    const seasonalNote = App.festive && App.festive.seasonKey && App.festive.seasonKey()
+      ? ' К Новому году ваши поздравления из донатов попадают на праздничную доску в разделе «Поддержать».' : '';
     return `<section class="card flag-card" id="flag-card" aria-labelledby="flag-card-title">
       <div class="card-head"><span class="icon-box accent">${icon('send')}</span>
         <div class="grow"><h3 id="flag-card-title">Будем на связи</h3><span class="tiny">От автора программы</span></div>
         <button type="button" class="small ghost" data-action="flag-later">Не сейчас</button></div>
-      <p class="muted">О сбоях Яндекса и ВК пишу в канале. Программы бесплатные, взнос любой суммы — по желанию.</p>
+      <p class="muted">О сбоях Яндекса и ВК пишу в канале. Программы бесплатные, взнос любой суммы — по желанию.${seasonalNote}</p>
       <div class="row actions">${link(s.telegram_url || TELEGRAM_URL, 'Подписаться', 'btn primary', 'send', true)}${
         link(s.donation_url || DONATE_URL, 'Поддержать', 'btn', 'heart', true)}</div>
       ${appCard('vk', true)}</section>`;
@@ -113,7 +121,9 @@
     // и удачно: тогда Главная не показывает рядом вторую просьбу о поддержке
     home(s, offline) {
       const id = finished(s, offline);
-      if (!id || read().hidden) return { finished: !!id, pennant: '', card: '' };
+      const sKey = App.festive && App.festive.seasonKey ? App.festive.seasonKey() : null;
+      const f0 = read();
+      if (!id || f0.hidden) return { finished: !!id, pennant: '', card: '', seasonHandled: !!(sKey && f0.seasonShown === sKey) };
       noteBackup(id);
       if (visitPending) { noteVisit(id); visitPending = false; }
       const f = read();
@@ -121,7 +131,7 @@
       // Переливается только при первом показе; анимация в app.css — два раза, и никакой,
       // если в системе просят меньше движения
       const glow = open && (f.visits || 0) <= 1 && !f.expanded;
-      return { finished: true, pennant: pennant(open, glow), card: open ? card(s) : '' };
+      return { finished: true, pennant: pennant(open, glow), card: open ? card(s) : '', seasonHandled: !!(sKey && f.seasonShown === sKey) };
     },
     // «Поддержать»: карточки других программ (пусто, если все уже есть) и переключатель флажка
     apps() {

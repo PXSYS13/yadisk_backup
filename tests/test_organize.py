@@ -236,3 +236,16 @@ def test_cloud_folders_are_sorted_too(tmp_path, monkeypatch):
     assert not organize._is_link_or_mount(str(root / "Альбом"))
     found = {os.path.basename(f["path"]) for f in organize.scan(str(root))}
     assert found == {"a.jpg"}
+
+
+def test_move_saves_new_paths_while_sorting(monkeypatch, capsys, backup):
+    """«Остановить» посреди сортировки: база уже знает, куда уехали перенесённые файлы,
+    и проверка скачанного не посчитает их пропавшими."""
+    calls = []
+    monkeypatch.setattr(organize, "sync_moved_paths_in_dbs",
+                        lambda pairs, db_dir=None: calls.append(list(pairs)) or len(pairs))
+    clock = iter(range(0, 10**7, 10))  # каждый файл — «через 10 секунд»
+    monkeypatch.setattr(organize.time, "time", lambda: next(clock))
+    _, result, _ = _run(monkeypatch, capsys, backup, action="move")
+    assert len([c for c in calls if c]) > 1
+    assert sum(len(c) for c in calls) == result["moved"]

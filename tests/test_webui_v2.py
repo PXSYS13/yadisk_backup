@@ -200,3 +200,26 @@ def test_reason_text_plain_language():
     assert "не отвечает" in webapp.queue_db.reason_text("storage_down | x")
     assert "медлен" in webapp.queue_db.reason_text("download_timeout | x") or "долго" in webapp.queue_db.reason_text("download_timeout | x")
     assert webapp.queue_db.reason_text(None) == ""
+
+
+def test_retry_failed_counts_in_russian_and_checks_source(client, tmp_path, monkeypatch):
+    db = tmp_path / "state.db"
+    _disk_db(db, [("disk:/b.pdf", 20, "failed", "server_50x | 500", None)])
+    monkeypatch.setattr(webapp.paths, "DB_FILE", db)
+    monkeypatch.setattr(webapp.control, "api_rescue_start", lambda: {"ok": True, "msg": "Спасение запущено"})
+    r = client.post("/api/rescue/retry_failed", json={"source": "disk"}).json()
+    assert r["msg"] == "Вернул в очередь 1 файл и запустил скачивание"
+    # Неизвестный источник не запускает скачивание с «Вернул в очередь 0 файлов»
+    assert client.post("/api/rescue/retry_failed", json={"source": "foo"}).status_code == 422
+
+
+def test_forgetting_the_list_after_a_finished_run_drops_done(client, tmp_path, monkeypatch):
+    """«Забыть список файлов» после конца запуска: Главная не говорит «Готово!» о забытом списке."""
+    monkeypatch.setattr(webapp.paths, "DB_FILE", tmp_path / "state.db")
+    monkeypatch.setattr(webapp.paths, "UNLIM_DB_FILE", tmp_path / "unlim_state.db")
+    r = webapp.rescue.rescue
+    monkeypatch.setattr(r, "state", "done")
+    monkeypatch.setattr(r, "started_at", time.time() - 60)
+    monkeypatch.setattr(r, "finished_at", time.time())
+    assert client.post("/api/disk/clear").json()["ok"]
+    assert (r.state, r.started_at, r.finished_at) == ("idle", None, None)

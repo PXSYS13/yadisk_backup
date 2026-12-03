@@ -166,7 +166,7 @@
     let pct = 0;
     const tail = [];
     if (p && p.stage === 'size') {
-      text = `Смотрю, все ли файлы на месте: ${fmt.num(p.done)} из ${fmt.files(p.total)}`;
+      text = `Смотрю, все ли файлы на месте: ${fmt.num(p.done)} из ${fmt.filesOf(p.total)}`;
       pct = fmt.pct(p.done, p.total);
     } else if (p && p.stage === 'md5') {
       text = `Сверяю содержимое с Яндексом (MD5): ${fmt.bytes(p.bytes_done)} из ${fmt.bytes(p.bytes_total)}`;
@@ -543,10 +543,14 @@
       : t && !task && t.running ? (t.kind === 'unlim_verify' ? 'Сейчас идёт проверка скачанных файлов' : 'Сейчас собирается список файлов — можно после')
         : task && task.running ? 'Чистка уже идёт' : '';
     // Чистка закончилась — обновить счётчики и отметки «в Корзине» в списке
-    const seen = task && !task.running ? String(task.finished_at) : null;
-    if (seen && seen !== clean.seen) {
-      if (clean.seen !== null) { loadClean(); loadFiles(); }
+    // Первый опрос после открытия — точка отсчёта (show() сам загрузил списки); чистка, что шла
+    // в этот момент, тоже должна обновить их, когда закончится
+    const seen = task && !task.running ? String(task.finished_at) : '';
+    if (clean.seen === null) clean.seen = seen;
+    else if (seen && seen !== clean.seen) {
       clean.seen = seen;
+      loadClean();
+      loadFiles();
     }
     const d = clean.data || {};
     const off = clean.why ? ' disabled' : '';
@@ -554,7 +558,7 @@
     let actions = '';
     if (task && task.running) {
       const p = lastJson(lines, 'clean_progress | ');
-      const text = p ? `Убираю в Корзину: ${fmt.num(p.done)} из ${fmt.files(p.total)}` : 'Проверяю, что файлы лежат на компьютере…';
+      const text = p ? `Убираю в Корзину: ${fmt.num(p.done)} из ${fmt.filesOf(p.total)}` : 'Проверяю, что файлы лежат на компьютере…';
       const pct = p ? fmt.pct(p.done, p.total) : 0;
       main = `<div class="activity live">${App.icon('activity')}<span>${esc(text)}</span></div>
         <div class="bar verify-bar" role="img" aria-label="${esc(text)}"><span class="done" style="width:${pct.toFixed(2)}%"></span></div>`;
@@ -670,7 +674,8 @@
       }
       if (document.addEventListener) {
         document.addEventListener('keydown', (ev) => {
-          if (viewerAt < 0) return;
+          // Ушли с экрана с открытым просмотром — стрелки и Esc больше не его
+          if (viewerAt < 0 || App.state.route !== 'details') return;
           if (ev.key === 'Escape') closeViewer();
           else if (ev.key === 'ArrowLeft') stepViewer(-1);
           else if (ev.key === 'ArrowRight') stepViewer(1);
@@ -842,8 +847,15 @@
     if (box.checked) picked.add(box.dataset.path); else picked.delete(box.dataset.path);
     // В плитках не перерисовываем сетку: картинки не мигают
     const tile = box.closest ? box.closest('.tile') : null;
-    if (tile) { tile.classList.toggle('on', box.checked); paintCleanBar(); } else paintFiles();
+    if (tile) { tile.classList.toggle('on', box.checked); paintCleanBar(); return; }
+    paintFiles();
+    refocus('clean-pick', box.dataset.path);  // таблица перерисована — клавиатура не теряет строку
   });
+  function refocus(action, path) {
+    for (const el of document.querySelectorAll(`[data-action="${action}"]`)) {
+      if (path === undefined || el.dataset.path === path) { el.focus(); return; }
+    }
+  }
   App.action('clean-pick-shown', () => {
     const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
     const all = free.every((x) => picked.has(x.path));
@@ -898,6 +910,7 @@
     const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
     for (const x of free) { if (box.checked) picked.add(x.path); else picked.delete(x.path); }
     paintFiles();
+    refocus('clean-pick-page');
   });
   App.action('clean-pick-none', () => { picked.clear(); paintFiles(); });
   App.action('clean-choose', () => {

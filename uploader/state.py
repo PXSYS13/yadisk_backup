@@ -467,9 +467,10 @@ class UploadState:
         try:
             with sqlite_tx(c):
                 rows = c.execute(
-                    "SELECT u.id, r.file_id FROM upload_files u "
+                    # Копий одного фото в Безлимите бывает несколько: строка на локальный файл
+                    "SELECT u.id, MIN(r.file_id) AS file_id FROM upload_files u "
                     "JOIN remote_unlim_index r ON r.md5 = u.md5 AND r.size = u.size "
-                    "WHERE u.status = 'pending' AND u.md5 IS NOT NULL"
+                    "WHERE u.status = 'pending' AND u.md5 IS NOT NULL GROUP BY u.id"
                 ).fetchall()
                 if not rows:
                     return 0

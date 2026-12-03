@@ -80,6 +80,15 @@ def test_merge_keeps_the_top_threshold_set_by_hand():
     assert supporters.normalize(new)["top_min_rub"] == 1000
 
 
+def test_merge_keeps_ny_goal_rub():
+    new = ss.merge({"top_min_rub": 500, "ny_goal_rub": 20000, "supporters": []}, [donation(1)], today="2026-12-03")
+    assert new["ny_goal_rub"] == 20000
+    assert list(new)[:4] == ["_как_заполнять", "updated", "top_min_rub", "ny_goal_rub"]
+    assert supporters.normalize(new)["ny_goal_rub"] == 20000
+    again = ss.merge(json.loads(ss.dump(new)), [donation(1)], today="2026-12-04")
+    assert again == new and again["updated"] == "2026-12-03"
+
+
 class FakeResp(io.BytesIO):
     def __enter__(self):
         return self

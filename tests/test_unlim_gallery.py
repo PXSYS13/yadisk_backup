@@ -81,3 +81,16 @@ def test_without_pillow_the_browser_gets_the_original(client, folder, monkeypatc
     assert r.status_code == 200 and r.content == jpg.read_bytes()
     # HEIC и видео браузер не покажет — плитка нарисует значок
     assert client.get("/api/unlim/thumb", params={"id": "/photounlim/b.heic"}).status_code == 404
+
+
+def test_failed_thumb_leaves_no_temp_file(folder, monkeypatch):
+    pytest.importorskip("PIL.Image")
+    src = folder / "_unlim" / "a.jpg"
+    _jpeg(src)
+
+    def busy(a, b):
+        raise PermissionError("занято другим запросом")
+
+    monkeypatch.setattr(webapp.gallery.os, "replace", busy)
+    assert webapp.gallery._thumb(src, 320) is None
+    assert list(webapp.paths.UNLIM_THUMBS_DIR.glob("*.tmp")) == []

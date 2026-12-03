@@ -92,6 +92,8 @@ from utils import (
     is_local_disk_error,
     remove_preview,
     remove_quiet,
+    plural,
+    remote_parts,
     resolve_local_path,
     scrub_urls,
     short_hash,
@@ -721,7 +723,7 @@ def _download_with_retry(client: yadisk.Client, remote: str, local: str,
         # Яндекс стабильно не отдаёт файл («no more reliable hosts», обрывы) — это не
         # вина файла: откладываем до следующего раунда, а не пишем «ошибка»
         raise StorageUnavailable(FetchFailure(
-            "storage_down", f"Яндекс не отдал файл после {tries} попыток: {failure}", failure.host))
+            "storage_down", f"Яндекс не отдал файл после {tries} {plural(tries, 'попытки', 'попыток', 'попыток')}: {failure}", failure.host))
     raise FetchError(failure)
 
 
@@ -803,7 +805,8 @@ def restore_folder_dates(state: State, download_dir: str) -> int:
             modified = em if em is not None else fm
             if created is None and modified is None:
                 continue
-            local_dir = resolve_local_path(download_dir, remote_dir)
+            # Как assign_local_paths: папки чистятся без хеша («Встреча: итоги» → «Встреча_ итоги»)
+            local_dir = os.path.join(download_dir, *remote_parts(remote_dir)[1])
             merged.append((local_dir, created, modified))
         updated = apply_folder_dates(merged)
         if updated:

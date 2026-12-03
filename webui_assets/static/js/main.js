@@ -4,6 +4,8 @@
   const App = window.App;
   App.hydrateIcons();
   App.theme.paint();
+  App.festive.paint();
+  setInterval(App.festive.paint, 60 * 60 * 1000);  // отсчёт до праздника меняется раз в сутки
   App.route();
   App.startPolling();
   App.loadSupporters();

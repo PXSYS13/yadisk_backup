@@ -416,6 +416,12 @@ class Rescue:
         b = self.branches[source]
         return b.state == "needs_action" and b.action == action and not b.alive()
 
+    def forget(self) -> None:
+        """«Забыть список файлов»: Главная больше не говорит «Готово!» о забытом списке."""
+        with self._lock:
+            if not self.is_running():
+                self.state, self.started_at, self.finished_at = "idle", None, None
+
     def stop(self) -> tuple[bool, str]:
         if not self.is_running():
             return False, "Спасение не идёт"
@@ -589,7 +595,7 @@ class Rescue:
         folders, cats = self.disk_folders, self.disk_categories
         if not folders and cats is None:
             if returned:
-                self._log(f"↩️ Диск: вернул в очередь {returned} файлов, снятых прошлым выбором")
+                self._log(f"↩️ Диск: вернул в очередь файлы, снятые прошлым выбором: {files_text(returned)}")
                 self._event("disk", "info", self._returned_text(returned))
             return
         skipped = 0
@@ -630,7 +636,7 @@ class Rescue:
             # «Всё»: возвращаем то, что сняли прошлым выбором категорий
             n = unskip_category_marker(db_file, table)
             if n:
-                self._log(f"↩️ {label}: вернул в очередь {n} файлов, снятых прошлым выбором категорий")
+                self._log(f"↩️ {label}: вернул в очередь файлы, снятые прошлым выбором категорий: {files_text(n)}")
                 self._event("unlim" if table == "unlim_files" else "disk", "info", self._returned_text(n))
         else:
             self._apply_categories(db_file, table, id_col, categories, label)
@@ -901,7 +907,7 @@ class Rescue:
             with self._lock:
                 b.state = "done"
                 b.activity = ""
-                b.reason = (f"Скачано почти всё: {failed} файлов не скачались" if failed
+                b.reason = (f"Скачано почти всё: не скачалось {files_text(failed)}" if failed
                             else "Все файлы сохранены")
             self._log(f"✓ {b.label}: {b.reason}")
             self._event(b.name, "ok", f"Готово. Не скачалось: {files_text(failed)}" if failed
@@ -1052,8 +1058,10 @@ class Rescue:
             b.reset_done = True
             n = reset_transient_disk_failures()
             if n:
-                self._log(f"↩️ Диск: {n} файлов с временными ошибками снова в очереди")
-                self._event("disk", "info", f"Снова в очереди: {files_text(n)}, которые раньше не скачались")
+                self._log(f"↩️ Диск: снова в очереди {files_text(n)} с временными ошибками")
+                again = plural(n, "который раньше не скачался", "которые раньше не скачались",
+                               "которые раньше не скачались")
+                self._event("disk", "info", f"Снова в очереди: {files_text(n)}, {again}")
         explicit = self._take_relist("disk")
         folders = self.disk_folders
         rec = read_listing("disk")
@@ -1203,8 +1211,10 @@ class Rescue:
             b.reset_done = True
             n = reset_failed_files(str(paths.UNLIM_DB_FILE)) if paths.UNLIM_DB_FILE.exists() else 0
             if n:
-                self._log(f"↩️ Безлимит: {n} файлов с ошибками снова в очереди")
-                self._event("unlim", "info", f"Снова в очереди: {files_text(n)}, которые раньше не скачались")
+                self._log(f"↩️ Безлимит: снова в очереди {files_text(n)} с ошибками")
+                again = plural(n, "который раньше не скачался", "которые раньше не скачались",
+                               "которые раньше не скачались")
+                self._event("unlim", "info", f"Снова в очереди: {files_text(n)}, {again}")
         explicit = self._take_relist("unlim")
         rec = read_listing("unlim")
         if not listing_stale(rec, time.time()):
@@ -1294,7 +1304,7 @@ class Rescue:
             # не считались бы нескачанными — ветка объявила бы «все файлы сохранены»
             n = release_orphaned_unlim()
             if n:
-                self._log(f"↩️ Безлимит: {n} файлов зависли «в работе» после воркера — снова в очереди")
+                self._log(f"↩️ Безлимит: снова в очереди после зависания «в работе»: {files_text(n)}")
         return code
 
     @staticmethod

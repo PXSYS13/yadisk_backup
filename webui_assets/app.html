@@ -19,6 +19,7 @@
 </script>
 <link rel="stylesheet" href="/static/app.css?v=__APP_VERSION__">
 <script defer src="/static/js/core.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/festive.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/components.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/flag.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/screens/home.js?v=__APP_VERSION__"></script>
@@ -34,6 +35,7 @@
 <script defer src="/static/js/main.js?v=__APP_VERSION__"></script>
 </head>
 <body>
+<canvas class="festive-canvas" id="festive-canvas" aria-hidden="true"></canvas>
 <div class="app">
   <aside class="side">
     <a class="brand" href="#/home" aria-label="На главную">
@@ -61,8 +63,10 @@
     </div>
 
     <div class="side-foot">
+      <button type="button" class="side-festive" id="side-festive" data-action="festive-wish"></button>
       <a class="side-thanks hidden" id="side-thanks" href="#/support"><span class="ico" data-icon="heart"></span><span id="side-thanks-text"></span></a>
       <button type="button" class="theme-toggle" data-action="theme-toggle" id="theme-toggle" aria-label="Сменить тему">Тема</button>
+      <button type="button" class="theme-toggle festive-toggle" data-action="festive-toggle" id="festive-toggle" aria-label="Убрать снег и гирлянду"></button>
       <div class="side-links">
         <a href="/guide" target="_blank" rel="noopener">Инструкция</a>
         <a id="footer-telegram" href="https://t.me/davronsv" target="_blank" rel="noopener">Telegram</a>
@@ -72,6 +76,8 @@
   </aside>
 
   <main class="main">
+    <div class="garland" id="garland" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <div class="home-festive-bar" id="home-festive-bar"></div>
     <section id="screen-home" class="screen hidden"></section>
     <section id="screen-setup" class="screen hidden"></section>
     <section id="screen-settings" class="screen hidden"></section>
@@ -86,6 +92,7 @@
       <a href="/guide" target="_blank" rel="noopener">Инструкция</a>
       <a href="https://t.me/davronsv" target="_blank" rel="noopener">Telegram</a>
     </footer>
+    <div class="festive-scene" id="festive-scene" aria-hidden="true"></div>
   </main>
 </div>
 <div id="dialog-root"></div>

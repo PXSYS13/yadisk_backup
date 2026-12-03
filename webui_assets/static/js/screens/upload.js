@@ -14,6 +14,7 @@
   let pendingForce = false;
   let wasRunning = false;
   let filesLoading = false;
+  let filesAgain = false;
   let prefillPath = '';
   const dirtyFields = new Set();
 
@@ -79,8 +80,10 @@
   }
 
   async function loadUploadFiles() {
-    if (filesLoading) return;
+    // Фильтр поменяли, пока грузился прежний список: загрузить ещё раз, когда тот закончится
+    if (filesLoading) { filesAgain = true; return; }
     filesLoading = true;
+    filesAgain = false;
     try {
       const params = new URLSearchParams({
         status: filesFilter,
@@ -112,6 +115,7 @@
       </tr>`).join(''));
     } finally {
       filesLoading = false;
+      if (filesAgain) loadUploadFiles();
     }
   }
 
@@ -360,23 +364,27 @@
 
   App.action('up-open-settings', () => App.go('#/settings'));
 
-  App.action('up-check-cookies', (btn) => App.run(btn, async () => {
+  // App.run включает кнопку, когда запрос закончился, а задача уже идёт: без перерисовки
+  // «Загрузить» снова нажимается, и двойной щелчок запускал загрузку дважды
+  const runUp = (btn, fn) => App.run(btn, fn, { okToast: false }).finally(() => { if (upStatus) paintUpload(); });
+
+  App.action('up-check-cookies', (btn) => runUp(btn, async () => {
     const res = await App.api.post('/api/upload/cookies/check', {});
     await refreshUploadStatus(true);
     if (res.ok) App.toast('Куки проверены, связь с Яндекс.Диском активна', 'ok');
     return res;
-  }, { okToast: false }));
+  }));
 
-  App.action('up-pick', (btn) => App.run(btn, async () => {
+  App.action('up-pick', (btn) => runUp(btn, async () => {
     const res = await App.api.post('/api/upload/folder/pick', {});
     if (res.ok && res.data && res.data.picked && res.data.path) {
       byId('up-src').value = res.data.path;
       dirtyFields.delete('source_dir');
     }
     return res;
-  }, { okToast: false }));
+  }));
 
-  App.action('up-save-cfg', (btn) => App.run(btn, async () => {
+  App.action('up-save-cfg', (btn) => runUp(btn, async () => {
     const res = await App.api.post('/api/upload/settings', collectSettings());
     if (res.ok) {
       dirtyFields.clear();
@@ -384,9 +392,9 @@
     }
     await refreshUploadStatus(true);
     return res;
-  }, { okToast: false }));
+  }));
 
-  App.action('up-scan', (btn) => App.run(btn, async () => {
+  App.action('up-scan', (btn) => runUp(btn, async () => {
     const cfg = collectSettings();
     if (!cfg.source_dir) return { ok: false, error: 'Укажите папку с фото и видео' };
     const cfgRes = await App.api.post('/api/upload/settings', cfg);
@@ -396,9 +404,9 @@
     if (res.ok) wasRunning = true;
     await refreshUploadStatus(true);
     return res;
-  }, { okToast: false }));
+  }));
 
-  App.action('up-start', (btn) => App.run(btn, async () => {
+  App.action('up-start', (btn) => runUp(btn, async () => {
     const cfg = collectSettings();
     if (!cfg.source_dir) return { ok: false, error: 'Укажите папку с фото и видео' };
     const cfgRes = await App.api.post('/api/upload/settings', cfg);
@@ -411,21 +419,21 @@
     if (res.ok) wasRunning = true;
     await refreshUploadStatus(true);
     return res;
-  }, { okToast: false }));
+  }));
 
-  App.action('up-stop', (btn) => App.run(btn, async () => {
+  App.action('up-stop', (btn) => runUp(btn, async () => {
     const res = await App.api.post('/api/upload/stop', {});
     await refreshUploadStatus(true);
     return res;
-  }, { okToast: false }));
+  }));
 
-  App.action('up-retry', (btn) => App.run(btn, async () => {
+  App.action('up-retry', (btn) => runUp(btn, async () => {
     const res = await App.api.post('/api/upload/retry-failed', {});
     await refreshUploadStatus(true);
     await loadUploadFiles();
     if (res.ok) App.toast(`Возвращено в очередь: ${(res.data && res.data.requeued) || 0}`, 'ok');
     return res;
-  }, { okToast: false }));
+  }));
 
   App.action('up-reset', async (btn) => {
     const yes = await App.confirm({
@@ -435,12 +443,12 @@
       danger: true,
     });
     if (!yes) return;
-    await App.run(btn, async () => {
+    await runUp(btn, async () => {
       const res = await App.api.post('/api/upload/reset', {});
       await refreshUploadStatus(true);
       await loadUploadFiles();
       return res;
-    }, { okToast: false });
+    });
   });
 
   App.action('up-load-files', () => {
