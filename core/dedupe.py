@@ -12,10 +12,15 @@ import sqlite3
 import sys
 from collections import Counter, defaultdict
 from contextlib import closing
+from pathlib import Path
 
-from utils import ensure_utf8_stdio, is_media, sqlite_tx
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
 
-DB = os.path.join(os.path.dirname(__file__), "state.db")
+from utils import ensure_utf8_stdio, is_media, sqlite_tx  # noqa: E402
+
+DB = os.path.join(_PROJECT_ROOT, "state.db")
 
 # Приоритет папок — какой путь оставлять при дубликате
 # (раньше в списке = выше приоритет = его оставляем, остальные → skipped)
@@ -38,6 +43,9 @@ def folder_priority(path: str) -> int:
 
 def main() -> int:
     ensure_utf8_stdio()
+    if not os.path.exists(DB):
+        print(f"База {DB} ещё не создана — сначала выполните scan.")
+        return 1
 
     with closing(sqlite3.connect(DB, timeout=30, isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
@@ -84,7 +92,7 @@ def _run_dedupe(conn: sqlite3.Connection) -> int:
 
         with sqlite_tx(conn):
             conn.executemany(
-                "DELETE FROM files WHERE remote_path = ?",
+                "DELETE FROM files WHERE remote_path = ? AND status = 'pending'",
                 [(r["remote_path"],) for r in non_media],
             )
         print(f"  ✓ удалено {len(non_media)} записей\n")
@@ -106,7 +114,7 @@ def _run_dedupe(conn: sqlite3.Connection) -> int:
     groups: dict[tuple[str, int], list[sqlite3.Row]] = defaultdict(list)
     for r in rows:
         if (r["size"] or 0) > 0:
-            groups[(r["md5"], r["size"])].append(r)
+            groups[(str(r["md5"]).lower(), r["size"])].append(r)
 
     duplicates_to_skip: list[str] = []
     dup_groups = 0
@@ -145,7 +153,7 @@ def _run_dedupe(conn: sqlite3.Connection) -> int:
         with sqlite_tx(conn):
             conn.executemany(
                 "UPDATE files SET status='skipped', error='duplicate (md5 match)' "
-                "WHERE remote_path = ?",
+                "WHERE remote_path = ? AND status = 'pending'",
                 [(p,) for p in duplicates_to_skip],
             )
 

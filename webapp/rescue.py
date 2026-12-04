@@ -15,6 +15,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from file_dates import restored_count, restored_text
 from state import SELECTION_MARKERS
@@ -123,6 +124,7 @@ def launch_unlim_workers(
 # После этих кодов ветка ждёт человека: новый ключ, место на диске или подписку. Повторный сбор
 # списка после них кончится тем же
 HALT_CODES = (EXIT_AUTH, EXIT_DISK_FULL, EXIT_OVERDRAFT)
+_UNSET: Any = object()
 
 
 class Branch:
@@ -146,7 +148,6 @@ class Branch:
             self.state_since = time.time()
 
     def reset(self) -> None:
-        self.state = "off"  # off|checking|listing|downloading|waiting|done|needs_action|stopped|error
         self.action: str | None = None  # token | cookies | free_space | send_logs
         self.reason = ""                # итог простыми словами
         self.activity = ""              # что делается прямо сейчас
@@ -163,6 +164,7 @@ class Branch:
         # Список в этом запуске уже готов: «checking» дальше — подсчёт перед скачиванием после ожидания
         self.prepared = False
         self.wake.clear()
+        self.state = "off"  # off|checking|listing|downloading|waiting|done|needs_action|stopped|error
 
     @property
     def label(self) -> str:
@@ -193,7 +195,7 @@ class Rescue:
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         # Запуск задачи и «Остановить» не пересекаются: после остановки ничего не запускается
         self._launch_lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -214,7 +216,6 @@ class Rescue:
         self.disk_folders: list[str] | None = None  # None — весь Диск
         self.partial = False
         self.retry_every = retry_every_sec()
-        self._owned_slots: set[str] = set()
         # Главный поток уже дождался веток и заканчивает: перезапускать ветку поздно
         self._closing = False
         # Лента «Папка … скачана целиком»: какие папки верхнего уровня уже были скачаны
@@ -224,6 +225,31 @@ class Rescue:
         # Источники, где человек нажал «Обновить список»: их список собирается до скачивания,
         # а не после первого шага (см. Branch.list_after)
         self._relist_asked: set[str] = set()
+
+    def _set_branch(
+        self,
+        b: Branch,
+        *,
+        state: str,
+        action: Any = _UNSET,
+        reason: Any = _UNSET,
+        activity: Any = _UNSET,
+        next_retry_at: Any = _UNSET,
+        wait_kind: Any = _UNSET,
+    ) -> None:
+        """Атомарно обновляет поля ветки и её состояние под self._lock (action/reason/activity — до state)."""
+        with self._lock:
+            if action is not _UNSET:
+                b.action = action
+            if reason is not _UNSET:
+                b.reason = reason
+            if activity is not _UNSET:
+                b.activity = activity
+            if next_retry_at is not _UNSET:
+                b.next_retry_at = next_retry_at
+            if wait_kind is not _UNSET:
+                b.wait_kind = wait_kind
+            b.state = state
 
     # ── управление ──
 
@@ -235,36 +261,40 @@ class Rescue:
               disk_categories: list[str] | None = None,
               unlim_categories: list[str] | None = None,
               disk_folders: list[str] | None = None) -> tuple[bool, str]:
+        already_running = False
         with self._lock:
             if self.is_running():
-                # Повторный старт во время ожидания = «Попробовать сейчас»
-                if self._wake_waiting():
-                    return True, "Пробую отложенные файлы прямо сейчас"
-                return False, "Спасение уже идёт"
-            self._stop_evt.clear()
-            self._owned_slots.clear()
-            self._closing = False
-            self.state = "running"
-            self.log.clear()
-            self.events.clear()
-            self.started_at = time.time()
-            self.finished_at = None
-            self.workers = max(1, min(workers, MAX_UNLIM_WORKERS))
-            self.batch = max(1, min(batch, MAX_UNLIM_BATCH))
-            self.skip_disk = not do_disk
-            self.skip_unlim = not do_unlim
-            self.disk_categories = list(disk_categories) if disk_categories is not None else None
-            self.unlim_categories = list(unlim_categories) if unlim_categories is not None else None
-            self.disk_folders = list(disk_folders) if disk_folders else None
-            self.partial = False
-            self.retry_every = retry_every_sec()
-            self._folders_done, self._folders_at = None, 0.0
-            progress_meter.reset()
-            for b in self.branches.values():
-                b.reset()
-            self._thread = threading.Thread(target=self._run, daemon=True)
-            self._thread.start()
-            return True, "Спасение запущено"
+                already_running = True
+            else:
+                self._stop_evt.clear()
+                self._closing = False
+                self.state = "running"
+                self.log.clear()
+                self.events.clear()
+                self.started_at = time.time()
+                self.finished_at = None
+                self.workers = max(1, min(workers, MAX_UNLIM_WORKERS))
+                self.batch = max(1, min(batch, MAX_UNLIM_BATCH))
+                self.skip_disk = not do_disk
+                self.skip_unlim = not do_unlim
+                self.disk_categories = list(disk_categories) if disk_categories is not None else None
+                self.unlim_categories = list(unlim_categories) if unlim_categories is not None else None
+                self.disk_folders = list(disk_folders) if disk_folders else None
+                self.partial = False
+                self.retry_every = retry_every_sec()
+                self._folders_done, self._folders_at = None, 0.0
+                progress_meter.reset()
+                for b in self.branches.values():
+                    b.reset()
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+                return True, "Спасение запущено"
+        if already_running:
+            # Повторный старт во время ожидания = «Попробовать сейчас» (вне self._lock)
+            if self._wake_waiting():
+                return True, "Пробую отложенные файлы прямо сейчас"
+            return False, "Спасение уже идёт"
+        return False, "Спасение уже идёт"
 
     def retry_now(self) -> tuple[bool, str]:
         if not self.is_running():
@@ -278,14 +308,20 @@ class Rescue:
 
         None — спасение не идёт: вызывающий запускает его целиком, и ветка соберёт список.
         """
+        with self._lock:
+            if self.is_running() and not self._closing:
+                b = self.branches[source]
+                if b.state == "off":
+                    return False, f"{b.label} сейчас не скачивается — проверьте доступ в «Настройках»"
         self._forget_listing(source)
         with self._lock:
-            self._relist_asked.add(source)
             if not self.is_running() or self._closing:
+                self._relist_asked.add(source)
                 return None, ""
             b = self.branches[source]
             if b.state == "off":
                 return False, f"{b.label} сейчас не скачивается — проверьте доступ в «Настройках»"
+            self._relist_asked.add(source)
             if b.state == "listing" or (b.state == "checking" and not b.prepared):
                 return True, "Список и так собирается прямо сейчас"
             # «checking» после ожидания: ветка вот-вот качает, список соберём после этого шага
@@ -341,7 +377,7 @@ class Rescue:
     def _restart_branch(self, b: Branch) -> None:
         """Ветка закончила, а спасение ещё идёт: запускаем её снова (вызывать под self._lock)."""
         b.reset()
-        b.state = "checking"
+        self._set_branch(b, state="checking")
         target = self._run_disk if b.name == "disk" else self._run_unlim
         b.thread = threading.Thread(target=self._branch_main, args=(b, target), daemon=True)
         b.thread.start()
@@ -383,14 +419,16 @@ class Rescue:
             log.warning("не удалось запомнить сбор списка %s: %s", source, e)
 
     def _wake_waiting(self) -> bool:
-        waiting = [b for b in self.branches.values() if b.state == "waiting"]
-        if waiting:
-            clear_dead_hosts(str(paths.UNLIM_DB_FILE))
-            self._log("🔁 Повторяю отложенные файлы по запросу")
-            self._event(None, "run", "Пробую отложенные файлы прямо сейчас — по вашей просьбе")
-            for b in waiting:
-                b.wake.set()
-        return bool(waiting)
+        with self._lock:
+            waiting = [b for b in self.branches.values() if b.state == "waiting"]
+        if not waiting:
+            return False
+        clear_dead_hosts(str(paths.UNLIM_DB_FILE))
+        self._log("🔁 Повторяю отложенные файлы по запросу")
+        self._event(None, "run", "Пробую отложенные файлы прямо сейчас — по вашей просьбе")
+        for b in waiting:
+            b.wake.set()
+        return True
 
     def resume_access(self, source: str) -> bool:
         """Ключ к Диску или доступ к Безлимиту обновили: ветка, которая ждала этого, качает снова.
@@ -413,8 +451,9 @@ class Rescue:
 
     def waits_for(self, source: str, action: str) -> bool:
         """Ветка source стоит и ждёт от человека именно этого действия."""
-        b = self.branches[source]
-        return b.state == "needs_action" and b.action == action and not b.alive()
+        with self._lock:
+            b = self.branches[source]
+            return b.state == "needs_action" and b.action == action and not b.alive()
 
     def forget(self) -> None:
         """«Забыть список файлов»: Главная больше не говорит «Готово!» о забытом списке."""
@@ -441,26 +480,27 @@ class Rescue:
     # ── статус ──
 
     def status(self) -> dict:
-        if not self.started_at:
-            elapsed = None
-        elif self.finished_at:
-            elapsed = self.finished_at - self.started_at
-        else:
-            elapsed = time.time() - self.started_at
-        retry_at = [b.next_retry_at for b in self.branches.values() if b.next_retry_at]
-        return {
-            "state": self.state,
-            "running": self.is_running(),
-            "step": self._step_text(),
-            "started_at": self.started_at,
-            "elapsed": elapsed,
-            "partial": self.partial,
-            "log": list(self.log),
-            "branches": {name: b.snapshot() for name, b in self.branches.items()},
-            "next_retry_at": min(retry_at) if retry_at else None,
-            "retry_every": self.retry_every,
-            "events": list(self.events),
-        }
+        with self._lock:
+            if not self.started_at:
+                elapsed = None
+            elif self.finished_at:
+                elapsed = self.finished_at - self.started_at
+            else:
+                elapsed = time.time() - self.started_at
+            retry_at = [b.next_retry_at for b in self.branches.values() if b.next_retry_at]
+            return {
+                "state": self.state,
+                "running": self.is_running(),
+                "step": self._step_text(),
+                "started_at": self.started_at,
+                "elapsed": elapsed,
+                "partial": self.partial,
+                "log": list(self.log),
+                "branches": {name: b.snapshot() for name, b in self.branches.items()},
+                "next_retry_at": min(retry_at) if retry_at else None,
+                "retry_every": self.retry_every,
+                "events": list(self.events),
+            }
 
     def _step_text(self) -> str:
         parts = []
@@ -492,7 +532,7 @@ class Rescue:
         return self._stop_evt.is_set()
 
     def _own_start(self, slot: str, script: str, args: list[str]) -> tuple[bool, str]:
-        """Запускает задачу через tm и помечает её как свою. После «Остановить» — ничего.
+        """Запускает задачу через tm под _launch_lock. После «Остановить» — ничего.
 
         Иначе воркер, запущенный в ту же секунду, что нажали «Остановить», качал бы дальше,
         а его файлы спасение считало бы брошенными и потом скачивало второй раз.
@@ -500,10 +540,7 @@ class Rescue:
         with self._launch_lock:
             if self._stopped():
                 return False, "Скачивание остановлено"
-            ok, msg = tm.start(slot, script, args)
-            if ok:
-                self._owned_slots.add(slot)
-            return ok, msg
+            return tm.start(slot, script, args)
 
     def _wait_task(self, slot: str, on_finish_msg: str = "") -> int:
         """Ждёт задачу, которую только что запустили в слоте. -1 — спасение остановлено."""
@@ -654,11 +691,15 @@ class Rescue:
             self._event(None, "run", "Начинаю: проверяю доступ к Яндексу")
             tok: dict = {"ok": False}
             if not self.skip_disk:
-                self.branches["disk"].state = "checking"
+                self._set_branch(self.branches["disk"], state="checking")
                 self._log("🔑 Проверяю ключ доступа к Диску...")
                 tok = access.check_token(cfg["token"])
+                if self._stopped():
+                    self._branch_stopped(self.branches["disk"])
+                    self.state = "stopped"
+                    return
                 if tok.get("ok"):
-                    self._log(f"✓ Ключ работает: {tok.get('login')}, {tok.get('used', 0) / 1e9:.1f} ГБ занято")
+                    self._log(f"✓ Ключ работает, {tok.get('used', 0) / 1e9:.1f} ГБ занято")
                     self._event("disk", "ok", "Ключ доступа к Диску работает")
                 elif tok.get("unreachable"):
                     self._log("⚠️ Яндекс не ответил на проверку ключа — попробую качать, ключ, скорее всего, в порядке")
@@ -668,6 +709,11 @@ class Rescue:
             cookies: dict = {"ok": False}
             if not self.skip_unlim:
                 cookies = access.check_cookies()
+                if self._stopped():
+                    if not self.skip_disk:
+                        self._branch_stopped(self.branches["disk"])
+                    self.state = "stopped"
+                    return
                 self._log(f"{'✓' if cookies.get('ok') else '✗'} Доступ к Безлимиту: {cookies.get('msg')}")
                 if cookies.get("ok"):
                     self._event("unlim", "ok", "Доступ к Безлимиту работает")
@@ -683,7 +729,7 @@ class Rescue:
                 self._log(f"❌ {src['error']}")
                 self._event(None, "err", "Нечего скачивать: подключите Диск или Безлимит в «Настройках»")
                 for b in self.branches.values():
-                    b.state = "off"
+                    self._set_branch(b, state="off")
                 self.state = "failed"
                 config.set_resume_pending(False)
                 return
@@ -693,9 +739,9 @@ class Rescue:
                                       ("unlim", src["run_unlim"], self._run_unlim)):
                 b = self.branches[name]
                 if not run:
-                    b.state = "off"
+                    self._set_branch(b, state="off")
                     continue
-                b.state = "checking"
+                self._set_branch(b, state="checking")
                 b.thread = threading.Thread(target=self._branch_main, args=(b, target), daemon=True)
                 b.thread.start()
             self._join_branches()
@@ -749,9 +795,8 @@ class Rescue:
             target(b)
         except Exception as e:  # noqa: BLE001 — ветка не должна ронять соседнюю
             log.exception("rescue %s", b.name)
-            b.state = "error"
-            b.action = "send_logs"
-            b.reason = f"Внутренняя ошибка программы: {e}"
+            self._set_branch(b, state="error", action="send_logs",
+                             reason=f"Внутренняя ошибка программы: {e}", activity="")
             self._log(f"❌ {b.label}: {e}")
             self._event(b.name, "err", "Ошибка программы — скачайте отчёт для поддержки во вкладке «Помощь»")
 
@@ -795,14 +840,18 @@ class Rescue:
             if b.list_after and code not in HALT_CODES:
                 b.list_after = False
                 untried = self._untried(db)
-                code_list = list_late(b)
-                if code_list == -1:
+                while not self._stopped():
+                    code_list = list_late(b)
+                    if code_list == -1:
+                        return self._branch_stopped(b)
+                    if code_list == PREPARE_NEEDS_ACTION:
+                        return
+                    if code_list == 0:
+                        break
+                    if not self._after_exit(b, code_list, db, step="prepare"):
+                        return
+                else:
                     return self._branch_stopped(b)
-                if code_list == PREPARE_NEEDS_ACTION:
-                    return
-                if code_list in HALT_CODES:
-                    self._after_exit(b, code_list, db, step="prepare")
-                    return
                 if self._untried(db) > untried:
                     # В обновлённом списке есть новые файлы — их качаем сразу, а не через раунд
                     self._event(b.name, "run", "В обновлённом списке есть новые файлы — качаю их")
@@ -835,10 +884,12 @@ class Rescue:
         self._event(b.name, "ok" if got else "info", text)
 
     def _branch_stopped(self, b: Branch) -> None:
-        if b.state not in ("needs_action", "error"):
-            b.state = "stopped"
-        b.activity = ""
-        b.next_retry_at = None
+        with self._lock:
+            if b.state not in ("needs_action", "error"):
+                self._set_branch(b, state="stopped", activity="", next_retry_at=None)
+            else:
+                b.activity = ""
+                b.next_retry_at = None
 
     def _after_exit(self, b: Branch, code: int, db: tuple[Path, str, str], step: str = "download",
                     before: dict | None = None) -> bool:
@@ -849,12 +900,12 @@ class Rescue:
         before — счётчики базы до скачивания: по ним в ленту уходит итог повтора отложенных.
         """
         if code == EXIT_AUTH:
-            b.state = "needs_action"
-            b.action = "token" if b.name == "disk" else "cookies"
-            b.reason = ("Яндекс перестал принимать ключ доступа к Диску" if b.name == "disk"
-                        else "Нужно обновить доступ к Безлимиту")
-            self._log(f"🔑 {b.label}: {b.reason}. Остальное продолжает качаться")
-            self._event(b.name, "err", f"{b.reason} — эта часть на паузе")
+            action = "token" if b.name == "disk" else "cookies"
+            reason = ("Яндекс перестал принимать ключ доступа к Диску" if b.name == "disk"
+                      else "Нужно обновить доступ к Безлимиту")
+            self._set_branch(b, state="needs_action", action=action, reason=reason, activity="")
+            self._log(f"🔑 {b.label}: {reason}. Остальное продолжает качаться")
+            self._event(b.name, "err", f"{reason} — эта часть на паузе")
             return False
         if code == EXIT_DISK_FULL:
             self._halt_for_disk()
@@ -869,11 +920,9 @@ class Rescue:
             self._log(f"⚠️ {b.label}: не удалось прочитать базу после шага: {stats['error']} "
                       f"({b.odd_rounds}/{RESCUE_STUCK_ROUNDS})")
             if b.odd_rounds >= RESCUE_STUCK_ROUNDS:
-                with self._lock:
-                    b.state = "needs_action"
-                    b.action = "send_logs"
-                    b.reason = "Не получается прочитать базу данных — отправьте отчёт для поддержки"
-                self._event(b.name, "err", b.reason)
+                reason = "Не получается прочитать базу данных — отправьте отчёт для поддержки"
+                self._set_branch(b, state="needs_action", action="send_logs", reason=reason, activity="")
+                self._event(b.name, "err", reason)
                 return False
             self._event(b.name, "warn", "База данных временно занята — попробую ещё раз чуть позже")
             return self._wait_round(b, 0, outage=False, kind="crash",
@@ -904,21 +953,18 @@ class Rescue:
                 if b.relist:  # «Обновить список» нажали, пока шаг заканчивался
                     return True
             failed = int(stats.get("failed") or 0)
-            with self._lock:
-                b.state = "done"
-                b.activity = ""
-                b.reason = (f"Скачано почти всё: не скачалось {files_text(failed)}" if failed
-                            else "Все файлы сохранены")
-            self._log(f"✓ {b.label}: {b.reason}")
+            reason = (f"Скачано почти всё: не скачалось {files_text(failed)}" if failed
+                      else "Все файлы сохранены")
+            self._set_branch(b, state="done", activity="", reason=reason)
+            self._log(f"✓ {b.label}: {reason}")
             self._event(b.name, "ok", f"Готово. Не скачалось: {files_text(failed)}" if failed
                         else "Готово: все файлы сохранены")
             return False
         b.odd_rounds += 1
         self._log(f"⚠️ {b.label}: шаг завершился с кодом {code} ({b.odd_rounds}/{RESCUE_STUCK_ROUNDS})")
         if b.odd_rounds >= RESCUE_STUCK_ROUNDS:
-            b.state = "needs_action"
-            b.action = "send_logs"
-            b.reason = "Что-то пошло не так — отправьте отчёт для поддержки"
+            self._set_branch(b, state="needs_action", action="send_logs",
+                             reason="Что-то пошло не так — отправьте отчёт для поддержки", activity="")
             self._event(b.name, "err", "Не получается продолжить — скачайте отчёт для поддержки")
             return False
         self._event(b.name, "warn", "Что-то пошло не так — попробую ещё раз чуть позже")
@@ -931,13 +977,11 @@ class Rescue:
 
         Раньше это выглядело как «Яндекс не отвечает» с попыткой каждые 30 минут.
         """
-        b.state = "needs_action"
-        b.action = "overdraft"
-        b.reason = "Диск переполнен — Яндекс закрыл программам доступ к нему"
-        b.activity = ""
-        b.next_retry_at = None
-        self._log(f"📦 {b.label}: {b.reason}. Продлите подписку на место — программа продолжит с того же места")
-        self._event(b.name, "err", f"{b.reason}. Продлите подписку на место — программа продолжит "
+        reason = "Диск переполнен — Яндекс закрыл программам доступ к нему"
+        self._set_branch(b, state="needs_action", action="overdraft", reason=reason,
+                         activity="", next_retry_at=None)
+        self._log(f"📦 {b.label}: {reason}. Продлите подписку на место — программа продолжит с того же места")
+        self._event(b.name, "err", f"{reason}. Продлите подписку на место — программа продолжит "
                                    f"с того же места")
         return False
 
@@ -949,11 +993,9 @@ class Rescue:
         b.odd_rounds += 1
         self._log(f"⚠️ {b.label}: сбор списка не удался (код {code}) ({b.odd_rounds}/{RESCUE_STUCK_ROUNDS})")
         if b.odd_rounds >= RESCUE_STUCK_ROUNDS:
-            b.state = "needs_action"
-            b.action = "send_logs"
-            b.reason = "Не получается получить список файлов — отправьте отчёт для поддержки"
-            b.activity = ""
-            self._event(b.name, "err", b.reason)
+            reason = "Не получается получить список файлов — отправьте отчёт для поддержки"
+            self._set_branch(b, state="needs_action", action="send_logs", reason=reason, activity="")
+            self._event(b.name, "err", reason)
             return False
         self._event(b.name, "warn", "Не получилось получить список файлов — пробую ещё раз через минуту")
         return self._wait_round(b, 0, outage=False, kind="crash",
@@ -976,13 +1018,15 @@ class Rescue:
         with self._lock:
             if b.relist:  # «Обновить список» нажали, пока шаг заканчивался: собираем сразу, без паузы
                 return True
-            # Поля ожидания ставим ДО state="waiting", чтобы status() не увидел "waiting" с next_retry_at=None
-            b.wait_kind = kind
-            b.next_retry_at = next_at
-            b.reason = reason_text
-            b.activity = f"следующая попытка в {at}"
-            b.state = "waiting"
-        self._log(f"⏳ {b.label}: {b.reason}. Следующая попытка в {at}")
+            self._set_branch(
+                b,
+                state="waiting",
+                wait_kind=kind,
+                next_retry_at=next_at,
+                reason=reason_text,
+                activity=f"следующая попытка в {at}",
+            )
+        self._log(f"⏳ {b.label}: {reason_text}. Следующая попытка в {at}")
         if kind == "deferred":
             self._event(b.name, "wait", f"Всё доступное скачано. Ждут Яндекса: {files_text(deferred)}. Повтор в {at}")
         elif kind == "outage":
@@ -998,11 +1042,10 @@ class Rescue:
         b.wake.clear()
         with self._lock:
             if not self._stopped():
-                # Ветка больше не ждёт — до того, как пропадёт время попытки: иначе, пока она
-                # считает базу перед скачиванием, Главная писала бы «Следующая попытка в .»
-                b.state = "checking"
-            b.next_retry_at = None
-            b.wait_kind = None
+                self._set_branch(b, state="checking", next_retry_at=None, wait_kind=None)
+            else:
+                b.next_retry_at = None
+                b.wait_kind = None
         if self._stopped():
             self._branch_stopped(b)
             return False
@@ -1017,10 +1060,9 @@ class Rescue:
         self._log(f"⚠️ {b.label}: скачивание прервалось (код {code}), не тронуто файлов: {left} "
                   f"({b.odd_rounds}/{RESCUE_STUCK_ROUNDS})")
         if b.odd_rounds >= RESCUE_STUCK_ROUNDS:
-            b.state = "needs_action"
-            b.action = "send_logs"
-            b.reason = "Скачивание всё время прерывается — скачайте отчёт для поддержки"
-            self._event(b.name, "err", b.reason)
+            reason = "Скачивание всё время прерывается — скачайте отчёт для поддержки"
+            self._set_branch(b, state="needs_action", action="send_logs", reason=reason, activity="")
+            self._event(b.name, "err", reason)
             return False
         self._event(b.name, "warn", "Скачивание прервалось — пробую ещё раз через минуту")
         return self._wait_round(b, deferred, outage=False, kind="crash",
@@ -1034,10 +1076,7 @@ class Rescue:
         with self._lock:
             for x in self.branches.values():
                 if x.state != "off":
-                    x.state = "needs_action"
-                    x.action = "free_space"
-                    x.reason = reason
-                    x.activity = ""
+                    self._set_branch(x, state="needs_action", action="free_space", reason=reason, activity="")
         self._log(f"💾 {reason} — останавливаю скачивание. Освободите место или выберите другую папку")
         self._event(None, "err", f"{reason} — скачивание на паузе")
         with self._launch_lock:
@@ -1086,15 +1125,16 @@ class Rescue:
         mode, roots = disk_listing_plan(self.disk_folders, rec, time.time())
         if mode == "none":
             return 0
-        code = self._disk_list(b, mode, roots, rec)
+        code = self._disk_list(b, mode, roots, rec, allow_stale=False)
         if code == 0:
             self._apply_disk_selection()
         return code
 
-    def _disk_list(self, b: Branch, mode: str, roots: list[str] | None, rec: dict | None) -> int:
+    def _disk_list(self, b: Branch, mode: str, roots: list[str] | None, rec: dict | None,
+                   *, allow_stale: bool = True) -> int:
         """Сбор списка Диска (main.py scan). 0 — можно качать: список получен или есть прежний."""
         folders = self.disk_folders
-        b.state = "listing"
+        self._set_branch(b, state="listing")
         if mode == "new":
             self._event("disk", "run", f"Получаю у Яндекса список файлов в новых папках: {folders_text(roots)}")
         elif roots:
@@ -1107,10 +1147,8 @@ class Rescue:
             return -1
         missing, shared, forbidden = self._scan_findings() if code == 0 else ([], [], [])
         if folders and missing and set(folders) <= set(missing):
-            b.state = "needs_action"
-            b.action = "folders"
-            b.reason = "Выбранных папок больше нет на Диске"
-            b.activity = ""
+            self._set_branch(b, state="needs_action", action="folders",
+                             reason="Выбранных папок больше нет на Диске", activity="")
             self._log("📁 Диск: выбранных папок больше нет на Диске — выберите их заново в Настройках")
             self._event("disk", "err", "Выбранных папок больше нет на Диске — выберите папки заново в «Настройках»")
             return PREPARE_NEEDS_ACTION
@@ -1141,7 +1179,7 @@ class Rescue:
             self._event("disk", "ok", f"Список получен: {files_text(total)}")
         elif code in HALT_CODES:
             return code  # доступ, место или переполнение: «качаю по уже собранному» не поможет
-        elif db_has_rows(paths.DB_FILE, "files"):
+        elif allow_stale and db_has_rows(paths.DB_FILE, "files"):
             self._log(f"⚠️ Диск: список не обновился (код {code}) — качаю по уже собранному")
             self._event("disk", "warn", "Список не обновился — качаю по уже собранному")
         else:
@@ -1149,7 +1187,7 @@ class Rescue:
         return 0
 
     def _disk_download(self, b: Branch) -> int:
-        b.state = "downloading"
+        self._set_branch(b, state="downloading")
         self._event("disk", "run", "Новая попытка для отложенных файлов" if b.round > 1 else "Начинаю скачивание")
         if self._folders_done is None:
             self._watch_folders(force=True)  # папки, скачанные раньше, — без событий
@@ -1242,15 +1280,15 @@ class Rescue:
         """Сбор списка, отложенный до конца первого шага скачивания (Branch.list_after)."""
         if not listing_stale(read_listing("unlim"), time.time()):
             return 0
-        code = self._unlim_list(b)
+        code = self._unlim_list(b, allow_stale=False)
         if code == 0:
             self._apply_category_choice(paths.UNLIM_DB_FILE, "unlim_files", "file_id", self.unlim_categories,
                                         "Безлимит")
         return code
 
-    def _unlim_list(self, b: Branch) -> int:
+    def _unlim_list(self, b: Branch, *, allow_stale: bool = True) -> int:
         """Сбор списка безлимита (unlim_download.py --collect). 0 — можно качать: список получен или есть прежний."""
-        b.state = "listing"
+        self._set_branch(b, state="listing")
         self._event("unlim", "run", "Получаю у Яндекса список фото и видео")
         code = self._run_step(b, SLOT_UNLIM_COLLECT, "unlim_download.py", ["--collect"],
                               "получаю список файлов")
@@ -1264,7 +1302,7 @@ class Rescue:
             self._event("unlim", "ok", f"Список получен: {files_text(total)}")
         elif code in HALT_CODES:
             return code
-        elif db_has_rows(paths.UNLIM_DB_FILE, "unlim_files"):
+        elif allow_stale and db_has_rows(paths.UNLIM_DB_FILE, "unlim_files"):
             if unlim_has_rows_outside(paths.UNLIM_DB_FILE):
                 self._note_outside_try(time.time())
             self._log(f"⚠️ Безлимит: список не обновился (код {code}) — качаю по уже собранному")
@@ -1274,8 +1312,7 @@ class Rescue:
         return 0
 
     def _unlim_download(self, b: Branch) -> int:
-        b.state = "downloading"
-        b.activity = "скачиваю файлы"
+        self._set_branch(b, state="downloading", activity="скачиваю файлы")
         # Каждый раунд даёт молчавшим серверам ещё один шанс
         clear_dead_hosts(str(paths.UNLIM_DB_FILE))
         while True:

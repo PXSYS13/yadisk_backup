@@ -14,6 +14,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Any
 from urllib.parse import urljoin, urlparse
 import zipfile
 
@@ -21,12 +22,14 @@ import requests
 
 from sorter import paths
 from sorter.utils import (
+    _WIN_RESERVED_NAMES,
     CancelledError,
     compute_sha256,
     is_symlink_or_junction,
     redact_urls,
     to_long_path,
 )
+from utils import atomic_write_json, replace_with_retry
 
 log = logging.getLogger("photo_sorter.vision.models")
 
@@ -44,19 +47,19 @@ _MAX_ZIP_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
 _MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024  # 1 GiB
 _CACHE_MIN_FILE_BYTES = 1024 * 1024  # 1 MiB
 
-_WIN_RESERVED_NAMES = frozenset(
+_ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
     }
 )
 
 _SHA256_CACHE_LOCK = threading.RLock()
 _SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_ORT_PROVIDERS_LOCK = threading.Lock()
+_ORT_PROVIDERS_CACHE: dict[str, Any] = {"key": None, "providers": None}
 
 
 @dataclass(frozen=True)
@@ -154,7 +157,18 @@ def select_ort_providers(prefer_gpu: bool = True) -> list[str]:
     try:
         import onnxruntime as ort
 
-        available = list(ort.get_available_providers())
+        getter = getattr(ort, "get_available_providers", None)
+        cache_key = (id(ort), getter)
+        with _ORT_PROVIDERS_LOCK:
+            if _ORT_PROVIDERS_CACHE["key"] == cache_key and _ORT_PROVIDERS_CACHE["providers"] is not None:
+                available = _ORT_PROVIDERS_CACHE["providers"]
+            else:
+                available = None
+        if available is None:
+            available = tuple(ort.get_available_providers())
+            with _ORT_PROVIDERS_LOCK:
+                _ORT_PROVIDERS_CACHE["key"] = cache_key
+                _ORT_PROVIDERS_CACHE["providers"] = available
     except Exception as exc:  # noqa: BLE001
         log.warning(
             "Не удалось получить список провайдеров ONNX Runtime (%s) — используется CPUExecutionProvider",
@@ -313,6 +327,17 @@ def safe_extract_zip(
     return extracted
 
 
+def _validate_download_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Загрузка моделей разрешена только по HTTPS: {redact_urls(url)}")
+    host = (parsed.hostname or "").lower()
+    if not host or host not in _ALLOWED_DOWNLOAD_HOSTS:
+        raise ValueError(
+            f"Заблокирована загрузка моделей с неразрешённого хоста '{host}': {redact_urls(url)}"
+        )
+
+
 def download_file(
     url: str,
     dst_path: Path | str,
@@ -324,9 +349,7 @@ def download_file(
     chunk_size: int = 256 * 1024,
 ) -> str:
     """Потоково скачивает файл по HTTPS в случайный .part с расчётом SHA-256 и лимитом 1 ГБ."""
-    parsed_initial = urlparse(url)
-    if parsed_initial.scheme.lower() != "https":
-        raise ValueError(f"Загрузка моделей разрешена только по HTTPS: {redact_urls(url)}")
+    _validate_download_url(url)
 
     target = Path(dst_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -356,17 +379,15 @@ def download_file(
                     if not loc:
                         raise RuntimeError("Сервер вернул пустой заголовок Location при перенаправлении")
                     next_url = urljoin(current_url, loc)
-                    if urlparse(next_url).scheme.lower() != "https":
-                        raise ValueError(
-                            f"Заблокировано небезопасное перенаправление загрузки (не HTTPS): "
-                            f"{redact_urls(next_url)}"
-                        )
+                    _validate_download_url(next_url)
                     current_url = next_url
                     continue
 
                 resp.raise_for_status()
                 raw_len = resp.headers.get("Content-Length")
+                content_encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
                 total: int | None = None
+                expected_content_len: int | None = None
                 if raw_len and raw_len.isdigit():
                     total = int(raw_len)
                     if total > _MAX_DOWNLOAD_BYTES:
@@ -374,6 +395,8 @@ def download_file(
                             f"Размер архива моделей превышает допустимый лимит "
                             f"({total} > {_MAX_DOWNLOAD_BYTES} байт)"
                         )
+                    if not content_encoding or content_encoding == "identity":
+                        expected_content_len = total
 
                 fd, tmp_name = tempfile.mkstemp(
                     dir=to_long_path(os.fspath(target.parent)),
@@ -397,6 +420,12 @@ def download_file(
                         hasher.update(chunk)
                         if progress_cb is not None:
                             progress_cb(downloaded, total)
+
+                if expected_content_len is not None and downloaded != expected_content_len:
+                    raise RuntimeError(
+                        f"Загрузка {target.name} оборвалась: получено {downloaded} из "
+                        f"{expected_content_len} байт (Content-Length)"
+                    )
                 break
         else:
             raise RuntimeError(
@@ -430,7 +459,8 @@ def download_file(
             _unlink_quietly(part_path)
         raise
 
-    assert part_path is not None
+    if part_path is None:
+        raise RuntimeError("Внутренняя ошибка загрузки: временный файл не был создан")
     digest = hasher.hexdigest()
     if expected_sha256 is not None and digest.lower() != expected_sha256.strip().lower():
         _unlink_quietly(part_path)
@@ -439,7 +469,7 @@ def download_file(
             f"ожидалось {expected_sha256}, получено {digest}"
         )
 
-    os.replace(to_long_path(str(part_path)), to_long_path(str(target)))
+    replace_with_retry(part_path, target)
     return digest
 
 
@@ -467,21 +497,7 @@ def _write_manifest(
         "zip_sha256": zip_sha256,
         "files": dict(sorted(file_hashes.items())),
     }
-    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".manifest.", suffix=".part", dir=os.fspath(pack_dir)
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
-        os.replace(to_long_path(str(tmp_path)), to_long_path(str(manifest_path)))
-    finally:
-        if tmp_path.exists():
-            try:
-                os.unlink(to_long_path(str(tmp_path)))
-            except OSError:
-                pass
+    atomic_write_json(manifest_path, payload)
     return manifest_path
 
 
@@ -653,20 +669,29 @@ def ensure_model_pack(
     root.mkdir(parents=True, exist_ok=True)
     zip_path = root / f".{spec.name}.download.zip"
     staging_dir = root / f".{spec.name}.staging"
+    backup_dir = root / f".{spec.name}.bak"
 
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_lp = to_long_path(str(staging_dir))
+    if os.path.exists(staging_lp):
+        shutil.rmtree(staging_lp, ignore_errors=True)
 
+    effective_zip_sha = expected_zip_sha256 or spec.zip_sha256
     effective_file_shas: Mapping[str, str] | None = (
         expected_file_sha256s if expected_file_sha256s is not None else spec.file_sha256s
     )
+    if effective_zip_sha is None and not effective_file_shas:
+        log.warning(
+            "Для пакета моделей '%s' не заданы эталонные SHA-256 — загрузка выполняется "
+            "только с доверенных хостов GitHub с проверкой Content-Length и фиксацией manifest.json",
+            spec.name,
+        )
 
     try:
         zip_digest = download_file(
             spec.url,
             zip_path,
             timeout=timeout,
-            expected_sha256=expected_zip_sha256 or spec.zip_sha256,
+            expected_sha256=effective_zip_sha,
             progress_cb=progress_cb,
             stop_event=stop_event,
         )
@@ -710,12 +735,34 @@ def ensure_model_pack(
             file_hashes=file_hashes,
         )
 
-        if pack_dir.exists():
-            shutil.rmtree(pack_dir)
-        os.replace(to_long_path(str(staging_dir)), to_long_path(str(pack_dir)))
+        backup_lp = to_long_path(str(backup_dir))
+        pack_lp = to_long_path(str(pack_dir))
+        if os.path.exists(backup_lp):
+            shutil.rmtree(backup_lp)
+
+        moved_old_to_bak = False
+        if os.path.exists(pack_lp):
+            replace_with_retry(pack_dir, backup_dir)
+            moved_old_to_bak = True
+        try:
+            replace_with_retry(staging_dir, pack_dir)
+        except BaseException:
+            if moved_old_to_bak and os.path.exists(backup_lp) and not os.path.exists(pack_lp):
+                try:
+                    replace_with_retry(backup_dir, pack_dir)
+                except OSError as restore_exc:
+                    log.error(
+                        "Не удалось восстановить предыдущий пакет моделей %s из %s: %s",
+                        pack_dir,
+                        backup_dir,
+                        restore_exc,
+                    )
+            raise
+        if moved_old_to_bak and os.path.exists(backup_lp):
+            shutil.rmtree(backup_lp, ignore_errors=True)
     finally:
         _unlink_quietly(zip_path)
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+        if os.path.exists(staging_lp):
+            shutil.rmtree(staging_lp, ignore_errors=True)
 
     return _pack_paths_for(spec, pack_dir)

@@ -237,3 +237,41 @@ def test_headers_go_only_to_the_first_request(tmp_path):
                                    expected_size=4, headers={"Authorization": "OAuth t"})
     assert failure is None
     assert seen == {"dl": {"Authorization": "OAuth t"}, "s1klg.storage.yandex.net": None}
+
+
+def test_too_many_redirects_returns_refused_failure(tmp_path):
+    closed = []
+
+    class TrackedStream(_Stream):
+        def close(self):
+            closed.append(1)
+
+        def __exit__(self, *a):
+            closed.append(1)
+            return False
+
+    class LoopSession:
+        def __init__(self):
+            self.n = 0
+
+        def get(self, url, stream=False, timeout=None, allow_redirects=True):
+            self.n += 1
+            return TrackedStream(status=302, headers={"Location": f"https://s{self.n}.storage.yandex.net/next"})
+
+    s = LoopSession()
+    written, host, failure = sf.fetch_to_file(s, "https://dl/start", str(tmp_path / "f.part"), expected_size=4)
+    assert written == 0
+    assert host == f"s{sf._MAX_REDIRECTS}.storage.yandex.net"
+    assert failure is not None and failure.kind == "refused"
+    assert "слишком много редиректов (HTTP 302)" in failure.text
+    assert len(closed) >= sf._MAX_REDIRECTS + 1
+
+
+def test_redirect_without_location_returns_refused_failure(tmp_path):
+    class NoLocSession:
+        def get(self, url, stream=False, timeout=None, allow_redirects=True):
+            return _Stream(status=302, headers={})
+
+    written, _host, failure = sf.fetch_to_file(NoLocSession(), "https://dl/start", str(tmp_path / "f.part"))
+    assert written == 0 and failure is not None and failure.kind == "refused"
+    assert "HTTP 302" in failure.text

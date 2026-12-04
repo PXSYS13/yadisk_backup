@@ -214,27 +214,42 @@
     const st = s.settings || {};
     for (const [field, value] of [['gentle', st.gentle], ['previews', st.previews], ['resume', st.resume]]) {
       const input = byId('set-root').querySelector(`[data-field="opt-${field}"]`);
-      if (input && document.activeElement !== input) input.checked = !!value;
+      if (input && !input.disabled && document.activeElement !== input) input.checked = !!value;
     }
     const running = !!(s.pipeline && s.pipeline.running);
     for (const btn of byId('set-root').querySelectorAll('[data-danger]')) btn.disabled = running;
     App.text(byId('set-danger-note'), running ? 'Сначала остановите скачивание.' : '');
   }
 
+  let revealAccessTimer = null;
+  let revealFoldersTimer = null;
+  let watchTimer = null;
+
   // Раскрыть строку «Доступа» или показать папки — куда позвала кнопка (go-access, go-folders)
   function reveal() {
     const focus = App.pendingAccessFocus;
     App.pendingAccessFocus = null;
     if (focus) {
-      setTimeout(() => {
-        App.Access.open(byId('set-access'), focus);
-        const row = byId('set-access').querySelector(`[data-row="${focus}"]`);
+      clearTimeout(revealAccessTimer);
+      revealAccessTimer = setTimeout(() => {
+        revealAccessTimer = null;
+        if (App.state.route !== 'settings') return;
+        const accessEl = byId('set-access');
+        if (!accessEl) return;
+        App.Access.open(accessEl, focus);
+        const row = accessEl.querySelector(`[data-row="${focus}"]`);
         if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }, 50);
     }
     if (App.pendingFoldersFocus) {
       App.pendingFoldersFocus = false;
-      setTimeout(() => byId('set-folders').scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+      clearTimeout(revealFoldersTimer);
+      revealFoldersTimer = setTimeout(() => {
+        revealFoldersTimer = null;
+        if (App.state.route !== 'settings') return;
+        const foldersEl = byId('set-folders');
+        if (foldersEl) foldersEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 50);
     }
   }
 
@@ -267,14 +282,30 @@
 
   // Подсветка раздела в оглавлении слева — того, что сейчас на экране
   function watchSections() {
-    if (observer || typeof IntersectionObserver === 'undefined') return;
+    if (observer || typeof IntersectionObserver === 'undefined' || App.state.route !== 'settings') return;
     observer = new IntersectionObserver((entries) => {
       for (const e of entries) {
         if (!e.isIntersecting) continue;
         for (const btn of document.querySelectorAll('#set-nav button')) btn.classList.toggle('active', btn.dataset.target === e.target.id);
       }
     }, { rootMargin: '-15% 0px -70% 0px' });
-    for (const [id] of SECTIONS) observer.observe(byId(id));
+    for (const [id] of SECTIONS) {
+      const sec = byId(id);
+      if (sec) observer.observe(sec);
+    }
+  }
+
+  function stopWatchingSections() {
+    clearTimeout(watchTimer);
+    watchTimer = null;
+    clearTimeout(revealAccessTimer);
+    revealAccessTimer = null;
+    clearTimeout(revealFoldersTimer);
+    revealFoldersTimer = null;
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
   }
 
   App.screens.settings = {
@@ -316,7 +347,7 @@
                 <div class="panel-sec" id="set-what-types">
                   <div class="row" style="justify-content:space-between;margin-bottom:12px">
                     <div class="section-title" style="margin:0">Типы файлов</div>
-                    <button class="link" data-action="settings-all" id="set-all">Отметить всё</button></div>
+                    <button type="button" class="link" data-action="settings-all" id="set-all">Отметить всё</button></div>
                   <div id="set-types"></div>
                   <p class="tiny" style="margin-top:12px">Это только фильтр скачивания: файлы лягут в те же папки, что на Диске.
                     В общие папки «Фото», «Документы» и другие их собирает только «Сортировка» — если вы сами её запустите.</p>
@@ -324,8 +355,8 @@
               </div>
               <div class="savebar hidden" id="set-savebar" role="region" aria-label="Несохранённые изменения" style="margin-top:16px">
                 <p><span class="dot wait"></span>Есть несохранённые изменения</p>
-                <div class="row"><button data-action="settings-reset">Отменить</button>
-                  <button class="primary" data-action="settings-save-what" id="set-save">Сохранить</button></div>
+                <div class="row"><button type="button" data-action="settings-reset">Отменить</button>
+                  <button type="button" class="primary" data-action="settings-save-what" id="set-save">Сохранить</button></div>
               </div>
             </section>
             <section id="set-sec-extra">${head('Дополнительно', 'Обычно менять ничего не нужно. Переключатели сохраняются сразу.')}
@@ -358,8 +389,8 @@
                 Но файлы, которые вы перенесли из папки в другое место (например, на внешний диск), программа
                 скачает заново — она узнает скачанное только по папке.</p>
                 <div class="row" style="margin-top:12px">
-                  <button class="danger" data-danger="1" data-action="forget-list" data-source="disk">Забыть список файлов Диска</button>
-                  <button class="danger" data-danger="1" data-action="forget-list" data-source="unlim">Забыть список файлов Безлимита</button>
+                  <button type="button" class="danger" data-danger="1" data-action="forget-list" data-source="disk">Забыть список файлов Диска</button>
+                  <button type="button" class="danger" data-danger="1" data-action="forget-list" data-source="unlim">Забыть список файлов Безлимита</button>
                 </div><p class="tiny" id="set-danger-note"></p></div></details></div></section>
           </div>
         </div>`;
@@ -377,8 +408,12 @@
       paintSavebar();
       paintNotify();
       loadCounts();
-      setTimeout(watchSections, 0);
+      clearTimeout(watchTimer);
+      watchTimer = setTimeout(() => { watchTimer = null; watchSections(); }, 0);
       reveal();
+    },
+    hide() {
+      stopWatchingSections();
     },
     reveal,
     update(s) {
@@ -473,13 +508,10 @@
     paintSavebar();
   });
 
-  App.action('settings-toggle', (input) => {
-    // Флажок: событие click приходит до смены состояния — читаем после
-    setTimeout(async () => {
-      const want = input.checked;
-      const res = await App.run(null, () => App.api.post('/api/settings', { [input.dataset.option]: want }));
-      if (!res || res.ok === false) input.checked = !want;
-    }, 0);
+  App.action('settings-toggle', async (input) => {
+    const want = input.checked;
+    const res = await App.run(input, () => App.api.post('/api/settings', { [input.dataset.option]: want }));
+    if (!res || res.ok === false) input.checked = !want;
   });
 
   // Флажок уже переключился: checked — то, чего хочет человек. Разрешение спрашиваем сразу,

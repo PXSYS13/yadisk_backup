@@ -295,3 +295,144 @@ def test_people_degraded_mode_when_optional_deps_missing(monkeypatch) -> None:
         resp = getattr(c, method)(url, json=payload)
         assert resp.status_code == 503, (url, resp.status_code, resp.text)
         assert "onnxruntime" in resp.json()["detail"]
+
+
+def test_sorter_manager_frozen_config_order_cancelled_rollback_and_single_model_verify(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """M12 & координация: frozen_check под _lock, порядок save_config, частичный % отката, без двойной SHA-256."""
+    import threading
+
+    import pytest
+
+    from sorter.organizer import SortOptions, build_sort_plan, execute_sort_plan
+    from sorter.vision.models import ModelPackPaths
+    from sorter.webapp import config as sorter_cfg
+    from sorter.webapp import manager as sorter_mgr
+    from webapp.tasks import tm
+
+    src1 = tmp_path / "src1"
+    src2 = tmp_path / "src2"
+    dst = tmp_path / "dst"
+    src1.mkdir()
+    src2.mkdir()
+    _make_portrait(src1 / "a.jpg", (200, 60, 60), "2023:05:01 12:00:00")
+
+    # 1. frozen_check блокирует запуск под _lock
+    tm.freeze("Идёт обновление программы")
+    try:
+        with pytest.raises(sorter_mgr.TaskBusyError, match="обновление"):
+            sorter_mgr.manager.start_scan(str(src1))
+        with pytest.raises(sorter_mgr.TaskBusyError, match="обновление"):
+            sorter_mgr.manager.start_cluster()
+    finally:
+        tm.unfreeze()
+
+    # 2. Конкурентный start_scan при занятом менеджере НЕ перезаписывает конфиг
+    sorter_cfg.save_config({"source_dir": str(src1), "model_pack": "antelopev2"})
+    gate = threading.Event()
+    started = threading.Event()
+
+    def _blocking_factory(_pack: str, _gpu: bool) -> VisionEngine:
+        started.set()
+        gate.wait(timeout=5.0)
+        return VisionEngine(
+            FakeFaceDetector(),
+            FakeFaceEmbedder(),
+            crops_dir=webapp.paths.PEOPLE_CROPS_DIR,
+            thumbs_dir=webapp.paths.PEOPLE_THUMBS_DIR,
+        )
+
+    mgr = sorter_mgr.TaskManager(engine_factory=_blocking_factory)
+    try:
+        mgr.start_scan(str(src1), recluster=False)
+        assert started.wait(timeout=5.0)
+        with pytest.raises(sorter_mgr.TaskBusyError):
+            mgr.start_scan(str(src2), model_pack="buffalo_l")
+        # Конфиг остался от первого скана, второй не успел его переписать
+        cfg_now = sorter_cfg.get_config()
+        assert cfg_now["source_dir"] == str(src1)
+        assert cfg_now["model_pack"] == "antelopev2"
+    finally:
+        gate.set()
+        mgr.wait(timeout=5.0)
+
+    # 3. Прерванный откат сохраняет реальный частичный процент (не 100%)
+    for i in range(3):
+        _make_portrait(src2 / f"p{i}.jpg", (100 + i * 20, 80, 180), f"2023:06:0{i + 1} 12:00:00")
+    with SorterState(webapp.paths.PEOPLE_DB_FILE) as st:
+        st.clear_all()
+        for i in range(3):
+            p = src2 / f"p{i}.jpg"
+            stat_res = p.stat()
+            st.upsert_media_file(
+                local_path=str(p),
+                rel_path=p.name,
+                source_root=str(src2),
+                media_kind="photo",
+                size=stat_res.st_size,
+                mtime_ns=stat_res.st_mtime_ns,
+                shot_ts=1_685_600_000.0 + i * 86400,
+                date_source="exif",
+                scan_status="scanned",
+            )
+        plan = build_sort_plan(st, SortOptions(source_dir=str(src2), target_dir=str(dst), mode="copy"))
+        exec_res = execute_sort_plan(st, plan)
+        assert exec_res.done_ops == 3
+
+    rb_mgr = sorter_mgr.TaskManager()
+    real_rb = sorter_mgr.rollback_sort_run
+
+    def _cancel_after_first(state, run_id, *, stop_event=None, progress_cb=None):
+        def _wrapped_cb(ev):
+            if progress_cb is not None:
+                progress_cb(ev)
+            if int(ev.get("processed", 0)) >= 1 and stop_event is not None:
+                stop_event.set()
+
+        return real_rb(state, run_id, stop_event=stop_event, progress_cb=_wrapped_cb)
+
+    monkeypatch.setattr(sorter_mgr, "rollback_sort_run", _cancel_after_first)
+    rb_mgr.start_rollback(exec_res.run_id)
+    assert rb_mgr.wait(timeout=5.0)
+    st_after = rb_mgr.status_dict()
+    assert st_after["phase"] == "cancelled"
+    assert st_after["progress"]["done"] == 1
+    assert st_after["progress"]["total"] == 3
+    assert st_after["progress"]["percent"] < 100.0
+
+    # 4. ensure_model_pack не вызывается повторно внутри VisionEngine.from_model_pack
+    ensure_calls: list[str] = []
+    passed_pack_paths: list[object] = []
+    fake_pack = ModelPackPaths(
+        pack_name="antelopev2",
+        pack_dir=tmp_path / ".models" / "antelopev2",
+        detector_path=tmp_path / "det.onnx",
+        embedder_path=tmp_path / "emb.onnx",
+        genderage_path=tmp_path / "ga.onnx",
+    )
+
+    def _fake_ensure(pack_name: str, **_kw: object) -> ModelPackPaths:
+        ensure_calls.append(pack_name)
+        return fake_pack
+
+    def _fake_from_model_pack(cls, pack_name: str = "antelopev2", **kw: object) -> VisionEngine:
+        passed_pack_paths.append(kw.get("pack_paths"))
+        return VisionEngine(
+            FakeFaceDetector(),
+            FakeFaceEmbedder(),
+            crops_dir=webapp.paths.PEOPLE_CROPS_DIR,
+            thumbs_dir=webapp.paths.PEOPLE_THUMBS_DIR,
+        )
+
+    monkeypatch.setattr(sorter_mgr, "is_model_pack_ready", lambda _p: False)
+    monkeypatch.setattr(sorter_mgr, "ensure_model_pack", _fake_ensure)
+    monkeypatch.setattr(VisionEngine, "from_model_pack", classmethod(_fake_from_model_pack))
+
+    with SorterState(webapp.paths.PEOPLE_DB_FILE) as st:
+        st.clear_all()
+    dl_mgr = sorter_mgr.TaskManager()
+    dl_mgr.start_scan(str(src1), recluster=False, model_pack="antelopev2")
+    assert dl_mgr.wait(timeout=5.0)
+    assert ensure_calls == ["antelopev2"]
+    assert passed_pack_paths == [fake_pack]

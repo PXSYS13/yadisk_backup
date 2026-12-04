@@ -21,11 +21,11 @@ import requests
 from dotenv import load_dotenv
 
 from storage_fetch import response_trace  # noqa: F401 — заодно реэкспорт для воркера и тестов
-from utils import path_key, set_aside, sqlite_tx
+from utils import path_key, scrub_urls, set_aside, sqlite_tx
 
 log = logging.getLogger("unlim")
 
-PROJECT = os.path.dirname(os.path.abspath(__file__))
+PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(PROJECT, ".env"))
 
 COOKIES_FILE = os.path.join(PROJECT, "cookies.json")
@@ -376,18 +376,41 @@ def expired_required_cookies(cookies: list, now: float | None = None) -> list[st
 
 
 def missing_required_cookies(cookies: list, now: float | None = None) -> list[str]:
-    """Какие из обязательных кук отсутствуют (или имеют пустое/истёкшее значение)."""
+    """Какие из обязательных кук отсутствуют на выбранном домене Яндекса (или пусты/истекли).
+
+    Все 3 обязательные куки должны действовать на одном домене Яндекса (или без указания домена).
+    Если все 3 куки валидны, но целиком пришли с чужих доменов, возвращает пустой список —
+    вызывающий foreign_cookie_domains назовёт чужой домен пользователю.
+    """
     now = time.time() if now is None else now
-    names: set[str] = set()
+    by_tld: dict[str, set[str]] = {tld: set() for tld in YANDEX_COOKIE_DOMAINS}
+    generic: set[str] = set()
+    foreign_names: set[str] = set()
     for c in cookies:
         if not isinstance(c, dict):
             continue
         name = c.get("name")
         if name not in REQUIRED_COOKIES:
             continue
-        if isinstance(c.get("value"), str) and c.get("value").strip("\r\n") and not _is_expired(c, now):
-            names.add(name)
-    return [n for n in REQUIRED_COOKIES if n not in names]
+        if not _clean_cookie_value(c.get("value")) or _is_expired(c, now):
+            continue
+        cbd = cookie_base_domain(c.get("domain"))
+        if cbd == "":
+            generic.add(name)
+        elif cbd in by_tld:
+            by_tld[cbd].add(name)
+        else:
+            foreign_names.add(name)
+    if any(by_tld.values()) or generic:
+        for tld in YANDEX_COOKIE_DOMAINS:
+            if set(REQUIRED_COOKIES) <= (by_tld[tld] | generic):
+                return []
+        best_tld = max(YANDEX_COOKIE_DOMAINS, key=lambda t: len(by_tld[t]))
+        have = by_tld[best_tld] | generic
+        return [n for n in REQUIRED_COOKIES if n not in have]
+    if set(REQUIRED_COOKIES) <= foreign_names:
+        return []
+    return [n for n in REQUIRED_COOKIES if n not in foreign_names]
 
 
 def foreign_cookie_domains(cookies: list) -> list[str]:
@@ -485,8 +508,11 @@ def load_cookies(cookies_file: str | None = None) -> CookieJarDict:
             "Нет cookies.json — сначала экспортируй куки из браузера. "
             "См. README раздел про куки."
         )
-    with open(path, encoding="utf-8-sig") as f:
-        text = f.read()
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise CookiesFormatError(f"Не удалось прочитать cookies.json: {e}") from None
     raw = parse_cookies_text(text)
     if not isinstance(raw, list):
         raise CookiesFormatError("cookies.json должен быть массивом (формат Cookie-Editor)")
@@ -523,7 +549,7 @@ def make_session(cookies: dict[str, str] | None = None,
         name = _clean_cookie_name(k)
         value = _clean_cookie_value(v)
         if name and value:
-            s.cookies.set(name, value, domain=f".{tld}")
+            s.cookies.set(name, value, domain=f".{tld}", secure=True)
     return s
 
 
@@ -632,36 +658,50 @@ def api_call(s: requests.Session, sk: str, uid: str, method: str,
             if _is_captcha_response(r):
                 wait = 30 + att * 30
                 last_err = f"HTTP {r.status_code}: Яндекс показал капчу"
-                log.warning(f"{method} капча (HTTP {r.status_code}) → sleep {wait}с")
-                time.sleep(wait)
+                if att + 1 < retries:
+                    log.warning("%s капча (HTTP %s) → sleep %dс", method, r.status_code, wait)
+                    time.sleep(wait)
+                else:
+                    log.warning("%s капча (HTTP %s), попытки исчерпаны", method, r.status_code)
                 continue
             if r.status_code == 200:
                 try:
                     data = r.json()
                 except Exception as e:
-                    raise RuntimeError(f"{method}: ответ не JSON: {r.text[:200]}") from e
+                    raise RuntimeError(f"{method}: ответ не JSON: {scrub_urls(r.text[:200])}") from e
                 # mpfs/list отвечает списком, остальные методы — объектом
                 if not isinstance(data, (dict, list)):
                     raise RuntimeError(f"{method}: неожиданный формат ответа: {type(data).__name__}")
                 if isinstance(data, dict) and "error" in data and is_json_auth_error(data.get("error")):
-                    raise AuthExpiredError(f"Сессия/sk истекли: {str(data.get('error'))[:120]}")
+                    raise AuthExpiredError(f"Сессия/sk истекли: {scrub_urls(str(data.get('error'))[:120])}")
                 return data
             if r.status_code in (401, 403):
                 raise AuthExpiredError(f"Сессия истекла (HTTP {r.status_code})")
-            last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+            last_err = f"HTTP {r.status_code}: {scrub_urls(r.text[:200])}"
             if r.status_code == 429:
                 wait = 30 + att * 30
-                log.warning(f"{method} HTTP 429 (Лимит запросов Яндекса) → sleep {wait}с")
-                time.sleep(wait)
+                if att + 1 < retries:
+                    log.warning("%s HTTP 429 (Лимит запросов Яндекса) → sleep %dс", method, wait)
+                    time.sleep(wait)
+                else:
+                    log.warning("%s HTTP 429 (Лимит запросов Яндекса), попытки исчерпаны", method)
                 continue
             if r.status_code >= 500:
-                log.warning(f"{method} HTTP {r.status_code} (Сбой узлов Яндекса / дата-центра) → повтор через {2 ** att}с")
-            time.sleep(2 ** att)
+                if att + 1 < retries:
+                    log.warning("%s HTTP %s (Сбой узлов Яндекса / дата-центра) → повтор через %dс",
+                                method, r.status_code, 2 ** att)
+                else:
+                    log.warning("%s HTTP %s (Сбой узлов Яндекса / дата-центра), попытки исчерпаны",
+                                method, r.status_code)
+            if att + 1 < retries:
+                time.sleep(2 ** att)
         except AuthExpiredError:
             raise
         except Exception as e:
-            last_err = str(e)
-            time.sleep(2 ** att)
+            last_err = scrub_urls(e)
+            log.warning("%s ошибка (попытка %d/%d): %s", method, att + 1, retries, last_err)
+            if att + 1 < retries:
+                time.sleep(2 ** att)
     raise RuntimeError(f"{method}: {last_err} (Проблема на стороне серверов Яндекса. Новости и статус: https://t.me/davronsv)")
 
 
@@ -670,9 +710,13 @@ def api_call(s: requests.Session, sk: str, uid: str, method: str,
 
 def connect_unlim_db(db_path: str | None = None, timeout: float = 60) -> sqlite3.Connection:
     """Соединение с unlim_state.db, строки — sqlite3.Row. WAL задаётся при инициализации схемы."""
-    c = sqlite3.connect(db_path or UNLIM_DB_FILE, timeout=timeout)
-    c.execute("PRAGMA synchronous=NORMAL")
-    c.row_factory = sqlite3.Row
+    c = sqlite3.connect(db_path or UNLIM_DB_FILE, timeout=timeout, isolation_level=None)
+    try:
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.row_factory = sqlite3.Row
+    except BaseException:
+        c.close()
+        raise
     return c
 
 
@@ -752,16 +796,37 @@ def ensure_unlim_schema(db_path: str | None = None) -> None:
                 cols.add("attempts")
             if cols and "storage_host" not in cols:
                 _add_column(c, "ALTER TABLE unlim_files ADD COLUMN storage_host TEXT")
+                cols.add("storage_host")
             if cols and "preview_path" not in cols:
                 _add_column(c, "ALTER TABLE unlim_files ADD COLUMN preview_path TEXT")
+                cols.add("preview_path")
             # file_time — дата для копии (съёмки или загрузки, секунды эпохи); dated — с какой
             # file_time уже сверили дату скачанной копии (file_dates)
             # trashed_at — когда чистка (unlim_clean.py) убрала скачанный файл в Корзину Яндекса
             for col in ("file_time", "dated", "trashed_at"):
                 if cols and col not in cols:
                     _add_column(c, f"ALTER TABLE unlim_files ADD COLUMN {col} REAL")
+                    cols.add(col)
             if {"status", "attempts", "assigned_at"}.issubset(cols):
                 c.execute("CREATE INDEX IF NOT EXISTS idx_unlim_pending ON unlim_files(status, attempts, assigned_at)")
+            if {"status", "size"}.issubset(cols):
+                c.execute("CREATE INDEX IF NOT EXISTS idx_unlim_status_size ON unlim_files(status, size)")
+            if "preview_path" in cols:
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_unlim_previews ON unlim_files(preview_path) "
+                    "WHERE preview_path IS NOT NULL"
+                )
+            if "downloaded_at" in cols:
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_unlim_dl_at ON unlim_files(downloaded_at DESC) "
+                    "WHERE downloaded_at IS NOT NULL"
+                )
+                if "status" in cols:
+                    c.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_unlim_dl_norm "
+                        "ON unlim_files(replace(downloaded_at, 'T', ' ') DESC, status) "
+                        "WHERE downloaded_at IS NOT NULL"
+                    )
             # Общие для всех воркеров значения: пауза по 429, молчащие серверы хранения
             c.execute("CREATE TABLE IF NOT EXISTS unlim_meta (key TEXT PRIMARY KEY, value TEXT)")
             c.execute(VERIFY_PROBLEMS_SCHEMA)
@@ -776,13 +841,12 @@ def ensure_unlim_schema(db_path: str | None = None) -> None:
 
 def get_unlim_verify_cache(db_path: str | None = None) -> dict[str, tuple[int, int, str]]:
     """Кэш проверенных MD5 для Безлимита: path_key(local_path) → (size, mtime_ns, md5)."""
-    from utils import path_key
-
     db_path = db_path or UNLIM_DB_FILE
     if not os.path.exists(db_path):
         return {}
-    c = connect_unlim_db(db_path)
+    c = None
     try:
+        c = connect_unlim_db(db_path)
         if not c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='unlim_verify_cache'"
         ).fetchone():
@@ -791,10 +855,12 @@ def get_unlim_verify_cache(db_path: str | None = None) -> dict[str, tuple[int, i
             path_key(r["local_path"]): (int(r["size"]), int(r["mtime_ns"]), str(r["md5"]))
             for r in c.execute("SELECT local_path, size, mtime_ns, md5 FROM unlim_verify_cache")
         }
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        log.warning("unlim_verify_cache: не удалось прочитать кэш MD5: %s", e)
         return {}
     finally:
-        c.close()
+        if c is not None:
+            c.close()
 
 
 def save_unlim_verify_cache(entries: list[tuple[str, int, int, str]], db_path: str | None = None) -> None:
@@ -803,11 +869,12 @@ def save_unlim_verify_cache(entries: list[tuple[str, int, int, str]], db_path: s
         return
     db_path = db_path or UNLIM_DB_FILE
     ensure_unlim_schema(db_path)
+    rows = [(path_key(lp), int(size), int(mtime_ns), str(md5)) for lp, size, mtime_ns, md5 in entries]
     with unlim_tx(db_path) as c:
         c.executemany(
             "INSERT OR REPLACE INTO unlim_verify_cache (local_path, size, mtime_ns, md5) "
             "VALUES (?, ?, ?, ?)",
-            entries,
+            rows,
         )
 
 
@@ -815,8 +882,13 @@ def save_unlim_verify_cache(entries: list[tuple[str, int, int, str]], db_path: s
 ensure_attempts_column = ensure_unlim_schema
 
 
+_dead_hosts_epoch = 0
+
+
 def clear_dead_hosts(db_path: str | None = None) -> int:
     """Забывает молчащие серверы хранения: в новом раунде каждый пробуется снова."""
+    global _dead_hosts_epoch
+    _dead_hosts_epoch += 1
     db_path = db_path or UNLIM_DB_FILE
     if not os.path.exists(db_path):
         return 0

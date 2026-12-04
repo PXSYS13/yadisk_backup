@@ -40,6 +40,15 @@ _VALID_LAYOUTS: frozenset[str] = frozenset({"people_first", "dual"})
 _VALID_GROUP_POLICIES: frozenset[str] = frozenset({"each_person", "shared_folder", "priority"})
 _VALID_FALLBACK_POLICIES: frozenset[str] = frozenset({"folder", "skip"})
 
+
+def is_path_inside_real(child_path: str, root_real: str) -> bool:
+    """Проверяет, что child_path лежит внутри заранее вычисленного realpath-ключа root_real."""
+    try:
+        child_real = path_key(os.path.realpath(to_long_path(child_path)))
+        return os.path.commonpath([root_real, child_real]) == root_real
+    except (OSError, ValueError):
+        return False
+
 _TOP_LEVEL_ORDER: dict[str, int] = {
     "Люди": 0,
     "Совместные": 1,
@@ -596,10 +605,11 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
     missing_on_disk = 0
     scan_error_skipped = 0
     unscanned_no_faces = 0
+    source_real = path_key(os.path.realpath(to_long_path(source_dir)))
 
     for media in all_media:
         src_path = str(media["local_path"])
-        if not is_path_inside(src_path, source_dir):
+        if not is_path_inside_real(src_path, source_real):
             continue
 
         scan_status = str(media.get("scan_status") or "")

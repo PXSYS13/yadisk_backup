@@ -1180,3 +1180,61 @@ def test_install_waits_until_the_release_is_known(app_dir, monkeypatch):
     monkeypatch.setitem(webapp.updates._state, "latest", None)
     assert su.start_install() == (False, su.NO_OFFER_TEXT)
     assert not webapp.tasks.tm.frozen()  # отказ до заморозки задач
+
+
+def test_env_update_url_is_ignored_while_test_hook_works(app_dir, monkeypatch):
+    """Переменная окружения YADISK_UPDATE_URL больше не подменяет источник; для тестов есть _TEST_UPDATE_URL."""
+    seen: list[str] = []
+
+    def fake_download(url, dest, progress=None, **kw):
+        seen.append(url)
+        raise su.UpdateError("стоп")
+
+    monkeypatch.setattr(su, "download_zip", fake_download)
+    monkeypatch.setenv("YADISK_UPDATE_URL", "https://evil.example/payload.zip")
+    assert su.start_install()[0]
+    _finish()
+    assert seen == ["https://github.com/PXSYS13/yadisk_backup/archive/refs/tags/v3.1.0.zip"]
+
+    seen.clear()
+    monkeypatch.setattr(su, "_TEST_UPDATE_URL", "http://127.0.0.1:9999/test.zip")
+    assert su.start_install()[0]
+    _finish()
+    assert seen == ["http://127.0.0.1:9999/test.zip"]
+
+
+def test_busy_text_for_unlim_clean_points_to_unlim_details():
+    msg = su.busy_text(["unlim_clean"])
+    assert "Безлимит" in msg and "Подробнее" in msg
+
+
+def test_restart_timer_stored_and_cancelled_by_cancel_timers(monkeypatch):
+    cancelled: list[str] = []
+
+    class FakeTimer:
+        def __init__(self, delay, fn):
+            self.delay = delay
+            self.fn = fn
+            self.daemon = False
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            cancelled.append("cancelled")
+
+    monkeypatch.setattr(su.threading, "Timer", FakeTimer)
+    monkeypatch.setattr(su, "restart_mode", lambda: "auto")
+    monkeypatch.setattr(su, "_write_marker", lambda *a, **k: None)
+    monkeypatch.setattr(su, "_job", su._new_job())
+    su._installed("9.9.9", "backup/old")
+    assert su._restart_timer is not None
+    su.cancel_timers()
+    assert su._restart_timer is None and cancelled == ["cancelled"]
+
+
+def test_bad_part_rejects_windows_reserved_with_trailing_spaces():
+    assert su._bad_part("CON .txt") is True
+    assert su._bad_part("nul  ") is True
+    assert su._bad_part("COM1 .py") is True
+    assert su._bad_part("normal.py") is False

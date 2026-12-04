@@ -126,7 +126,11 @@ class State:
         self._lock = threading.Lock()  # для редких операций над schema
         self._all_conns: list[sqlite3.Connection] = []
         self._all_conns_lock = threading.Lock()
-        self._init_schema()
+        try:
+            self._init_schema()
+        except BaseException:
+            self.close()
+            raise
 
     # ── низкоуровневое ────────────────────────────────────────────────
 
@@ -139,9 +143,13 @@ class State:
                 isolation_level=None,  # autocommit; явные транзакции через BEGIN
                 check_same_thread=False,
             )
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA foreign_keys=ON;")
-            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                conn.row_factory = sqlite3.Row
+            except BaseException:
+                conn.close()
+                raise
             self._tls.conn = conn
             with self._all_conns_lock:
                 self._all_conns.append(conn)
@@ -173,6 +181,18 @@ class State:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_files_undated ON files(status) "
                 "WHERE modified IS NOT NULL AND (dated IS NULL OR dated <> modified)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_files_dl_at ON files(downloaded_at DESC) "
+                "WHERE downloaded_at IS NOT NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_files_dl_norm ON files(replace(downloaded_at, 'T', ' ') DESC, status) "
+                "WHERE downloaded_at IS NOT NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_files_part_named ON files(remote_path) "
+                "WHERE remote_path LIKE '%.part' OR local_path LIKE '%.part'"
             )
 
     @contextmanager
@@ -257,9 +277,9 @@ class State:
         оригинал теперь на месте, превью пора убрать (downloader удаляет файл и
         зовёт clear_previews). Если дата уже выставлена при скачивании, передаётся dated."""
         with self._tx() as conn:
-            preview = self._preview_of(conn, remote_path)
             if dated is not None:
-                conn.execute(
+                return self._update_returning_preview(
+                    conn,
                     """
                     UPDATE files
                        SET status = 'downloaded',
@@ -271,27 +291,28 @@ class State:
                      WHERE remote_path = ?
                     """,
                     (local_path, _utc_now(), dated, remote_path),
+                    remote_path,
                 )
-            else:
-                conn.execute(
-                    """
-                    UPDATE files
-                       SET status = 'downloaded',
-                           local_path = ?,
-                           error = NULL,
-                           storage_host = NULL,
-                           downloaded_at = ?
-                     WHERE remote_path = ?
-                    """,
-                    (local_path, _utc_now(), remote_path),
-                )
-        return preview
+            return self._update_returning_preview(
+                conn,
+                """
+                UPDATE files
+                   SET status = 'downloaded',
+                       local_path = ?,
+                       error = NULL,
+                       storage_host = NULL,
+                       downloaded_at = ?
+                 WHERE remote_path = ?
+                """,
+                (local_path, _utc_now(), remote_path),
+                remote_path,
+            )
 
     def mark_skipped(self, remote_path: str, local_path: str) -> str | None:
         """Файл уже лежит в папке (докачка). Возвращает превью, как mark_downloaded."""
         with self._tx() as conn:
-            preview = self._preview_of(conn, remote_path)
-            conn.execute(
+            return self._update_returning_preview(
+                conn,
                 """
                 UPDATE files
                    SET status = 'skipped',
@@ -302,7 +323,25 @@ class State:
                  WHERE remote_path = ?
                 """,
                 (local_path, _utc_now(), remote_path),
+                remote_path,
             )
+
+    @staticmethod
+    def _update_returning_preview(
+        conn: sqlite3.Connection,
+        sql: str,
+        params: tuple,
+        remote_path: str,
+    ) -> str | None:
+        if sqlite3.sqlite_version_info >= (3, 35, 0):
+            cur = conn.execute(sql + " RETURNING preview_path", params)
+            try:
+                row = cur.fetchone()
+            finally:
+                cur.close()
+            return row["preview_path"] if row else None
+        preview = State._preview_of(conn, remote_path)
+        conn.execute(sql, params)
         return preview
 
     @staticmethod
@@ -632,7 +671,7 @@ class State:
 
     def save_verify_cache(self, entries: Iterable[tuple[str, int, int, str]]) -> None:
         """Сохраняет (local_path, size, mtime_ns, md5) для ускорения повторных проверок."""
-        rows = list(entries)
+        rows = [(path_key(lp), int(size), int(mtime_ns), str(md5)) for lp, size, mtime_ns, md5 in entries]
         if not rows:
             return
         with self._tx() as conn:

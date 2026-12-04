@@ -148,3 +148,461 @@ def test_disk_lines_never_claim_that_yandex_refuses_unlim(monkeypatch):
     # А у воркера безлимита те же отказы — по-прежнему повод для объяснения
     diag = _diag(monkeypatch, {"unlim_w1": _Task(["[w1] refused | HTTP 403"] * 3, alive=True)})
     assert diag["kind"] == "bulk_disabled"
+
+
+def test_task_read_closes_stdout_wait_or_kill_reaps_and_redact_hides_input():
+    """Task._read закрывает stdout в finally, wait_or_kill ждёт после kill, _redact_cmd маскирует --input."""
+    import io
+    import subprocess
+    from fastapi import HTTPException
+
+    class ClosedTrackingStream(io.StringIO):
+        def __init__(self):
+            super().__init__("hello\n")
+            self.was_closed = False
+
+        def close(self):
+            self.was_closed = True
+            super().close()
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = ClosedTrackingStream()
+            self.waits: list[float | None] = []
+            self.killed = False
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            if len(self.waits) == 1 and timeout == 0.01:
+                raise subprocess.TimeoutExpired("cmd", timeout)
+            return 0
+
+        def kill(self):
+            self.killed = True
+
+    proc = FakeProc()
+    task = webapp.tasks.Task("disk", proc, cmd=["organize.py", "--input", "/secret/dir", "--root=/secret/root"])
+    task.thread.join(2)
+    assert proc.stdout.was_closed is True
+
+    proc2 = FakeProc()
+    task2 = webapp.tasks.Task("disk", proc2)
+    task2.thread.join(2)
+    proc2.waits.clear()
+    task2.wait_or_kill(timeout=0.01)
+    assert proc2.killed is True and proc2.waits == [0.01, 2.0]
+
+    redacted = webapp.tasks._redact_cmd(["organize.py", "--input", "C:/Users/me/photos", "--input=/secret/b", "--root", "D:/x"])
+    assert "Users" not in redacted and "/secret/b" not in redacted and "D:/x" not in redacted
+    assert redacted.count("<folder>") == 3
+
+    tm = webapp.tasks.tm
+    tm.freeze("идёт обновление")
+    try:
+        with pytest.raises(HTTPException) as exc:
+            webapp.tasks.check_not_frozen()
+        assert exc.value.status_code == 409
+    finally:
+        tm.unfreeze()
+
+
+def test_task_manager_stop_and_start_join_outside_lock(monkeypatch):
+    """TaskManager.stop() и start() вызывают join() вне self._lock, чтобы /api/status не висел."""
+    tm = webapp.tasks.TaskManager()
+    lock_free_on_join: list[bool] = []
+
+    class FakeTask:
+        def __init__(self, alive_val: bool):
+            self._alive = alive_val
+
+        def alive(self):
+            return self._alive
+
+        def terminate(self):
+            self._alive = False
+
+        def wait_or_kill(self, timeout=5.0):
+            pass
+
+        def join(self, timeout=2.0):
+            acquired = tm._lock.acquire(blocking=False)
+            if acquired:
+                tm._lock.release()
+            lock_free_on_join.append(acquired)
+
+        def close(self):
+            pass
+
+    tm._tasks["disk"] = FakeTask(True)
+    ok, _ = tm.stop("disk")
+    assert ok is True and lock_free_on_join == [True]
+
+    # Перезапуск слота после мёртвой задачи также делает join() вне self._lock
+    lock_free_on_join.clear()
+    tm._tasks["disk"] = FakeTask(False)
+    monkeypatch.setattr(tm, "_spawn_locked", lambda slot, script, args: (True, "ok"))
+    ok2, _ = tm.start("disk", "main.py", ["scan"])
+    assert ok2 is True and lock_free_on_join == [True]
+
+
+def test_env_set_many_verified_rolls_back_on_verify_failure(tmp_path, monkeypatch):
+    """env_set_many_verified при провале проверки откатывает .env до прежних байт."""
+    import webapp.config
+    import webapp.paths
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("GENTLE_MODE=0\n", encoding="utf-8")
+    monkeypatch.setattr(webapp.paths, "ENV_FILE", env_file)
+    monkeypatch.setenv("GENTLE_MODE", "0")
+
+    # Вторая переменная содержит ${UNDEF} -> python-dotenv раскроет её в пустую строку и проверка упадёт
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc:
+        webapp.config.env_set_many_verified({"GENTLE_MODE": "1", "BAD_KEY": "${NONEXISTENT_VAR}"})
+    assert exc.value.status_code == 500
+
+    assert env_file.read_text(encoding="utf-8") == "GENTLE_MODE=0\n"
+    assert webapp.config.get_settings()["gentle"] is False
+
+
+def test_queue_db_exact_prefix_corrupt_stats_and_pending_only_filter(tmp_path, monkeypatch):
+    """Точный префикс без LIKE-подстановки '_', полный формат db_stats при ошибке, filter_to_categories только pending."""
+    import webapp.paths
+
+    db = tmp_path / "state.db"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE TABLE files (remote_path TEXT PRIMARY KEY, size INTEGER, md5 TEXT,"
+        " status TEXT NOT NULL DEFAULT 'pending', local_path TEXT, error TEXT, downloaded_at TIMESTAMP);"
+        "INSERT INTO files (remote_path, size, status, error) VALUES "
+        " ('disk:/real.jpg', 1, 'failed', 'local_disk | full'),"
+        " ('disk:/fake.jpg', 1, 'failed', 'localXdisk | not a match'),"
+        " ('disk:/done.pdf', 1, 'downloaded', NULL),"
+        " ('disk:/pend.pdf', 1, 'pending', NULL);"
+    )
+    con.close()
+    monkeypatch.setattr(webapp.paths, "DB_FILE", db)
+
+    assert webapp.queue_db.reset_transient_disk_failures() == 1
+    assert webapp.queue_db.filter_to_categories(db, "files", "remote_path", ["photos"]) == (1, 1)
+
+    con = sqlite3.connect(db)
+    rows = dict(con.execute("SELECT remote_path, status FROM files").fetchall())
+    con.close()
+    assert rows["disk:/real.jpg"] == "pending"
+    assert rows["disk:/fake.jpg"] == "failed"  # '_' не сработал как wildcard!
+    assert rows["disk:/done.pdf"] == "downloaded"  # downloaded не тронут
+    assert rows["disk:/pend.pdf"] == "skipped"  # pending перешёл в skipped
+
+    bad_db = tmp_path / "corrupt.db"
+    bad_db.write_bytes(b"not a sqlite database")
+    stats = webapp.queue_db.db_stats(bad_db)
+    assert set(webapp.queue_db.empty_db_stats()) <= set(stats)
+    assert stats["recent"] == [] and "error" in stats
+
+
+def test_control_relist_and_retry_block_before_db_mutation_when_organizing(tmp_path, monkeypatch):
+    """api_rescue_relist и api_rescue_retry_failed при активном переносе сортировки не трогают БД."""
+    import webapp.control
+    import webapp.paths
+
+    db = tmp_path / "state.db"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE TABLE files (remote_path TEXT PRIMARY KEY, status TEXT, error TEXT);"
+        "INSERT INTO files VALUES ('disk:/a.jpg', 'failed', 'bad');"
+    )
+    con.close()
+    monkeypatch.setattr(webapp.paths, "DB_FILE", db)
+    monkeypatch.setattr(webapp.control, "organize_moving", lambda: True)
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+
+    r1 = client.post("/api/rescue/relist", json={"source": "disk"}).json()
+    r2 = client.post("/api/rescue/retry_failed", json={"source": "disk"}).json()
+    assert r1["ok"] is False and "сортировк" in r1["msg"]
+    assert r2["ok"] is False and "сортировк" in r2["msg"]
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT status FROM files").fetchone()[0] == "failed"
+    con.close()
+
+    # Реэкспорты из вынесенных модулей сохранены на webapp.control
+    for attr in ("verify_running", "clean_running", "busy_msg", "is_safe_organize_path", "VERIFY_TASKS"):
+        assert hasattr(webapp.control, attr)
+
+
+def test_people_sort_move_blocked_while_rescue_or_verify_and_invalid_merged_name(monkeypatch):
+    """people.py: перенос файлов запрещён при активном rescue/verify; невалидное merged_name отбивается до слияния."""
+    import webapp.control
+    import webapp.people
+    import webapp.rescue
+
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+    monkeypatch.setattr(webapp.rescue.rescue, "is_running", lambda: True)
+    r = client.post("/api/people/sort/start", json={"allow_move": True, "mode": "move"})
+    assert r.status_code == 409
+
+    monkeypatch.setattr(webapp.rescue.rescue, "is_running", lambda: False)
+    monkeypatch.setattr(webapp.control, "verify_running", lambda: True)
+    r2 = client.post("/api/people/sort/start", json={"allow_move": True, "mode": "move"})
+    assert r2.status_code == 409
+
+    r3 = client.post(
+        "/api/people/age-bridges/decision",
+        json={"person_a_id": 1, "person_b_id": 2, "decision": "merge", "merged_name": "bad\x00name"},
+    )
+    assert r3.status_code == 400
+
+
+def test_upload_unlim_read_endpoints_do_not_create_db_when_missing(tmp_path, monkeypatch):
+    """GET /api/upload/files и /api/upload/export.csv не создают upload_unlim_state.db, если её нет."""
+    from uploader import paths as up_paths
+
+    missing = tmp_path / "missing_upload.db"
+    monkeypatch.setattr(up_paths, "DB_FILE", missing)
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+
+    r1 = client.get("/api/upload/files")
+    assert r1.status_code == 200 and r1.json()["items"] == [] and r1.json()["total"] == 0
+    r2 = client.get("/api/upload/export.csv")
+    assert r2.status_code == 200 and "Относительный путь" in r2.text
+    assert not missing.exists()
+
+
+def test_webui_contracts_version_router_order_and_shutdown_cancels_update_timers(tmp_path, monkeypatch):
+    """webui.APP_VERSION импортируется, порядок роутеров сохранён, shutdown отменяет таймеры selfupdate."""
+    from uploader import paths as up_paths
+    import webapp.selfupdate
+
+    assert isinstance(webui.APP_VERSION, str) and webui.APP_VERSION
+    monkeypatch.setattr(up_paths, "DB_FILE", tmp_path / "no_upload.db")
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+    # Если бы file_list (/api/{source}/files) стоял раньше upload_unlim, /api/upload/files вернул бы 400
+    assert client.get("/api/upload/files").status_code == 200
+    assert client.get("/api/people/status").status_code in (200, 503)
+    assert client.get("/api/unlim/thumb", params={"id": "missing"}).status_code == 404
+
+    cancelled = []
+    import webapp.rescue
+
+    monkeypatch.setattr(webapp.selfupdate, "cancel_timers", lambda: cancelled.append(True))
+    monkeypatch.setattr(webapp.rescue.rescue, "stop", lambda: None)
+    monkeypatch.setattr(webapp.tasks.tm, "stop_matching", lambda p: [])
+    monkeypatch.setattr(webapp.diagnostics, "health_monitor", None)
+    webui._shutdown_subsystems()
+    assert cancelled == [True]
+
+
+def test_mutual_exclusion_people_clean_organize_and_person_name_validation(monkeypatch, tmp_path):
+    """Взаимоисключение people <-> clean/organize; валидация имени в PATCH и split."""
+    import webapp.control
+    import webapp.people
+
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+
+    # 1. clean_running блокирует /api/people/sort/start с allow_move=True
+    monkeypatch.setattr(webapp.control, "clean_running", lambda: True)
+    r_sort = client.post("/api/people/sort/start", json={"allow_move": True, "mode": "move"})
+    assert r_sort.status_code == 409
+
+    # 2. people_moving блокирует /api/organize (action="move") и /api/unlim/clean/start
+    monkeypatch.setattr(webapp.control, "clean_running", lambda: False)
+    monkeypatch.setattr(webapp.people, "people_moving", lambda: True)
+    dl = tmp_path / "dl"
+    dl.mkdir()
+    r_org_move = client.post("/api/organize", json={"input": str(dl), "action": "move"}).json()
+    assert r_org_move["ok"] is False and "людям" in r_org_move["msg"]
+
+    r_clean = client.post("/api/unlim/clean/start", json={"all": True}).json()
+    assert r_clean["ok"] is False and "людям" in r_clean["msg"]
+
+    # 3. Валидация имени в PATCH и split (управляющие символы / длина > 200)
+    monkeypatch.setattr(webapp.people, "people_moving", lambda: False)
+    if webapp.people.PEOPLE_AVAILABLE:
+        from sorter import paths as s_paths
+        from sorter.state import SorterState
+
+        monkeypatch.setattr(s_paths, "DB_FILE", tmp_path / "people.db")
+        with SorterState(s_paths.DB_FILE) as st:
+            pid = st.create_person(name="Исходное")
+        bad_patch = client.patch(f"/api/people/persons/{pid}", json={"name": "плохо\x07имя"})
+        assert bad_patch.status_code == 400
+        long_patch = client.patch(f"/api/people/persons/{pid}", json={"name": "А" * 201})
+        assert long_patch.status_code == 400
+
+    bad_split = client.post("/api/people/persons/split", json={"face_ids": [1], "new_name": "a\nb"})
+    assert bad_split.status_code == 400
+
+
+def test_demo_isolation_clean_and_failed_routes(monkeypatch, tmp_path):
+    """При demo=done & YADISK_DEMO=1 маршруты /api/unlim/clean и /api/*/failed не читают реальные БД."""
+    unlim_db = tmp_path / "unlim.db"
+    disk_db = tmp_path / "disk.db"
+    con_u = sqlite3.connect(unlim_db)
+    con_u.executescript(
+        "CREATE TABLE unlim_files (file_id TEXT PRIMARY KEY, name TEXT, size INTEGER, status TEXT, error TEXT, trashed_at REAL);"
+        "INSERT INTO unlim_files VALUES ('/photounlim/secret.jpg', 'secret.jpg', 123, 'failed', 'err', NULL);"
+        "INSERT INTO unlim_files VALUES ('/photounlim/done.jpg', 'done.jpg', 456, 'downloaded', NULL, NULL);"
+    )
+    con_u.close()
+    con_d = sqlite3.connect(disk_db)
+    con_d.executescript(
+        "CREATE TABLE files (remote_path TEXT PRIMARY KEY, size INTEGER, status TEXT, error TEXT);"
+        "INSERT INTO files VALUES ('disk:/secret/fail.pdf', 789, 'failed', 'http_error | 500');"
+    )
+    con_d.close()
+
+    monkeypatch.setattr(webapp.paths, "UNLIM_DB_FILE", unlim_db)
+    monkeypatch.setattr(webapp.paths, "DB_FILE", disk_db)
+    monkeypatch.setenv("YADISK_DEMO", "1")
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+
+    clean_demo = client.get("/api/unlim/clean?demo=done").json()
+    assert clean_demo == {"ok": True, "ready": 0, "ready_bytes": 0, "trashed": 0, "trashed_bytes": 0}
+    disk_failed = client.get("/api/disk/failed?demo=done").json()
+    assert disk_failed == {"items": [], "reasons": {}, "total": 0, "failed": 0}
+    unlim_failed = client.get("/api/unlim/failed?demo=done").json()
+    assert unlim_failed == {"items": [], "reasons": {}, "total": 0, "failed": 0}
+
+
+def test_task_last_summary_and_local_disk_swr_and_gallery_long_path(monkeypatch, tmp_path):
+    """Task сохраняет last_summary за пределами tail; local_disk SWR; gallery to_long_path."""
+    import io
+    import time
+
+    import webapp.gallery
+    import webapp.local_disk
+    import webapp.status
+
+    # 1. Task.log_lines + last_summary survive >300 lines
+    summary_line = 'organize_summary | {"folders": 3}'
+    stdout_lines = [summary_line + "\n"] + [f"moved file {i}\n" for i in range(320)]
+
+    class _FakeProc:
+        def __init__(self, lines):
+            self.stdout = io.StringIO("".join(lines))
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    task = webapp.tasks.Task("organize", _FakeProc(stdout_lines))
+    task.join(2.0)
+    snap = task.snapshot()
+    assert len(snap["log_tail"]) == 80
+    assert snap["last_summary"] is not None and summary_line in snap["last_summary"]
+    assert all(summary_line not in ln for ln in snap["log_tail"])
+
+    # 2. local_disk SWR + status _unlim exclusion
+    dl = tmp_path / "dl"
+    (dl / "_unlim").mkdir(parents=True)
+    (dl / "disk_file.bin").write_bytes(b"12345")
+    (dl / "_unlim" / "u.bin").write_bytes(b"123")
+    webapp.local_disk._local_size_cache.clear()
+    monkeypatch.setattr(webapp.config, "get_config", lambda: {"token": "", "download_dir": str(dl), "max_workers": 4})
+    monkeypatch.setattr(webapp.access, "token_snapshot", lambda _t: {"ok": False})
+    monkeypatch.setattr(webapp.access, "check_cookies", lambda: {"ok": False})
+    st = webapp.status.api_status()
+    assert st["disk"]["local"]["bytes"] == 8 and st["unlim"]["local"]["bytes"] == 3
+
+    # Запись протухшего кэша с sync=False сразу отдаёт stale без блокировки
+    calls = []
+    monkeypatch.setattr(webapp.local_disk, "_walk_size", lambda p, d, exclude_names=(): (calls.append(p) or (9, 99, False)))
+    cache_key = (str(dl), ("_unlim",))
+    webapp.local_disk._local_size_cache[cache_key] = {"at": 0.0, "data": {"files": 1, "bytes": 42, "partial": False}}
+    stale = webapp.local_disk.local_size(str(dl), exclude_names=("_unlim",), sync=False)
+    assert stale == {"files": 1, "bytes": 42, "partial": False}
+    deadline = time.monotonic() + 2.0
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls
+
+    # 3. gallery._local_file с to_long_path сохраняет проверку containment
+    seen_long: list[str] = []
+    orig_tlp = webapp.gallery.to_long_path
+
+    def spy_tlp(p):
+        res = orig_tlp(p)
+        seen_long.append(res)
+        return res
+
+    monkeypatch.setattr(webapp.gallery, "to_long_path", spy_tlp)
+    outside = tmp_path / "outside.jpg"
+    outside.write_bytes(b"x")
+    udb = tmp_path / "unlim_gallery.db"
+    con = sqlite3.connect(udb)
+    con.execute("CREATE TABLE unlim_files (file_id TEXT PRIMARY KEY, local_path TEXT, status TEXT)")
+    con.execute("INSERT INTO unlim_files VALUES ('/photounlim/out.jpg', ?, 'downloaded')", (str(outside),))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(webapp.paths, "UNLIM_DB_FILE", udb)
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc:
+        webapp.gallery._local_file("/photounlim/out.jpg")
+    assert exc.value.status_code == 404
+    assert seen_long
+
+
+def test_sorter_crop_quality_parity_person_stats_and_providers_cache(monkeypatch, tmp_path):
+    """Качество кропа в ScrfdDetector совпадает с полноразмерным; get_person_with_stats и кеш ORT работают."""
+    import math
+    import sys
+    import types
+
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    from sorter.state import SorterState
+    from sorter.vision.detector import compute_face_quality
+    from sorter.vision.models import select_ort_providers
+
+    # 1. Паритет compute_face_quality на кропе vs полном массиве
+    img = Image.new("RGB", (320, 240), (90, 90, 90))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([100, 60, 180, 150], fill=(180, 170, 160), outline=(40, 40, 40))
+    draw.ellipse([115, 85, 130, 100], fill=(20, 20, 20))
+    draw.ellipse([150, 85, 165, 100], fill=(20, 20, 20))
+    bbox = (100.2, 60.7, 180.4, 150.1)
+    kps = [[122.5, 92.5], [157.5, 92.5], [140.0, 112.0], [125.0, 132.0], [155.0, 132.0]]
+    full_q = compute_face_quality(np.asarray(img, dtype=np.uint8), bbox, kps, 0.92)
+    ix1, iy1 = int(math.floor(bbox[0])), int(math.floor(bbox[1]))
+    ix2, iy2 = int(math.ceil(bbox[2])), int(math.ceil(bbox[3]))
+    crop_np = np.asarray(img.crop((ix1, iy1, ix2, iy2)), dtype=np.uint8)
+    crop_q = compute_face_quality(
+        crop_np,
+        (bbox[0] - ix1, bbox[1] - iy1, bbox[2] - ix1, bbox[3] - iy1),
+        [[px - ix1, py - iy1] for px, py in kps],
+        0.92,
+    )
+    assert math.isclose(full_q, crop_q, rel_tol=1e-9, abs_tol=1e-9)
+
+    # 2. select_ort_providers кешируется на объект get_available_providers
+    calls = 0
+
+    def _prov():
+        nonlocal calls
+        calls += 1
+        return ["CPUExecutionProvider"]
+
+    fake_ort = types.SimpleNamespace(get_available_providers=_prov)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    assert select_ort_providers(prefer_gpu=True) == ["CPUExecutionProvider"]
+    assert select_ort_providers(prefer_gpu=True) == ["CPUExecutionProvider"]
+    assert calls == 1
+
+    # 3. get_person_with_stats совпадает с list_persons для одного профиля
+    with SorterState(tmp_path / "sorter.db") as st:
+        p1 = st.create_person(name="Анна", is_named=True)
+        p2 = st.create_person(name="Борис", is_named=True)
+        got1 = st.get_person_with_stats(p1)
+        listed = {int(r["id"]): r for r in st.list_persons(include_ignored=True)}
+        assert got1 == listed[p1] and got1["id"] != p2
+        assert st.get_person_with_stats(999999) is None
+
+

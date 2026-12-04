@@ -391,7 +391,6 @@ class ScrfdDetector:
         if boxes.shape[0] == 0:
             return []
 
-        rgb_np = np.asarray(rgb, dtype=np.uint8)
         results: list[DetectedFace] = []
         for idx in range(boxes.shape[0]):
             x1 = float(np.clip(boxes[idx, 0], 0.0, float(orig_w)))
@@ -403,7 +402,14 @@ class ScrfdDetector:
             bbox = (x1, y1, x2, y2)
             kps = [[float(pt[0]), float(pt[1])] for pt in kps_arr[idx]]
             det_score = float(scores[idx])
-            quality = compute_face_quality(rgb_np, bbox, kps, det_score)
+            ix1 = max(0, min(orig_w - 1, int(math.floor(x1))))
+            iy1 = max(0, min(orig_h - 1, int(math.floor(y1))))
+            ix2 = max(ix1 + 1, min(orig_w, int(math.ceil(x2))))
+            iy2 = max(iy1 + 1, min(orig_h, int(math.ceil(y2))))
+            face_rgb_np = np.asarray(rgb.crop((ix1, iy1, ix2, iy2)), dtype=np.uint8)
+            shifted_bbox = (x1 - ix1, y1 - iy1, x2 - ix1, y2 - iy1)
+            shifted_kps = [[px - ix1, py - iy1] for px, py in kps]
+            quality = compute_face_quality(face_rgb_np, shifted_bbox, shifted_kps, det_score)
             results.append(
                 DetectedFace(
                     bbox=bbox,

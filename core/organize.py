@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
@@ -38,7 +39,11 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from utils import (
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
+
+from utils import (  # noqa: E402
     CASE_INSENSITIVE_PATHS,
     DIR_ARCHIVE,
     DIR_AUDIO,
@@ -48,6 +53,9 @@ from utils import (
     DIR_PHOTO,
     DIR_PROGRAM,
     DIR_VIDEO,
+    EXIT_DISK_FULL,
+    EXIT_OK,
+    EXIT_PARTIAL,
     LINKS_DIRNAME,
     MAX_NAME_LEN,
     PREVIEW_DIRNAME,
@@ -58,13 +66,18 @@ from utils import (
     ensure_utf8_stdio,
     files_text,
     human_bytes,
+    is_local_disk_error,
+    is_local_file_error,
     is_safe_dir,
+    is_symlink_or_junction,
     keep_awake,
     name_with_tag,
     path_key,
     sqlite_tx,
     to_long_path,
 )
+
+log = logging.getLogger("organize")
 
 # Папки, скачанные по ссылкам, — чужие подборки: их структуру не трогаем. Старые копии,
 # отложенные проверкой скачанного, человек разбирает сам
@@ -76,7 +89,7 @@ _SKIP_DIRS_KEYS = {d.casefold() for d in SKIP_DIRS} if CASE_INSENSITIVE_PATHS el
 SKIP_SUFFIXES = (".part", ".db", ".db-wal", ".db-shm")
 _VIDEO_EXTS = frozenset({".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp", ".mts", ".m2ts"})
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _is_skip_dir_name(name: str) -> bool:
@@ -187,8 +200,8 @@ def _get_exif_date_jpeg(path: str) -> tuple[int, int] | None:
                     continue
                 else:
                     f.seek(length, os.SEEK_CUR)
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("EXIF JPEG %s: %s", path, e)
     return None
 
 
@@ -205,11 +218,11 @@ def _get_exif_date_pil(path: str) -> tuple[int, int] | None:
                 exif_ifd = exif.get_ifd(_EXIF_IFD_POINTER)
                 if exif_ifd:
                     values.update({tag: exif_ifd.get(tag) for tag in (0x9003, 0x9004)})
-            except Exception:
-                pass
+            except Exception as e:
+                log.debug("EXIF IFD %s: %s", path, e)
             return _first_exif_date(values)
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("EXIF PIL %s: %s", path, e)
     return None
 
 
@@ -247,7 +260,8 @@ def get_date(path: str) -> tuple[int, int]:
     try:
         t = time.localtime(os.path.getmtime(to_long_path(path)))
         return t.tm_year, t.tm_mon
-    except OSError:
+    except OSError as e:
+        log.debug("mtime %s: %s", path, e)
         return 1970, 1
 
 
@@ -276,12 +290,6 @@ def unique_path(dst: str, counters: dict[str, int] | None = None) -> str:
         i += 1
 
 
-# Бит «имя-заменитель» в теге точки повторной обработки Windows: так помечены ссылки на другое
-# место — символьные ссылки (IO_REPARSE_TAG_SYMLINK, 0xA000000C), junction и подключённые папкой
-# диски (IO_REPARSE_TAG_MOUNT_POINT, 0xA0000003)
-_REPARSE_TAG_NAME_SURROGATE = 0x20000000
-
-
 def _is_link_or_mount(path: str) -> bool:
     """Ссылка, junction Windows или другой диск, подключённый папкой: внутрь не ходим.
 
@@ -292,12 +300,26 @@ def _is_link_or_mount(path: str) -> bool:
     """
     lp = to_long_path(path)
     try:
-        if os.path.islink(lp) or os.path.ismount(lp):
+        if os.path.ismount(lp):
             return True
-        tag = getattr(os.lstat(lp), "st_reparse_tag", 0)
-    except OSError:
+        st = os.lstat(lp)
+    except OSError as e:
+        log.debug("lstat %s: %s", path, e)
         return True
-    return bool(tag & _REPARSE_TAG_NAME_SURROGATE)
+    return is_symlink_or_junction(lp, st=st)
+
+
+def _is_link_or_mount_entry(entry: os.DirEntry[str], full_path: str) -> bool:
+    """Проверка ссылки, junction или точки монтирования для DirEntry без лишних lstat."""
+    lp = to_long_path(full_path)
+    try:
+        if entry.is_symlink() or os.path.ismount(lp):
+            return True
+        st = entry.stat(follow_symlinks=False)
+    except OSError as e:
+        log.debug("stat %s: %s", full_path, e)
+        return True
+    return is_symlink_or_junction(lp, st=st)
 
 
 def scan(root: str, tree: list | None = None) -> list[dict]:
@@ -306,28 +328,48 @@ def scan(root: str, tree: list | None = None) -> list[dict]:
     В подпапках tree — и те, куда обход не пошёл (ссылки, служебные папки): папка со ссылкой
     внутри не опустеет, и уборка её не удалит — отчёт не должен обещать обратное.
     """
-    files = []
+    files: list[dict] = []
     skip = {path_key(os.path.join(root, d)) for d in SKIP_DIRS}
     print(f"\n[1/4] Сканирую {root}...")
-    for raw_dp, dirs, fns in os.walk(to_long_path(root)):
-        dp = _strip_long_prefix(raw_dp)
-        if tree is not None:
-            tree.append((dp, list(dirs), list(fns)))
-        dirs[:] = [
-            d for d in dirs
-            if path_key(os.path.join(dp, d)) not in skip and not _is_link_or_mount(os.path.join(dp, d))
-        ]
-        for fn in fns:
-            if fn.lower().endswith(SKIP_SUFFIXES):
-                continue
-            full = os.path.join(dp, fn)
+    stack = [_strip_long_prefix(root)]
+    while stack:
+        dp = stack.pop()
+        dirs: list[str] = []
+        fns: list[str] = []
+        sub_dirs: list[str] = []
+        try:
+            with os.scandir(to_long_path(dp)) as it:
+                entries = list(it)
+        except OSError as e:
+            log.debug("scandir %s: %s", dp, e)
+            continue
+        for entry in entries:
+            name = entry.name
+            full = os.path.join(dp, name)
             try:
-                st = os.lstat(to_long_path(full))
+                is_dir = entry.is_dir()
+            except OSError as e:
+                log.debug("is_dir %s: %s", full, e)
+                continue
+            if is_dir:
+                dirs.append(name)
+                if path_key(full) not in skip and not _is_link_or_mount_entry(entry, full):
+                    sub_dirs.append(full)
+                continue
+            fns.append(name)
+            if name.lower().endswith(SKIP_SUFFIXES):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 files.append({"path": full, "size": st.st_size})
-            except OSError:
-                pass
+            except OSError as e:
+                log.debug("stat %s: %s", full, e)
+        if tree is not None:
+            tree.append((dp, dirs, fns))
+        if sub_dirs:
+            stack.extend(reversed(sub_dirs))
     print(f"  Найдено: {len(files)}")
     return files
 
@@ -343,7 +385,8 @@ def compute_md5_batch(files: list[dict]):
     for i, f in enumerate(suspect):
         try:
             f["md5"] = compute_md5(f["path"])
-        except OSError:
+        except OSError as e:
+            log.debug("md5 %s: %s", f["path"], e)
             f["md5"] = None
         if (i + 1) % 500 == 0:
             print(f"    progress: {i+1}/{len(suspect)}")
@@ -453,23 +496,20 @@ def main():
         return _run_organize(root, args.action)
 
 
-def sync_moved_paths_in_dbs(moved_pairs: list[tuple[str, str]], db_dir: Path | None = None) -> int:
-    """Обновляет local_path перенесённых файлов в state.db и unlim_state.db.
+_SYNC_DB_SPECS = (
+    ("state.db", "files", "remote_path"),
+    ("unlim_state.db", "unlim_files", "file_id"),
+)
 
-    Без этого после сортировки проверка скачанного (verify) считала бы перенесённые файлы
-    недостающими. Ошибки БД не прерывают сортировку.
-    """
-    if not moved_pairs:
-        return 0
-    base = Path(__file__).resolve().parent if db_dir is None else Path(db_dir)
-    moved_map = {path_key(src): dst for src, dst in moved_pairs}
-    total_updated = 0
-    for db_name, table, key_col in (
-        ("state.db", "files", "remote_path"),
-        ("unlim_state.db", "unlim_files", "file_id"),
-    ):
+
+def _preload_db_path_index(db_dir: Path | None = None) -> dict[str, dict[str, list[tuple[str, str]]] | None | bool]:
+    """Предзагружает path_key(local_path) -> [(key_val, local_path)] из state.db и unlim_state.db."""
+    base = Path(__file__).resolve().parent.parent if db_dir is None else Path(db_dir)
+    index: dict[str, dict[str, list[tuple[str, str]]] | None | bool] = {}
+    for db_name, table, key_col in _SYNC_DB_SPECS:
         db_path = base / db_name
         if not db_path.is_file():
+            index[db_name] = None
             continue
         c = None
         try:
@@ -477,8 +517,104 @@ def sync_moved_paths_in_dbs(moved_pairs: list[tuple[str, str]], db_dir: Path | N
             if not c.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone():
+                index[db_name] = None
                 continue
+            by_pk: dict[str, list[tuple[str, str]]] = {}
+            for key_val, lp in c.execute(
+                f"SELECT {key_col}, local_path FROM {table} "
+                f"WHERE local_path IS NOT NULL AND local_path <> ''"
+            ):
+                by_pk.setdefault(path_key(lp), []).append((key_val, lp))
+            index[db_name] = by_pk
+        except sqlite3.Error as e:
+            print(_printable(f"  [warn] не удалось прочитать пути в {db_name}: {e}"))
+            index[db_name] = False
+        finally:
+            if c is not None:
+                c.close()
+    return index
+
+
+def sync_moved_paths_in_dbs(
+    moved_pairs: list[tuple[str, str]],
+    db_dir: Path | None = None,
+    *,
+    return_status: bool = False,
+    db_index: dict[str, dict[str, list[tuple[str, str]]] | None | bool] | None = None,
+) -> int | tuple[int, bool]:
+    """Обновляет local_path перенесённых файлов в state.db и unlim_state.db.
+
+    Без этого после сортировки проверка скачанного (verify) считала бы перенесённые файлы
+    недостающими. Ошибки БД не прерывают сортировку. При return_status=True возвращает
+    (updated_count, ok): ok=False, если хотя бы одна БД не обновилась.
+    """
+    if not moved_pairs:
+        return (0, True) if return_status else 0
+    base = Path(__file__).resolve().parent.parent if db_dir is None else Path(db_dir)
+    moved_map: dict[str, str] | None = None
+    total_updated = 0
+    ok = True
+    for db_name, table, key_col in _SYNC_DB_SPECS:
+        db_path = base / db_name
+        pre = db_index.get(db_name) if db_index is not None else False
+        if pre is None:
+            continue
+        if isinstance(pre, dict):
             updates: list[tuple[str, str]] = []
+            rekey: list[tuple[str, str, str, str]] = []
+            for src, dst in moved_pairs:
+                old_pk = path_key(src)
+                entries = pre.get(old_pk)
+                if not entries:
+                    continue
+                new_pk = path_key(dst)
+                for key_val, lp in entries:
+                    if dst != lp:
+                        updates.append((dst, key_val))
+                        rekey.append((old_pk, new_pk, key_val, dst))
+            if not updates:
+                continue
+            if not db_path.is_file():
+                continue
+            c = None
+            try:
+                c = sqlite3.connect(str(db_path), timeout=30, isolation_level=None)
+                for start in range(0, len(updates), 5000):
+                    with sqlite_tx(c):
+                        c.executemany(
+                            f"UPDATE {table} SET local_path = ? WHERE {key_col} = ?",
+                            updates[start:start + 5000],
+                        )
+                total_updated += len(updates)
+                for old_pk, new_pk, key_val, dst in rekey:
+                    old_list = pre.get(old_pk)
+                    if old_list:
+                        rem = [it for it in old_list if it[0] != key_val]
+                        if rem:
+                            pre[old_pk] = rem
+                        else:
+                            del pre[old_pk]
+                    pre.setdefault(new_pk, []).append((key_val, dst))
+            except sqlite3.Error as e:
+                ok = False
+                print(_printable(f"  [warn] не удалось обновить пути в {db_name}: {e}"))
+            finally:
+                if c is not None:
+                    c.close()
+            continue
+
+        if not db_path.is_file():
+            continue
+        if moved_map is None:
+            moved_map = {path_key(src): dst for src, dst in moved_pairs}
+        c = None
+        try:
+            c = sqlite3.connect(str(db_path), timeout=30, isolation_level=None)
+            if not c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone():
+                continue
+            updates = []
             for key_val, lp in c.execute(
                 f"SELECT {key_col}, local_path FROM {table} "
                 f"WHERE local_path IS NOT NULL AND local_path <> ''"
@@ -495,11 +631,39 @@ def sync_moved_paths_in_dbs(moved_pairs: list[tuple[str, str]], db_dir: Path | N
                         )
                 total_updated += len(updates)
         except sqlite3.Error as e:
+            ok = False
             print(_printable(f"  [warn] не удалось обновить пути в {db_name}: {e}"))
         finally:
             if c is not None:
                 c.close()
-    return total_updated
+    return (total_updated, ok) if return_status else total_updated
+
+
+_REAL_SYNC_MOVED_PATHS = sync_moved_paths_in_dbs
+
+
+def _flush_moved_pairs(
+    moved_pairs: list[tuple[str, str]],
+    db_index: dict[str, dict[str, list[tuple[str, str]]] | None | bool] | None = None,
+) -> int:
+    """Записывает накопленные переносы в БД и очищает список только при успешной записи."""
+    if not moved_pairs:
+        return 0
+    if db_index is not None and sync_moved_paths_in_dbs is _REAL_SYNC_MOVED_PATHS:
+        res = sync_moved_paths_in_dbs(moved_pairs, return_status=True, db_index=db_index)
+    else:
+        try:
+            res = sync_moved_paths_in_dbs(moved_pairs, return_status=True)
+        except TypeError:
+            # Совместимость с подменой sync_moved_paths_in_dbs(pairs, db_dir=None) -> int в тестах
+            res = sync_moved_paths_in_dbs(moved_pairs)
+    if isinstance(res, tuple):
+        updated, ok = res
+    else:
+        updated, ok = int(res), True
+    if ok:
+        moved_pairs.clear()
+    return updated
 
 
 def _run_organize(root: str, action: str) -> int:
@@ -562,12 +726,14 @@ def _run_organize(root: str, action: str) -> int:
         return 0
 
     print(f"\nПеремещаю {len(plan)}...")
+    db_index = _preload_db_path_index() if moving and sync_moved_paths_in_dbs is _REAL_SYNC_MOVED_PATHS else None
     moved = 0
     err = 0
     last = time.time()
     uniq_counters: dict[str, int] = {}
     moved_pairs: list[tuple[str, str]] = []
     db_updated = 0
+    aborted_disk = False
     for src, dst, _is_dup in plan:
         if path_key(os.path.abspath(src)) == path_key(os.path.abspath(dst)):
             continue  # Файл уже лежит в нужной папке
@@ -583,15 +749,18 @@ def _run_organize(root: str, action: str) -> int:
             err += 1
             if err <= 5:
                 print(_printable(f"  err: {src}: {e}"))
+            if is_local_disk_error(e) and not is_local_file_error(e):
+                print(_printable(f"local_disk | Остановлено: ошибка локального диска ({e})."), flush=True)
+                aborted_disk = True
+                break
         if time.time() - last > 5:
             print(f"  progress: {moved}/{len(plan)} (err={err})")
             # «Остановить» обрывает процесс: новые пути — в базу по ходу, а не только в конце,
             # иначе проверка скачанного сочтёт перенесённое пропавшим и предложит скачать заново
-            db_updated += sync_moved_paths_in_dbs(moved_pairs)
-            moved_pairs.clear()
+            db_updated += _flush_moved_pairs(moved_pairs, db_index)
             last = time.time()
 
-    db_updated += sync_moved_paths_in_dbs(moved_pairs)
+    db_updated += _flush_moved_pairs(moved_pairs, db_index)
     if db_updated:
         print(f"  Обновлено путей в базе: {db_updated}")
 
@@ -611,15 +780,17 @@ def _run_organize(root: str, action: str) -> int:
             if not os.listdir(lp) and path_key(dp) != path_key(root):
                 os.rmdir(lp)
                 cleaned += 1
-        except OSError:
-            pass
+        except OSError as e:
+            log.debug("rmdir %s: %s", dp, e)
 
     print("\n✅ ГОТОВО:")
     print(f"  Перемещено: {moved}")
     print(f"  Ошибок:     {err}")
     print(f"  Удалено пустых папок: {cleaned}")
     print("organize_result | " + json.dumps({"moved": moved, "errors": err, "cleaned": cleaned}), flush=True)
-    return 0
+    if aborted_disk:
+        return EXIT_DISK_FULL
+    return EXIT_PARTIAL if err > 0 else EXIT_OK
 
 
 if __name__ == "__main__":

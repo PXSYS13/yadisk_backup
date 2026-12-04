@@ -506,3 +506,60 @@ def test_verify_output_never_explains_yandex_problems(monkeypatch):
     assert webapp.diagnostics.diagnose_tasks()["kind"] == "auth_expired"
     assert webapp.tasks.task_kind(["unlim_download.py", "--verify"]) == "unlim_verify"
     assert webapp.tasks.task_kind(["unlim_download.py", "--collect"]) == "unlim_collect"
+
+
+def test_locked_duplicate_path_is_unreadable_not_missing(tmp_path, monkeypatch):
+    """Занятый другой программой файл, на который указывают две записи, — unreadable, а не missing."""
+    photo = tmp_path / "IMG_0001.JPG"
+    photo.write_bytes(b"same-size!")
+    a = verify.Item("/photounlim/a/IMG_0001.JPG", str(photo), 10, _md5(b"1111111111"))
+    b = verify.Item("/photounlim/b/IMG_0001.JPG", str(photo), 10, _md5(b"same-size!"))
+
+    def locked(path, on_chunk):
+        raise PermissionError(13, "Файл занят")
+
+    monkeypatch.setattr(verify, "_md5", locked)
+    summary, problems = verify.check_files([a, b])
+    assert summary["missing"] == 0
+    assert summary["unreadable"] == 2
+    assert problems == []
+
+
+def test_verify_cache_normalizes_keys_and_logs_save_errors(tmp_path, caplog):
+    import logging
+
+    photo = tmp_path / "A.JPG"
+    data = b"hello"
+    photo.write_bytes(data)
+    item = verify.Item("disk:/A.JPG", str(photo), len(data), _md5(data))
+
+    saved = []
+    summary, problems = verify.check_files([item], save_cache=saved.extend)
+    assert summary["ok"] == 1 and not problems
+    assert saved[0][0] == utils.path_key(str(photo))
+
+    def broken_save(_entries):
+        raise sqlite3.OperationalError("database is locked")
+
+    with caplog.at_level(logging.WARNING, logger="verify"):
+        summary2, problems2 = verify.check_files([item], save_cache=broken_save)
+    assert summary2["ok"] == 1 and not problems2
+    assert any("verify_cache" in r.getMessage() for r in caplog.records)
+
+
+def test_verify_start_checks_frozen_and_clean_running_before_any_alive(client, monkeypatch, tmp_path):
+    """verify/start учитывает frozen и проверяет clean_running() до общей блокировки слотов."""
+    import webapp.clean_routes
+    import webapp.tasks
+
+    State(str(webapp.paths.DB_FILE)).close()
+    monkeypatch.setattr(webapp.tasks.tm, "frozen", lambda: "Идёт обновление")
+    r_frozen = client.post("/api/verify/start", json={"source": "disk"}).json()
+    assert r_frozen == {"ok": False, "msg": "Идёт обновление"}
+
+    monkeypatch.setattr(webapp.tasks.tm, "frozen", lambda: None)
+    monkeypatch.setattr(webapp.clean_routes, "clean_running", lambda: True)
+    monkeypatch.setattr(webapp.tasks.tm, "any_alive", lambda _prefix: True)
+    r_clean = client.post("/api/verify/start", json={"source": "unlim"}).json()
+    assert r_clean == {"ok": False, "msg": webapp.clean_routes.CLEAN_BUSY}
+

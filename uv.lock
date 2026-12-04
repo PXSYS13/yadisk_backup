@@ -7,7 +7,7 @@ resolution-markers = [
     "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version >= '3.12' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
-    "(python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version == '3.11.*' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
@@ -44,7 +44,7 @@ name = "anyio"
 version = "4.15.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "exceptiongroup", marker = "python_full_version < '3.11'" },
+    { name = "exceptiongroup", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "idna" },
     { name = "typing-extensions" },
 ]
@@ -59,7 +59,7 @@ version = "14.1.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten'",
-    "python_full_version == '3.11.*' or (python_full_version >= '3.12' and sys_platform != 'emscripten')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten') or (python_full_version == '3.11.*' and sys_platform == 'emscripten')",
     "python_full_version < '3.11'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/c1/8c/8551a53c713424aff5ae1600f17f7407e64761d4eca8854013ee15f2c090/av-14.1.0.tar.gz", hash = "sha256:81a0185af0237016049c2b1560d51d5895ef56763ea7ebab939baa7b6b87e6f7", size = 4049387, upload-time = "2025-01-25T20:48:55.512Z" }
@@ -289,7 +289,7 @@ name = "coloredlogs"
 version = "15.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "humanfriendly", marker = "python_full_version < '3.11' or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or extra == 'extra-13-yadisk-backup-people-legacy'" },
+    { name = "humanfriendly", marker = "python_full_version < '3.11' or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or (platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people-legacy') or (extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/cc/c7/eed8f27100517e8c0e6b923d5f0845d0cb99763da6fdee00478f91db7325/coloredlogs-15.0.1.tar.gz", hash = "sha256:7c991aa71a4577af2f82600d8f8f3a89f936baeaf9b50a9c197da014e5bf16b0", size = 278520, upload-time = "2021-06-11T10:22:45.202Z" }
 wheels = [
@@ -301,7 +301,7 @@ name = "exceptiongroup"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions" },
+    { name = "typing-extensions", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/50/79/66800aadf48771f6b62f7eb014e352e5d06856655206165d775e675a02c9/exceptiongroup-1.3.1.tar.gz", hash = "sha256:8b412432c6055b0b7d14c310000ae93352ed6754f70fa8f7c34141f91c4e3219", size = 30371, upload-time = "2025-11-21T23:01:54.787Z" }
 wheels = [
@@ -348,8 +348,8 @@ name = "httpcore"
 version = "1.0.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "certifi" },
-    { name = "h11" },
+    { name = "certifi", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "h11", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/06/94/82699a10bca87a5556c9c59b5963f2d039dbd239f25bc2a63907a05a14cb/httpcore-1.0.9.tar.gz", hash = "sha256:6e34463af53fd2ab5d807f399a9b45ea31c3dfa2276f15a2c3f00afff6e176e8", size = 85484, upload-time = "2025-04-24T22:06:22.219Z" }
 wheels = [
@@ -361,8 +361,8 @@ name = "httpcore2"
 version = "2.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "h11" },
-    { name = "truststore" },
+    { name = "h11", marker = "(python_full_version >= '3.11' and sys_platform != 'emscripten') or (python_full_version == '3.11.*' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "truststore", marker = "(python_full_version >= '3.11' and sys_platform != 'emscripten') or (python_full_version == '3.11.*' and sys_platform == 'emscripten') or (python_full_version >= '3.12' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/c0/61/afa9d6b7452f9eca73f73d45324eb0bb52f098fd5e6049bf6b8263be9b4e/httpcore2-2.16.0.tar.gz", hash = "sha256:c72cd0413563b17e1cd8354677dff887466f8ec2551679759e93126534428643", size = 69886, upload-time = "2026-10-21T07:09:45.31Z" }
 wheels = [
@@ -374,10 +374,10 @@ name = "httpx"
 version = "0.28.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio" },
-    { name = "certifi" },
-    { name = "httpcore" },
-    { name = "idna" },
+    { name = "anyio", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "certifi", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "httpcore", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "idna", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/b1/df/48c586a5fe32a0f01324ee087459e112ebb7224f646c0b5023f5e79e9956/httpx-0.28.1.tar.gz", hash = "sha256:75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc", size = 141406, upload-time = "2024-12-06T15:37:23.222Z" }
 wheels = [
@@ -389,12 +389,12 @@ name = "httpx2"
 version = "2.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", marker = "sys_platform != 'emscripten'" },
-    { name = "httpcore2", marker = "sys_platform != 'emscripten'" },
-    { name = "httpx2-jsfetch", marker = "python_full_version >= '3.12' and sys_platform == 'emscripten'" },
-    { name = "idna" },
-    { name = "truststore", marker = "sys_platform != 'emscripten'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+    { name = "anyio", marker = "(python_full_version >= '3.11' and sys_platform != 'emscripten') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "httpcore2", marker = "(python_full_version >= '3.11' and sys_platform != 'emscripten') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "httpx2-jsfetch", marker = "(python_full_version >= '3.12' and sys_platform == 'emscripten') or (python_full_version < '3.12' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'emscripten' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "idna", marker = "python_full_version >= '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "truststore", marker = "(python_full_version >= '3.11' and sys_platform != 'emscripten') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "typing-extensions", marker = "(python_full_version >= '3.11' and python_full_version < '3.13') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.13' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/43/73/5ca2cedf5e4e50423d1c258877865a6b62793633b561c58499f8aeb33b7e/httpx2-2.16.0.tar.gz", hash = "sha256:0d54c98128e8f2ff7fbbde0fca8c359e5f032edeaaaac443cdb7f31f685bcd7f", size = 103116, upload-time = "2026-10-21T07:09:46.348Z" }
 wheels = [
@@ -415,7 +415,7 @@ name = "humanfriendly"
 version = "10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pyreadline3", marker = "(python_full_version < '3.11' and sys_platform == 'win32') or (sys_platform == 'win32' and extra == 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "pyreadline3", marker = "(python_full_version < '3.11' and sys_platform == 'win32') or (sys_platform == 'win32' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'win32' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/cc/3f/2c29224acb2e2df4d2046e4c73ee2662023c58ff5b113c4c1adac0886c43/humanfriendly-10.0.tar.gz", hash = "sha256:6b0b831ce8f15f7300721aa49829fc4e83921a9a301cc7f606be6686a2288ddc", size = 360702, upload-time = "2021-09-17T21:40:43.31Z" }
 wheels = [
@@ -465,7 +465,7 @@ resolution-markers = [
     "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version >= '3.12' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
-    "(python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version == '3.11.*' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
@@ -490,7 +490,7 @@ version = "2.2.6"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy'",
-    "(python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy'",
     "python_full_version < '3.11' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version < '3.11' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version < '3.11' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
@@ -658,7 +658,7 @@ version = "1.19.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten'",
-    "python_full_version == '3.11.*' or (python_full_version >= '3.12' and sys_platform != 'emscripten')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten') or (python_full_version == '3.11.*' and sys_platform == 'emscripten')",
     "python_full_version < '3.11'",
 ]
 dependencies = [
@@ -698,14 +698,14 @@ resolution-markers = [
     "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin')",
 ]
 dependencies = [
-    { name = "coloredlogs", marker = "python_full_version < '3.11' or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
-    { name = "flatbuffers", marker = "python_full_version < '3.11' or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
+    { name = "coloredlogs", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
+    { name = "flatbuffers", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "packaging", marker = "python_full_version < '3.11' or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
-    { name = "protobuf", marker = "python_full_version < '3.11' or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
-    { name = "sympy", marker = "python_full_version < '3.11' or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or (python_full_version != '3.11.*' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.12' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "packaging", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
+    { name = "protobuf", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
+    { name = "sympy", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/35/d6/311b1afea060015b56c742f3531168c1644650767f27ef40062569960587/onnxruntime-1.23.2-cp310-cp310-macosx_13_0_arm64.whl", hash = "sha256:a7730122afe186a784660f6ec5807138bf9d792fa1df76556b27307ea9ebcbe3", size = 17195934, upload-time = "2025-10-27T23:06:14.143Z" },
@@ -742,8 +742,8 @@ resolution-markers = [
 ]
 dependencies = [
     { name = "flatbuffers", marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64') or (python_full_version >= '3.11' and sys_platform != 'darwin')" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version != '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (platform_machine == 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (platform_machine == 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "packaging", marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64') or (python_full_version >= '3.11' and sys_platform != 'darwin')" },
     { name = "protobuf", marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64') or (python_full_version >= '3.11' and sys_platform != 'darwin')" },
 ]
@@ -777,12 +777,12 @@ resolution-markers = [
     "python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
 ]
 dependencies = [
-    { name = "coloredlogs" },
-    { name = "flatbuffers" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" } },
-    { name = "packaging" },
-    { name = "protobuf" },
-    { name = "sympy" },
+    { name = "coloredlogs", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "flatbuffers", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "packaging", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "protobuf", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "sympy", marker = "(python_full_version < '3.11' and platform_machine != 'x86_64') or (python_full_version < '3.11' and sys_platform != 'darwin') or (python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/5b/f8/c9282f935b978764bdf13869cccc174267c936efd150ca070e56e23f5d05/onnxruntime_directml-1.23.0-cp310-cp310-win_amd64.whl", hash = "sha256:184fb5255b544edc2a14e95051f91864ab4dd868425472b54c3f26d2c3b1f456", size = 25113303, upload-time = "2025-09-25T18:08:06.916Z" },
@@ -798,18 +798,18 @@ source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
-    "(python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
     "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
 ]
 dependencies = [
-    { name = "flatbuffers" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-13-yadisk-backup-people-legacy'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and extra != 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra != 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "packaging" },
-    { name = "protobuf" },
-    { name = "sympy" },
+    { name = "flatbuffers", marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.11.*' and sys_platform == 'emscripten') or (python_full_version >= '3.11' and sys_platform != 'darwin' and sys_platform != 'emscripten') or (python_full_version >= '3.11' and sys_platform == 'darwin' and extra != 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version != '3.11.*' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'emscripten' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform == 'darwin' and extra != 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "packaging", marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.11.*' and sys_platform == 'emscripten') or (python_full_version >= '3.11' and sys_platform != 'darwin' and sys_platform != 'emscripten') or (python_full_version >= '3.11' and sys_platform == 'darwin' and extra != 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "protobuf", marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.11.*' and sys_platform == 'emscripten') or (python_full_version >= '3.11' and sys_platform != 'darwin' and sys_platform != 'emscripten') or (python_full_version >= '3.11' and sys_platform == 'darwin' and extra != 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "sympy", marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version == '3.11.*' and sys_platform == 'emscripten') or (python_full_version >= '3.11' and sys_platform != 'darwin' and sys_platform != 'emscripten') or (python_full_version >= '3.11' and sys_platform == 'darwin' and extra != 'extra-13-yadisk-backup-people') or (python_full_version >= '3.12' and sys_platform == 'emscripten' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/be/90/99566dc6398028e7691a5b12720fd85f757a0901818b84599d28abb3f085/onnxruntime_directml-1.24.4-cp311-cp311-win_amd64.whl", hash = "sha256:96642a787e5a6f33bf043521c0f06eb1eb663f6b830e5862a2026d03f9c90543", size = 25106000, upload-time = "2026-03-17T21:47:15.438Z" },
@@ -903,7 +903,7 @@ resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy'",
     "python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
-    "(python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version == '3.11.*' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
 ]
@@ -1012,7 +1012,7 @@ resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy'",
     "python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version >= '3.12' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.12' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
-    "(python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version == '3.11.*' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version == '3.11.*' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
 ]
@@ -1205,13 +1205,13 @@ name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32'" },
-    { name = "exceptiongroup", marker = "python_full_version < '3.11'" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "exceptiongroup", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
     { name = "pygments" },
-    { name = "tomli", marker = "python_full_version < '3.11'" },
+    { name = "tomli", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/79/42/bb4641652e58dedeac2ec51abc1f8cae4fee4ec63899a0999016229a0f2a/pytest-9.2.0.tar.gz", hash = "sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b", size = 1797555, upload-time = "2026-10-27T21:30:20.728Z" }
 wheels = [
@@ -1273,13 +1273,13 @@ version = "1.15.3"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy'",
-    "(python_full_version >= '3.12' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
+    "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')",
     "python_full_version < '3.11' and extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy'",
     "python_full_version < '3.11' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy'",
     "(python_full_version < '3.11' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy') or (python_full_version < '3.11' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra != 'extra-13-yadisk-backup-people-legacy')",
 ]
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or extra == 'extra-13-yadisk-backup-people-legacy'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or (python_full_version >= '3.11' and extra == 'extra-13-yadisk-backup-people-legacy') or (extra != 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/0f/37/6964b830433e654ec7485e45a00fc9a27cf868d622838f6b6d9c5ec0d532/scipy-1.15.3.tar.gz", hash = "sha256:eae3cf522bc7df64b42cad3925c876e1b0b6c35c1337c93e12c0f366f55b0eaf", size = 59419214, upload-time = "2025-05-08T16:13:05.955Z" }
 wheels = [
@@ -1426,7 +1426,7 @@ version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7b/2b/3850dc6bf7ef71b088962eba31dafc6cffd2f96e577ebb0bb316df96da3e/starlette-1.7.0.tar.gz", hash = "sha256:c79f74ea63cff761804fbbfb182f1e0b440c2d07b164d24700c5a1bab5d6ff5d", size = 2736246, upload-time = "2026-09-23T07:30:26.35Z" }
 wheels = [
@@ -1495,7 +1495,7 @@ name = "tqdm"
 version = "4.70.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324dae8211928b2d730b6547500342c7e6c6dea08bd0a485/tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4", size = 171846, upload-time = "2026-09-11T07:25:16.601Z" }
 wheels = [
@@ -1548,7 +1548,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
     { name = "h11" },
-    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/da/34/30e9280707135d2cfc589dfff3cb796bd07a3aeb1a3e415ba09dd89d7bb4/uvicorn-0.54.0.tar.gz", hash = "sha256:a2e33cbfaa0306f8e6b0c13e0cb89d7d7a2da3e62b90c66e18c33d9807b28620", size = 112283, upload-time = "2026-09-25T06:52:37.601Z" }
 wheels = [
@@ -1571,12 +1571,12 @@ sync-defaults = [
 
 [[package]]
 name = "yadisk-backup"
-version = "3.4.0"
+version = "3.5.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
-    { name = "markdown", version = "3.10.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "markdown", version = "3.11", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "markdown", version = "3.10.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "markdown", version = "3.11", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "python-dotenv" },
     { name = "requests" },
     { name = "tenacity" },
@@ -1587,8 +1587,8 @@ dependencies = [
 
 [package.optional-dependencies]
 gpu = [
-    { name = "onnxruntime-directml", version = "1.23.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' and sys_platform == 'win32'" },
-    { name = "onnxruntime-directml", version = "1.24.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' and sys_platform == 'win32'" },
+    { name = "onnxruntime-directml", version = "1.23.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and sys_platform == 'win32') or (python_full_version >= '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'win32' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "onnxruntime-directml", version = "1.24.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and sys_platform == 'win32') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'win32' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
 ]
 people = [
     { name = "av", version = "17.1.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
@@ -1597,8 +1597,8 @@ people = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "onnxruntime", version = "1.32.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version >= '3.11' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-13-yadisk-backup-people') or (platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "onnxruntime", version = "1.32.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people') or (python_full_version < '3.11' and platform_machine != 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.11' and sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people') or (platform_machine == 'x86_64' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (sys_platform != 'darwin' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "pillow-heif", version = "1.8.1", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
@@ -1612,16 +1612,16 @@ people-legacy = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "onnxruntime", version = "1.19.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and python_full_version < '3.13' and extra == 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and python_full_version < '3.13' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.13' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "pillow-heif", version = "1.8.1", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
-    { name = "pillow-heif", version = "1.9.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and python_full_version < '3.13' and extra == 'extra-13-yadisk-backup-people-legacy') or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "pillow-heif", version = "1.9.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and python_full_version < '3.13' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version < '3.11' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy') or (python_full_version >= '3.13' and extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
 ]
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx", marker = "python_full_version < '3.11'" },
-    { name = "httpx2", marker = "python_full_version >= '3.11'" },
+    { name = "httpx", marker = "python_full_version < '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
+    { name = "httpx2", marker = "python_full_version >= '3.11' or (extra == 'extra-13-yadisk-backup-people' and extra == 'extra-13-yadisk-backup-people-legacy')" },
     { name = "pytest" },
     { name = "ruff" },
 ]

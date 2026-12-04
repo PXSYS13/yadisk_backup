@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import re
 import sqlite3
@@ -15,6 +14,12 @@ import time
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
+
+from utils import (
+    WindowsSafeRotatingFileHandler,  # noqa: F401 — реэкспорт общего хендлера
+    is_safe_dir as _root_is_safe_dir,
+)
 
 log = logging.getLogger("unlim_uploader")
 
@@ -73,8 +78,66 @@ def redact_urls(text: str) -> str:
 _EXT_DRIVE_RE = re.compile(r"^\\\\\?\\[A-Za-z]:\\")
 
 
-def validate_source_dir_safe(raw_path: str, *, allow_unc: bool = False) -> str:
-    """Проверяет, что путь папки-источника безопасен (без control chars, UNC/device путей)."""
+def _project_root_dir() -> Path:
+    try:
+        from webapp import paths as _app_paths
+
+        return Path(_app_paths.PROJECT)
+    except Exception:  # noqa: BLE001
+        return Path(__file__).resolve().parent.parent
+
+
+def _key_is_strictly_inside(child_key: str, root_key: str) -> bool:
+    if child_key == root_key:
+        return False
+    try:
+        return os.path.commonpath([child_key, root_key]) == root_key
+    except ValueError:
+        return False
+
+
+def _reject_project_dirs(abs_path: str) -> None:
+    proj = _project_root_dir()
+    proj_abs = path_key(os.path.abspath(str(proj)))
+    try:
+        proj_real = path_key(os.path.realpath(to_long_path(str(proj))))
+    except OSError:
+        proj_real = proj_abs
+    dl_abs = path_key(os.path.abspath(str(proj / "downloads")))
+    try:
+        dl_real = path_key(os.path.realpath(to_long_path(str(proj / "downloads"))))
+    except OSError:
+        dl_real = dl_abs
+
+    candidates: list[str] = [path_key(abs_path)]
+    try:
+        rp = path_key(os.path.realpath(to_long_path(abs_path)))
+        if rp not in candidates:
+            candidates.append(rp)
+    except OSError:
+        pass
+
+    roots = [(proj_abs, dl_abs)]
+    if (proj_real, dl_real) != (proj_abs, dl_abs):
+        roots.append((proj_real, dl_real))
+
+    for cand in candidates:
+        for p_root, dl_root in roots:
+            if cand == p_root:
+                raise ValueError("Нельзя использовать папку самой программы")
+            if _key_is_strictly_inside(cand, p_root):
+                if cand == dl_root or _key_is_strictly_inside(cand, dl_root):
+                    continue
+                raise ValueError(
+                    "Нельзя использовать служебную папку программы — "
+                    "выберите папку вне каталога программы или подпапку downloads"
+                )
+
+
+def validate_source_dir_safe(
+    raw_path: str, *, allow_unc: bool = False, must_exist: bool = False
+) -> str:
+    """Проверяет, что путь папки-источника безопасен (is_safe_dir, без UNC/device и каталога программы)."""
     if not isinstance(raw_path, str):
         raise ValueError("Некорректный путь к папке")
     cleaned = raw_path.strip()
@@ -85,7 +148,7 @@ def validate_source_dir_safe(raw_path: str, *, allow_unc: bool = False) -> str:
     if not allow_unc:
         norm_slash = cleaned.replace("/", "\\")
         upper = norm_slash.upper()
-        if upper.startswith(("\\\\.\\", "\\\\??\\", "\\\\?\\UNC\\")):
+        if upper.startswith(("\\\\.\\", "\\\\??\\", "\\??\\", "\\\\?\\UNC\\")):
             raise ValueError(
                 "Сетевые UNC-пути и пути устройств отключены из соображений безопасности"
             )
@@ -98,10 +161,17 @@ def validate_source_dir_safe(raw_path: str, *, allow_unc: bool = False) -> str:
             raise ValueError(
                 "Сетевые UNC-пути (\\\\сервер\\папка) отключены; подключите папку как локальный диск"
             )
+
+    ok, reason = _root_is_safe_dir(cleaned, must_exist=must_exist, allow_unc=allow_unc)
+    if not ok:
+        raise ValueError(reason)
+
+    abs_path = os.path.abspath(strip_long_prefix(cleaned))
+    if not allow_unc:
         try:
-            resolved = os.path.realpath(cleaned)
+            resolved = os.path.realpath(to_long_path(abs_path))
         except OSError:
-            resolved = cleaned
+            resolved = abs_path
         res_slash = resolved.replace("/", "\\")
         res_upper = res_slash.upper()
         if res_upper.startswith(("\\\\.\\", "\\\\??\\", "\\\\?\\UNC\\")) or (
@@ -110,7 +180,9 @@ def validate_source_dir_safe(raw_path: str, *, allow_unc: bool = False) -> str:
             raise ValueError(
                 "Сетевые UNC-пути и пути устройств отключены из соображений безопасности"
             )
-    return cleaned
+
+    _reject_project_dirs(abs_path)
+    return abs_path
 
 
 def strip_long_prefix(path: str) -> str:
@@ -243,7 +315,7 @@ def sqlite_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 def is_sqlite_disk_error(exc: BaseException) -> bool:
-    """Фатальные ошибки SQLite (переполнение диска, I/O, повреждение БД, блокировка)."""
+    """Фатальные ошибки SQLite (переполнение диска, I/O, повреждение БД)."""
     if not isinstance(exc, sqlite3.DatabaseError):
         return False
     low = str(exc).lower()
@@ -255,7 +327,6 @@ def is_sqlite_disk_error(exc: BaseException) -> bool:
             "readonly database",
             "unable to open database",
             "database disk image is malformed",
-            "database is locked",
             "not a database",
         )
     )
@@ -340,45 +411,3 @@ def keep_awake() -> Iterator[None]:
                     caffeinate.wait(timeout=2)
             except OSError as e:
                 log.debug("keep_awake caffeinate stop error: %s", e)
-
-
-class WindowsSafeRotatingFileHandler(RotatingFileHandler):
-    """RotatingFileHandler, не теряющий записи и бэкапы при WinError 32 (файл открыт на чтение)."""
-
-    def __init__(
-        self,
-        filename: str | os.PathLike[str],
-        maxBytes: int = 5 * 1024 * 1024,
-        backupCount: int = 3,
-        encoding: str = "utf-8",
-        delay: bool = True,
-    ) -> None:
-        super().__init__(
-            os.fspath(filename),
-            mode="a",
-            maxBytes=maxBytes,
-            backupCount=backupCount,
-            encoding=encoding,
-            delay=delay,
-        )
-
-    def doRollover(self) -> None:
-        if self.stream:
-            self.stream.close()
-            self.stream = None  # type: ignore[assignment]
-        if self.backupCount > 0:
-            try:
-                for i in range(self.backupCount - 1, 0, -1):
-                    sfn = self.rotation_filename(f"{self.baseFilename}.{i}")
-                    dfn = self.rotation_filename(f"{self.baseFilename}.{i + 1}")
-                    if os.path.exists(sfn):
-                        os.replace(sfn, dfn)
-                dfn = self.rotation_filename(f"{self.baseFilename}.1")
-                if os.path.exists(self.baseFilename):
-                    os.replace(self.baseFilename, dfn)
-            except OSError:
-                # Файл временно занят (например, чтением support-bundle на Windows):
-                # не удаляем бэкап .1 и продолжаем дописывать, повторим ротацию позже.
-                pass
-        if not self.delay:
-            self.stream = self._open()

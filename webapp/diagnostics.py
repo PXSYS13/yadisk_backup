@@ -6,7 +6,12 @@ diagnose_tasks() ищет эти метки в свежих журналах и 
 
 from __future__ import annotations
 
+import copy
 import re
+import threading
+import time
+from contextlib import nullcontext
+from typing import Any
 
 from utils import (
     EXIT_AUTH,
@@ -18,7 +23,7 @@ from utils import (
     TELEGRAM_CHANNEL,
 )
 from webapp import paths
-from webapp.tasks import SLOT_LINKS, SLOT_ORGANIZE, VERIFY_KINDS, tm
+from webapp.tasks import DIAG_RECENT_SEC, SLOT_LINKS, SLOT_ORGANIZE, VERIFY_KINDS, tm
 from yandex_health import HealthMonitor
 
 # Ссылки для объяснений в UI: что происходит с Яндексом и где следить за новостями
@@ -177,12 +182,48 @@ _DIAG_RULES: list[dict] = [
 _DIAG_FLAG_KINDS = ("rate_limit", "server_50x", "auth_expired", "timeout", "prepare_failed")
 
 
+_DIAG_LOCK = threading.Lock()
+_DIAG_CACHE: dict[str, Any] = {"key": None, "data": None}
+
+
+def _diag_cache_key(now: float) -> tuple[Any, ...] | None:
+    tasks = getattr(tm, "_tasks", None)
+    if not isinstance(tasks, dict):
+        return None
+    lock = getattr(tm, "_lock", None)
+    ctx = lock if lock is not None else nullcontext()
+    items: list[tuple[Any, ...]] = []
+    with ctx:
+        for slot, t in tasks.items():
+            if slot in (SLOT_LINKS, SLOT_ORGANIZE) or getattr(t, "kind", None) in VERIFY_KINDS:
+                continue
+            finished_at = getattr(t, "finished_at", None)
+            if not (t.alive() or (finished_at is not None and now - finished_at <= DIAG_RECENT_SEC)):
+                continue
+            if not hasattr(t, "started_at"):
+                return None  # тестовый мок без меток Task — не кешируем
+            items.append((
+                slot,
+                getattr(t, "started_at", None),
+                getattr(t, "last_line_at", None),
+                finished_at,
+            ))
+    items.sort(key=lambda x: str(x[0]))
+    return (id(tasks), tuple(items))
+
+
 def diagnose_tasks() -> dict:
     """Анализирует логи активных и недавних задач: что не так, почему и что делать.
 
     Возвращает и старые поля (*_detected, message, recommendation), и новые:
     kind, title, explain, affects, counts, links.
     """
+    cache_key = _diag_cache_key(time.time())
+    if cache_key is not None:
+        with _DIAG_LOCK:
+            if _DIAG_CACHE["key"] == cache_key and _DIAG_CACHE["data"] is not None:
+                return copy.deepcopy(_DIAG_CACHE["data"])
+
     # Строки скачивания по ссылкам объясняет свой экран: здесь они дали бы баннер «Диска».
     # Сортировка и проверка скачанного печатают имена файлов («timeout_2024.docx») — это не про Яндекс
     # Превью — бонус: «превью …: HTTP 434» или таймаут превью не объясняют, почему не качаются файлы
@@ -220,4 +261,8 @@ def diagnose_tasks() -> dict:
             if rule["kind"] in _DIAG_FLAG_KINDS:
                 diag[f"{rule['kind']}_detected"] = True
             break
+    if cache_key is not None:
+        with _DIAG_LOCK:
+            _DIAG_CACHE["key"] = cache_key
+            _DIAG_CACHE["data"] = copy.deepcopy(diag)
     return diag

@@ -81,23 +81,24 @@ def env_flag(name: str, default: bool) -> bool:
 
 def get_settings() -> dict:
     """Что и как качать — живёт в .env, чтобы пережить перезапуск программы."""
-    get_config()  # перечитать .env
-    raw_sources = (os.getenv("BACKUP_SOURCES", "") or "disk,unlim").split(",")
-    sources = [s for s in SOURCES if s in {x.strip() for x in raw_sources}] or list(SOURCES)
-    raw_cats = (os.getenv("BACKUP_CATEGORIES", "") or "").strip()
-    categories = [c for c in (x.strip() for x in raw_cats.split(",")) if c in CATEGORY_LABELS] or None
-    return {
-        "sources": sources,
-        "categories": categories,          # None — всё
-        # Папки Диска: None — весь Диск. JSON в .env, см. utils.encode_disk_folders
-        "disk_folders": decode_disk_folders(os.getenv("BACKUP_DISK_FOLDERS")),
-        "max_disk_folders": MAX_DISK_FOLDERS,
-        "gentle": env_flag("GENTLE_MODE", False),
-        "previews": previews_enabled(),
-        # Закрыли программу посреди скачивания — при следующем запуске продолжить самой
-        "resume": env_flag("BACKUP_RESUME_ON_START", True),
-        "category_labels": dict(CATEGORY_LABELS),
-    }
+    with ENV_LOCK:
+        get_config()  # перечитать .env
+        raw_sources = (os.getenv("BACKUP_SOURCES", "") or "disk,unlim").split(",")
+        sources = [s for s in SOURCES if s in {x.strip() for x in raw_sources}] or list(SOURCES)
+        raw_cats = (os.getenv("BACKUP_CATEGORIES", "") or "").strip()
+        categories = [c for c in (x.strip() for x in raw_cats.split(",")) if c in CATEGORY_LABELS] or None
+        return {
+            "sources": sources,
+            "categories": categories,          # None — всё
+            # Папки Диска: None — весь Диск. JSON в .env, см. utils.encode_disk_folders
+            "disk_folders": decode_disk_folders(os.getenv("BACKUP_DISK_FOLDERS")),
+            "max_disk_folders": MAX_DISK_FOLDERS,
+            "gentle": env_flag("GENTLE_MODE", False),
+            "previews": previews_enabled(),
+            # Закрыли программу посреди скачивания — при следующем запуске продолжить самой
+            "resume": env_flag("BACKUP_RESUME_ON_START", True),
+            "category_labels": dict(CATEGORY_LABELS),
+        }
 
 
 # Скачивание шло, когда программу закрыли: стоит с запуска до «Остановить» или «Готово»
@@ -105,8 +106,9 @@ RESUME_PENDING = "BACKUP_RESUME_PENDING"
 
 
 def resume_pending() -> bool:
-    get_config()
-    return env_flag(RESUME_PENDING, False)
+    with ENV_LOCK:
+        get_config()
+        return env_flag(RESUME_PENDING, False)
 
 
 def set_resume_pending(on: bool) -> None:
@@ -146,21 +148,44 @@ def env_set(key: str, value: str, quote_mode: str = "always") -> None:
         _env_cache["key"] = None
 
 
-def env_set_verified(key: str, value: str) -> None:
-    """Пишет ключ в .env и перечитывает: то, что прочтёт программа, обязано совпасть.
+def env_set_many_verified(updates: dict[str, str]) -> None:
+    """Пишет набор ключей в .env под одной ENV_LOCK и перечитывает их с откатом при сбое.
 
     python-dotenv сам экранирует \\ и ' в одинарных кавычках (с версии 1.2.3), но
     подставляет ${…} — значение с таким куском после перечитывания изменилось бы.
     """
+    if not updates:
+        return
     with ENV_LOCK:
+        existed = paths.ENV_FILE.exists()
+        prior_bytes = paths.ENV_FILE.read_bytes() if existed else None
         ensure_env_file()
-        set_key(str(paths.ENV_FILE), key, value, quote_mode="always")
         try:
-            saved = dotenv_values(paths.ENV_FILE).get(key)
-        except Exception:  # noqa: BLE001 — нечитаемый .env тоже повод отказать
-            saved = None
-        if (saved or "") != value:
-            raise HTTPException(500, "Не получилось сохранить настройку: файл .env прочитался иначе. "
-                                     "Скачайте отчёт для поддержки во вкладке «Помощь»")
-        os.environ[key] = value
+            for key, value in updates.items():
+                set_key(str(paths.ENV_FILE), key, value, quote_mode="always")
+            try:
+                saved = dotenv_values(paths.ENV_FILE)
+            except Exception:  # noqa: BLE001 — нечитаемый .env тоже повод отказать
+                saved = None
+            if saved is None or any((saved.get(k) or "") != v for k, v in updates.items()):
+                raise HTTPException(500, "Не получилось сохранить настройку: файл .env прочитался иначе. "
+                                         "Скачайте отчёт для поддержки во вкладке «Помощь»")
+        except Exception:
+            try:
+                if existed and prior_bytes is not None:
+                    paths.ENV_FILE.write_bytes(prior_bytes)
+                    owner_only(paths.ENV_FILE)
+                elif not existed and paths.ENV_FILE.exists():
+                    paths.ENV_FILE.unlink()
+            except OSError:
+                pass
+            _env_cache["key"] = None
+            raise
+        for key, value in updates.items():
+            os.environ[key] = value
         _env_cache["key"] = None
+
+
+def env_set_verified(key: str, value: str) -> None:
+    """Пишет ключ в .env и перечитывает: то, что прочтёт программа, обязано совпасть."""
+    env_set_many_verified({key: value})

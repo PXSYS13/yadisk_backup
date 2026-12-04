@@ -21,9 +21,9 @@ from fastapi.responses import StreamingResponse
 
 from state import CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, SELECTION_MARKERS
 from unlim_common import DEFERRED_MARKER
-from utils import human_bytes, utc_ts
+from utils import csv_safe, human_bytes, utc_ts
 from webapp import paths
-from webapp.db_predicates import LINK_LIMIT_PREFIX, connect_ro, deferred_sql, limited_sql
+from webapp.db_predicates import connect_ro, deferred_sql, limited_sql
 from webapp.demo import demo_on as _demo_on
 from webapp.folders import folder_split
 from webapp.queue_db import reason_text
@@ -116,7 +116,6 @@ def _source_db(source: str, db_override: Path | None = None) -> Path:
     return paths.LINKS_DB_FILE
 
 
-_LINK_LIMIT_PREFIX = LINK_LIMIT_PREFIX
 _DEFERRED_EXPR = deferred_sql("f")
 _LIMITED_EXPR = limited_sql("f")
 
@@ -311,6 +310,35 @@ def _open_ro(db_file: Path) -> sqlite3.Connection:
     return c
 
 
+def _build_query_context(
+    c: sqlite3.Connection,
+    source: str,
+    table: str,
+    id_col: str,
+    status: str,
+    q: str,
+    folder: str,
+    link_id: int | None,
+) -> tuple[set[str], list[str], list, list[str], list, str] | None:
+    """Общий контекст выборки: (cols, base_clauses, base_params, where_parts, where_params, select_sql) или None."""
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        return None
+    cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+    base_clauses, base_params = _base_where(source, folder, link_id)
+    st_clause, st_params = _status_clause(source, status)
+    where_parts = [*base_clauses, st_clause]
+    where_params = [*base_params, *st_params]
+    if q:
+        if source == "unlim" and "name" in cols:
+            where_parts.append("(ci_contains(f.name, ?) OR ci_contains(f.file_id, ?))")
+            where_params.extend([q, q])
+        else:
+            where_parts.append(f"ci_contains(f.{id_col}, ?)")
+            where_params.append(q)
+    sel = _select_columns(source, cols, id_col)
+    return cols, base_clauses, base_params, where_parts, where_params, sel
+
+
 def query_files(
     source: str,
     *,
@@ -344,22 +372,11 @@ def query_files(
     c = None
     try:
         c = _open_ro(db)
-        if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        ctx = _build_query_context(c, source, table, id_col, status, q, folder, link_id)
+        if ctx is None:
             return empty
-        cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
-        base_clauses, base_params = _base_where(source, folder, link_id)
+        cols, base_clauses, base_params, where_parts, where_params, sel = ctx
         counts = _collect_counts(c, source, from_sql, base_clauses, base_params)
-
-        st_clause, st_params = _status_clause(source, status)
-        where_parts = [*base_clauses, st_clause]
-        where_params = [*base_params, *st_params]
-        if q:
-            if source == "unlim" and "name" in cols:
-                where_parts.append("(ci_contains(f.name, ?) OR ci_contains(f.file_id, ?))")
-                where_params.extend([q, q])
-            else:
-                where_parts.append(f"ci_contains(f.{id_col}, ?)")
-                where_params.append(q)
 
         where_sql = " AND ".join(where_parts) if where_parts else "1=1"
         if not q and status in counts:
@@ -371,7 +388,6 @@ def query_files(
             page = pages
         offset = (page - 1) * limit
         order_sql = _order_by(source, status, sort, id_col, cols)
-        sel = _select_columns(source, cols, id_col)
         rows = c.execute(
             f"SELECT {sel} FROM {from_sql} WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             [*where_params, limit, offset],
@@ -390,15 +406,15 @@ def query_files(
 
 # ── Потоковый экспорт CSV / TXT ─────────────────────────────────────────────
 
-
-def _csv_safe(value: str) -> str:
-    """Защита от CSV-инъекции формул в Excel (=, +, -, @, табуляция, перенос, пробелы перед ними)."""
-    s = str(value or "")
-    stripped = s.lstrip(" \t\r\n")
-    if s and (s[0] in ("=", "+", "-", "@", "\t", "\r", "\n")
-              or (stripped and stripped[0] in ("=", "+", "-", "@"))):
-        return "'" + s
-    return s
+def _csv_safe(value: object) -> str:
+    """Нейтрализует формулы Excel, включая ведущие пробелы перед =/+/-/@ (поверх utils.csv_safe)."""
+    raw = "" if value is None else str(value)
+    out = csv_safe(raw)
+    if out == raw and raw:
+        stripped = raw.lstrip(" \t\r\n")
+        if stripped and stripped[0] in ("=", "+", "-", "@"):
+            return "'" + raw
+    return out
 
 
 def iter_files_for_export(
@@ -421,21 +437,10 @@ def iter_files_for_export(
     table, id_col, from_sql = _table_meta(source)
     c = _open_ro(db)
     try:
-        if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        ctx = _build_query_context(c, source, table, id_col, status, q, folder, link_id)
+        if ctx is None:
             return
-        cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
-        base_clauses, base_params = _base_where(source, folder, link_id)
-        st_clause, st_params = _status_clause(source, status)
-        where_parts = [*base_clauses, st_clause]
-        where_params = [*base_params, *st_params]
-        if q:
-            if source == "unlim" and "name" in cols:
-                where_parts.append("(ci_contains(f.name, ?) OR ci_contains(f.file_id, ?))")
-                where_params.extend([q, q])
-            else:
-                where_parts.append(f"ci_contains(f.{id_col}, ?)")
-                where_params.append(q)
-        sel = _select_columns(source, cols, id_col)
+        _cols, _base_clauses, _base_params, where_parts, where_params, sel = ctx
         last_rid = 0
         while True:
             chunk_where = " AND ".join([*where_parts, "f.rowid > ?"])
@@ -587,7 +592,7 @@ def _demo_rows(source: str, link_id: int | None = None) -> list[dict]:
             "name": name, "dir": parent, "size": size, "state": state,
             "state_label": STATE_LABELS.get(state, state), "reason": reason,
             "local_path": local, "downloaded_at": utc_ts(dl_at) if dl_at else None,
-            "downloaded_at_raw": dl_at, "preview": preview,
+            "downloaded_at_raw": dl_at, "preview": preview, "trashed": False,
         }
         if source == "links":
             item["link_id"] = link_id or 1

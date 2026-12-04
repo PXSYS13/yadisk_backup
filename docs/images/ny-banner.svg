@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 240" role="img" aria-label="С Новым 2027 годом! Зимнее обновление программы «Бэкап Яндекс.Диска»">
+  <!-- Сезонная шапка README: показывать с 1 декабря по 14 января, потом убрать тег из README -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#070b14"/>
+      <stop offset="1" stop-color="#0f1d2e"/>
+    </linearGradient>
+    <radialGradient id="aurora" cx="0.5" cy="0" r="0.8">
+      <stop offset="0" stop-color="#2dd4bf" stop-opacity="0.30"/>
+      <stop offset="0.6" stop-color="#38bdf8" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="frame"><rect width="1280" height="240" rx="20"/></clipPath>
+    <g id="bulb">
+      <rect x="-2.5" y="0" width="5" height="5" rx="1" fill="#3b4a5e"/>
+      <circle cy="12" r="14" opacity="0.16"/>
+      <ellipse cy="12" rx="5.5" ry="7.5"/>
+    </g>
+    <g id="flakes" fill="#e6f0fb">
+      <circle cx="42" cy="18" r="1.8"/><circle cx="131" cy="142" r="1.2"/><circle cx="236" cy="66" r="2.2"/>
+      <circle cx="318" cy="214" r="1.4"/><circle cx="409" cy="108" r="1.7"/><circle cx="497" cy="32" r="1.1"/>
+      <circle cx="583" cy="188" r="2"/><circle cx="668" cy="84" r="1.3"/><circle cx="752" cy="236" r="1.8"/>
+      <circle cx="839" cy="52" r="1.5"/><circle cx="921" cy="160" r="2.2"/><circle cx="1004" cy="12" r="1.2"/>
+      <circle cx="1089" cy="120" r="1.9"/><circle cx="1172" cy="202" r="1.3"/><circle cx="1243" cy="74" r="1.6"/>
+    </g>
+    <path id="fir" d="M0,0 l-20,30 h11 l-19,28 h56 l-19,-28 h11 z"/>
+  </defs>
+  <style>
+    .b{animation:tw 3.2s ease-in-out infinite}
+    .b2{animation-duration:4.4s;animation-delay:-1.3s}
+    .b3{animation-delay:-2.2s}
+    .s{animation:fall 16s linear infinite}
+    .s2{animation-duration:23s;animation-delay:-9s}
+    @keyframes tw{50%{opacity:.35}}
+    @keyframes fall{to{transform:translateY(260px)}}
+    @media (prefers-reduced-motion:reduce){.b,.s{animation:none}}
+  </style>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="240" fill="url(#sky)"/>
+    <rect width="1280" height="240" fill="url(#aurora)"/>
+
+    <g opacity="0.55"><g class="s"><use xlink:href="#flakes"/><use xlink:href="#flakes" y="-260"/></g></g>
+    <g opacity="0.3" transform="translate(64 0)"><g class="s s2"><use xlink:href="#flakes" y="40"/><use xlink:href="#flakes" y="-220"/></g></g>
+
+    <path d="M0,240 V208 Q320,176 640,202 T1280,192 V240 Z" fill="#e9eff6" opacity="0.12"/>
+    <path d="M0,240 V222 Q360,196 760,220 T1280,212 V240 Z" fill="#e9eff6" opacity="0.16"/>
+    <g fill="#0e3b31">
+      <use xlink:href="#fir" x="96" y="150"/><use xlink:href="#fir" x="150" y="166" opacity="0.8"/>
+      <use xlink:href="#fir" x="1176" y="146"/><use xlink:href="#fir" x="1118" y="164" opacity="0.8"/>
+    </g>
+    <g fill="#f5d076">
+      <circle class="b" cx="90" cy="186" r="2"/><circle class="b b2" cx="104" cy="200" r="2"/>
+      <circle class="b b3" cx="1182" cy="182" r="2"/><circle class="b b2" cx="1168" cy="198" r="2"/>
+    </g>
+
+    <path d="M0,18 Q80,62 160,18 T320,18 T480,18 T640,18 T800,18 T960,18 T1120,18 T1280,18" fill="none" stroke="#2b3a4d" stroke-width="2"/>
+    <g>
+      <use class="b" xlink:href="#bulb" x="40" y="34" fill="#f5d076"/><use class="b b2" xlink:href="#bulb" x="80" y="40" fill="#34d399"/><use class="b b3" xlink:href="#bulb" x="120" y="34" fill="#7dd3fc"/>
+      <use class="b b2" xlink:href="#bulb" x="200" y="34" fill="#fdf6e3"/><use class="b b3" xlink:href="#bulb" x="240" y="40" fill="#f5d076"/><use class="b" xlink:href="#bulb" x="280" y="34" fill="#34d399"/>
+      <use class="b b3" xlink:href="#bulb" x="360" y="34" fill="#7dd3fc"/><use class="b" xlink:href="#bulb" x="400" y="40" fill="#fdf6e3"/><use class="b b2" xlink:href="#bulb" x="440" y="34" fill="#f5d076"/>
+      <use class="b" xlink:href="#bulb" x="520" y="34" fill="#34d399"/><use class="b b2" xlink:href="#bulb" x="560" y="40" fill="#7dd3fc"/><use class="b b3" xlink:href="#bulb" x="600" y="34" fill="#fdf6e3"/>
+      <use class="b b2" xlink:href="#bulb" x="680" y="34" fill="#f5d076"/><use class="b b3" xlink:href="#bulb" x="720" y="40" fill="#34d399"/><use class="b" xlink:href="#bulb" x="760" y="34" fill="#7dd3fc"/>
+      <use class="b b3" xlink:href="#bulb" x="840" y="34" fill="#fdf6e3"/><use class="b" xlink:href="#bulb" x="880" y="40" fill="#f5d076"/><use class="b b2" xlink:href="#bulb" x="920" y="34" fill="#34d399"/>
+      <use class="b" xlink:href="#bulb" x="1000" y="34" fill="#7dd3fc"/><use class="b b2" xlink:href="#bulb" x="1040" y="40" fill="#fdf6e3"/><use class="b b3" xlink:href="#bulb" x="1080" y="34" fill="#f5d076"/>
+      <use class="b b2" xlink:href="#bulb" x="1160" y="34" fill="#34d399"/><use class="b b3" xlink:href="#bulb" x="1200" y="40" fill="#7dd3fc"/><use class="b" xlink:href="#bulb" x="1240" y="34" fill="#fdf6e3"/>
+    </g>
+
+    <text x="640" y="134" text-anchor="middle" font-family="'Segoe UI',Inter,Roboto,'Helvetica Neue',Arial,sans-serif" font-size="46" font-weight="700" fill="#f8f4e8">С Новым 2027 годом!</text>
+    <text x="640" y="172" text-anchor="middle" font-family="'Segoe UI',Inter,Roboto,'Helvetica Neue',Arial,sans-serif" font-size="20" fill="#e8ce93">Зимнее обновление 3.5 · итоги года вашего архива · мини-игра · живая гирлянда и снег</text>
+  </g>
+</svg>

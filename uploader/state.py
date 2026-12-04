@@ -22,10 +22,13 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from uploader import paths
 from uploader.utils import name_with_tag, path_key, sanitize_remote_name, sqlite_tx
+from utils import path_key as root_path_key
+from utils import sqlite_ro_uri
 
 log = logging.getLogger("unlim_uploader")
 
@@ -57,6 +60,7 @@ CREATE TABLE IF NOT EXISTS upload_files (
     updated_at    REAL
 );
 CREATE INDEX IF NOT EXISTS idx_upload_status ON upload_files(status);
+CREATE INDEX IF NOT EXISTS idx_upload_queue ON upload_files(status, attempts, COALESCE(shot_time, 0), id);
 CREATE INDEX IF NOT EXISTS idx_upload_md5_size ON upload_files(md5, size);
 CREATE INDEX IF NOT EXISTS idx_upload_remote_name ON upload_files(remote_name);
 
@@ -126,11 +130,12 @@ class UploadState:
         return connect_db(self.db_path)
 
     def init_schema(self, *, force: bool = False) -> None:
+        db_key = root_path_key(self.db_path)
         with _INIT_LOCK:
             if not force and os.path.exists(self.db_path):
                 try:
                     st = os.stat(self.db_path)
-                    if _INITIALIZED_DBS.get(self.db_path) == (st.st_dev, st.st_ino):
+                    if st.st_ino != 0 and _INITIALIZED_DBS.get(db_key) == (st.st_dev, st.st_ino):
                         return
                 except OSError:
                     pass
@@ -153,7 +158,10 @@ class UploadState:
                                     pass
                     try:
                         st = os.stat(self.db_path)
-                        _INITIALIZED_DBS[self.db_path] = (st.st_dev, st.st_ino)
+                        if st.st_ino != 0:
+                            _INITIALIZED_DBS[db_key] = (st.st_dev, st.st_ino)
+                        else:
+                            _INITIALIZED_DBS.pop(db_key, None)
                     except OSError:
                         pass
                     return
@@ -272,6 +280,19 @@ class UploadState:
             c.close()
 
     # ── Локальное сканирование и дедупликация ───────────────────────────────
+
+    def existing_scan_index(self) -> dict[str, tuple[int, int, str, str | None]]:
+        """Снимок (size, mtime_ns, status, media_kind) по path_key для пропуска неизменённых файлов."""
+        c = self._conn()
+        try:
+            return {
+                r["path_key"]: (int(r["size"]), int(r["mtime_ns"]), str(r["status"]), r["media_kind"])
+                for r in c.execute(
+                    "SELECT path_key, size, mtime_ns, status, media_kind FROM upload_files"
+                )
+            }
+        finally:
+            c.close()
 
     def upsert_scanned_files(
         self,
@@ -753,66 +774,140 @@ class UploadState:
 
     # ── Статистика и выборки для UI/CLI ─────────────────────────────────────
 
+    @staticmethod
+    def empty_stats() -> dict[str, Any]:
+        """Пустая статистика без создания файла БД на диске."""
+        return {
+            "total_files": 0,
+            "media_files": 0,
+            "media_bytes": 0,
+            "photos": 0,
+            "photos_bytes": 0,
+            "videos": 0,
+            "videos_bytes": 0,
+            "pending": 0,
+            "pending_bytes": 0,
+            "uploading": 0,
+            "uploading_bytes": 0,
+            "uploaded": 0,
+            "uploaded_bytes": 0,
+            "skipped_remote": 0,
+            "skipped_remote_bytes": 0,
+            "skipped_dup_local": 0,
+            "skipped_dup_local_bytes": 0,
+            "skipped_limit": 0,
+            "skipped_limit_bytes": 0,
+            "skipped_unsupported": 0,
+            "skipped_unsupported_bytes": 0,
+            "failed": 0,
+            "failed_bytes": 0,
+            "remote_index_count": 0,
+        }
+
+    @staticmethod
+    def _stats_from_conn(c: sqlite3.Connection) -> dict[str, Any]:
+        by_status: dict[str, tuple[int, int]] = {}
+        for r in c.execute(
+            "SELECT status, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes "
+            "FROM upload_files GROUP BY status"
+        ):
+            by_status[r["status"]] = (int(r["cnt"]), int(r["total_bytes"]))
+
+        by_kind: dict[str, tuple[int, int]] = {}
+        for r in c.execute(
+            "SELECT media_kind, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes "
+            "FROM upload_files WHERE media_kind IS NOT NULL AND status != 'skipped_unsupported' "
+            "GROUP BY media_kind"
+        ):
+            by_kind[r["media_kind"]] = (int(r["cnt"]), int(r["total_bytes"]))
+
+        remote_cnt = int(c.execute("SELECT COUNT(*) FROM remote_unlim_index").fetchone()[0])
+
+        def pair(st: str) -> tuple[int, int]:
+            return by_status.get(st, (0, 0))
+
+        pend_n, pend_b = pair("pending")
+        up_n, up_b = pair("uploading")
+        done_n, done_b = pair("uploaded")
+        rem_n, rem_b = pair("skipped_remote")
+        dup_n, dup_b = pair("skipped_dup_local")
+        lim_n, lim_b = pair("skipped_limit")
+        uns_n, uns_b = pair("skipped_unsupported")
+        fail_n, fail_b = pair("failed")
+
+        media_total = pend_n + up_n + done_n + rem_n + dup_n + lim_n + fail_n
+        media_bytes = pend_b + up_b + done_b + rem_b + dup_b + lim_b + fail_b
+        return {
+            "total_files": media_total + uns_n,
+            "media_files": media_total,
+            "media_bytes": media_bytes,
+            "photos": by_kind.get("photo", (0, 0))[0],
+            "photos_bytes": by_kind.get("photo", (0, 0))[1],
+            "videos": by_kind.get("video", (0, 0))[0],
+            "videos_bytes": by_kind.get("video", (0, 0))[1],
+            "pending": pend_n,
+            "pending_bytes": pend_b,
+            "uploading": up_n,
+            "uploading_bytes": up_b,
+            "uploaded": done_n,
+            "uploaded_bytes": done_b,
+            "skipped_remote": rem_n,
+            "skipped_remote_bytes": rem_b,
+            "skipped_dup_local": dup_n,
+            "skipped_dup_local_bytes": dup_b,
+            "skipped_limit": lim_n,
+            "skipped_limit_bytes": lim_b,
+            "skipped_unsupported": uns_n + lim_n,
+            "skipped_unsupported_bytes": uns_b + lim_b,
+            "failed": fail_n,
+            "failed_bytes": fail_b,
+            "remote_index_count": remote_cnt,
+        }
+
+    @classmethod
+    def read_status_snapshot(
+        cls, db_path: str | os.PathLike
+    ) -> tuple[dict[str, Any], Any, Any, Any]:
+        """Читает stats и ключи upload_meta за одно read-only соединение без init_schema."""
+        p = Path(os.fspath(db_path))
+        if not p.exists():
+            return cls.empty_stats(), None, None, None
+        c: sqlite3.Connection | None = None
+        try:
+            c = sqlite3.connect(sqlite_ro_uri(p), uri=True, timeout=15.0)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA cache_size=-16384")
+            c.execute("PRAGMA temp_store=MEMORY")
+            stats = cls._stats_from_conn(c)
+            meta: dict[str, Any] = {}
+            for row in c.execute(
+                "SELECT key, value FROM upload_meta "
+                "WHERE key IN ('source_dir', 'last_scan_at', 'remote_indexed_at')"
+            ):
+                raw_val = row["value"]
+                if raw_val is None:
+                    meta[row["key"]] = None
+                else:
+                    try:
+                        meta[row["key"]] = json.loads(raw_val)
+                    except ValueError:
+                        meta[row["key"]] = raw_val
+            return (
+                stats,
+                meta.get("source_dir"),
+                meta.get("last_scan_at"),
+                meta.get("remote_indexed_at"),
+            )
+        except sqlite3.Error:
+            return cls.empty_stats(), None, None, None
+        finally:
+            if c is not None:
+                c.close()
+
     def stats(self) -> dict[str, Any]:
         c = self._conn()
         try:
-            by_status: dict[str, tuple[int, int]] = {}
-            for r in c.execute(
-                "SELECT status, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes "
-                "FROM upload_files GROUP BY status"
-            ):
-                by_status[r["status"]] = (int(r["cnt"]), int(r["total_bytes"]))
-
-            by_kind: dict[str, tuple[int, int]] = {}
-            for r in c.execute(
-                "SELECT media_kind, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes "
-                "FROM upload_files WHERE media_kind IS NOT NULL AND status != 'skipped_unsupported' "
-                "GROUP BY media_kind"
-            ):
-                by_kind[r["media_kind"]] = (int(r["cnt"]), int(r["total_bytes"]))
-
-            remote_cnt = int(c.execute("SELECT COUNT(*) FROM remote_unlim_index").fetchone()[0])
-
-            def pair(st: str) -> tuple[int, int]:
-                return by_status.get(st, (0, 0))
-
-            pend_n, pend_b = pair("pending")
-            up_n, up_b = pair("uploading")
-            done_n, done_b = pair("uploaded")
-            rem_n, rem_b = pair("skipped_remote")
-            dup_n, dup_b = pair("skipped_dup_local")
-            lim_n, lim_b = pair("skipped_limit")
-            uns_n, uns_b = pair("skipped_unsupported")
-            fail_n, fail_b = pair("failed")
-
-            media_total = pend_n + up_n + done_n + rem_n + dup_n + lim_n + fail_n
-            media_bytes = pend_b + up_b + done_b + rem_b + dup_b + lim_b + fail_b
-            return {
-                "total_files": media_total + uns_n,
-                "media_files": media_total,
-                "media_bytes": media_bytes,
-                "photos": by_kind.get("photo", (0, 0))[0],
-                "photos_bytes": by_kind.get("photo", (0, 0))[1],
-                "videos": by_kind.get("video", (0, 0))[0],
-                "videos_bytes": by_kind.get("video", (0, 0))[1],
-                "pending": pend_n,
-                "pending_bytes": pend_b,
-                "uploading": up_n,
-                "uploading_bytes": up_b,
-                "uploaded": done_n,
-                "uploaded_bytes": done_b,
-                "skipped_remote": rem_n,
-                "skipped_remote_bytes": rem_b,
-                "skipped_dup_local": dup_n,
-                "skipped_dup_local_bytes": dup_b,
-                "skipped_limit": lim_n,
-                "skipped_limit_bytes": lim_b,
-                "skipped_unsupported": uns_n + lim_n,
-                "skipped_unsupported_bytes": uns_b + lim_b,
-                "failed": fail_n,
-                "failed_bytes": fail_b,
-                "remote_index_count": remote_cnt,
-            }
+            return self._stats_from_conn(c)
         finally:
             c.close()
 

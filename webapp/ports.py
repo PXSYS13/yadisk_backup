@@ -13,6 +13,7 @@ import logging
 import os
 import socket
 import time
+from urllib.parse import urlsplit
 
 from fastapi.responses import JSONResponse
 
@@ -56,29 +57,58 @@ def use_port(port: int) -> None:
     _ALLOWED_HOSTS = {f"localhost:{port}", f"127.0.0.1:{port}", "localhost", "127.0.0.1"}
 
 
+_FORM_CONTENT_TYPES = frozenset({
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+})
+
+
+def _origin_of(url: str) -> str:
+    """Извлекает origin (scheme://netloc) из заголовка Referer или пустую строку."""
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.netloc:
+        return ""
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+
+
 async def csrf_guard(request, call_next):
     """Блокирует запросы с чужих сайтов (CSRF) и DNS-rebinding.
 
     Host проверяется для ВСЕХ методов: иначе страница с чужого домена, перепривязанного
     на 127.0.0.1, прочитала бы /api/status (логин, пути, имена файлов, логи).
-    Origin — для state-changing методов. Sec-Fetch-Site — для всех /api/: GET тоже бывает
-    не только чтением (отчёт для поддержки пишет архив, дерево папок тратит лимит запросов
-    к Яндексу), а <img src="http://127.0.0.1:8000/api/…"> с чужого сайта Origin не шлёт.
+    Origin и Referer — для state-changing методов; простые HTML-формы без подтверждённого
+    Origin/Sec-Fetch-Site/X-Yadisk-UI отклоняются. Sec-Fetch-Site — для всех /api/: GET тоже
+    бывает не только чтением (отчёт для поддержки пишет архив, дерево папок тратит лимит
+    запросов к Яндексу), а <img src="http://127.0.0.1:8000/api/…"> с чужого сайта Origin не шлёт.
     """
     host = (request.headers.get("host") or "").strip().lower()
     if not host or host not in _ALLOWED_HOSTS:
         return JSONResponse({"detail": "Forbidden host"}, status_code=403)
     # Браузер ставит этот заголовок сам; same-site — это и копия программы на соседнем порте
-    site = request.headers.get("sec-fetch-site")
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
     if site and site not in ("same-origin", "none") and request.url.path.startswith("/api/"):
         return JSONResponse({"detail": "Forbidden site"}, status_code=403)
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
         origin = (request.headers.get("origin") or "").strip().lower()
         if origin and origin not in _ALLOWED_ORIGINS:
             return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
+        referer = (request.headers.get("referer") or "").strip()
+        if referer and _origin_of(referer) not in _ALLOWED_ORIGINS:
+            return JSONResponse({"detail": "Forbidden referer"}, status_code=403)
+        ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if ctype in _FORM_CONTENT_TYPES:
+            trusted = (
+                origin in _ALLOWED_ORIGINS
+                or site == "same-origin"
+                or (request.headers.get("x-yadisk-ui") or "").strip() == "1"
+            )
+            if not trusted:
+                return JSONResponse({"detail": "Forbidden content type"}, status_code=403)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
     return response
 
 

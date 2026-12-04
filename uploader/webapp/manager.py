@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
-import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from uploader import paths
@@ -25,24 +25,35 @@ from uploader.utils import (
     EXIT_AUTH,
     EXIT_INTERRUPTED,
     EXIT_OK,
-    IS_WINDOWS,
     CancelledError,
     hhmm,
     human_bytes,
+    to_long_path,
     validate_source_dir_safe,
 )
 from uploader.webapp import config as cfg_mod
+from utils import pick_folder_dialog as _shared_pick_folder_dialog
 
 log = logging.getLogger("unlim_uploader.webui")
+
+
+def _default_frozen_check() -> str | None:
+    try:
+        from webapp.tasks import tm
+
+        return tm.frozen()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class UploadManager:
     """Потокобезопасный менеджер фоновой операции и сводки для GET /api/status."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, frozen_check: Callable[[], str | None] | None = None) -> None:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._frozen_check = frozen_check if frozen_check is not None else _default_frozen_check
         self._progress = LiveProgress()
         self._mode: str = "idle"
         self._running: bool = False
@@ -53,6 +64,8 @@ class UploadManager:
         self._account_checked_at: float = 0.0
         self._cookies_error: str | None = None
         self._cookies_sig: tuple[int, int] | None = None
+        self._cookies_file_cache: tuple[tuple[str, int, int], dict[str, Any]] | None = None
+        self._db_status_cache: dict[str, Any] = {"sig": None, "data": None}
 
     @staticmethod
     def _current_cookies_sig() -> tuple[int, int] | None:
@@ -61,6 +74,20 @@ class UploadManager:
             return (int(st.st_mtime_ns), int(st.st_size))
         except OSError:
             return None
+
+    @staticmethod
+    def _db_wal_sig(db_file: os.PathLike | str) -> tuple[Any, ...] | None:
+        p = os.fspath(db_file)
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None
+        try:
+            wst = os.stat(f"{p}-wal")
+            wal_sig = (int(wst.st_mtime_ns), int(wst.st_size))
+        except OSError:
+            wal_sig = (None, None)
+        return (p, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), wal_sig[0], wal_sig[1])
 
     def add_event(self, kind: str, text: str) -> None:
         with self._lock:
@@ -71,13 +98,24 @@ class UploadManager:
             return self._running
 
     def check_cookies_file(self) -> dict[str, Any]:
-        if not paths.COOKIES_FILE.exists():
+        sig = self._current_cookies_sig()
+        if sig is None:
+            with self._lock:
+                self._cookies_file_cache = None
             return {"present": False, "ok": False, "error": "Данные входа ещё не добавлены"}
+        full_sig = (os.fspath(paths.COOKIES_FILE), sig[0], sig[1])
+        with self._lock:
+            cached = self._cookies_file_cache
+        if cached is not None and cached[0] == full_sig:
+            return dict(cached[1])
         try:
             jar = load_cookies(paths.COOKIES_FILE)
-            return {"present": True, "ok": True, "base_url": jar.base_url, "error": None}
+            res: dict[str, Any] = {"present": True, "ok": True, "base_url": jar.base_url, "error": None}
         except (CookiesFormatError, OSError, UnicodeDecodeError) as e:
-            return {"present": True, "ok": False, "error": str(e)}
+            res = {"present": True, "ok": False, "error": str(e)}
+        with self._lock:
+            self._cookies_file_cache = (full_sig, dict(res))
+        return res
 
     def verify_account_live(self, jar: CookieJarDict | None = None) -> dict[str, Any]:
         """Живая проверка кук и квоты аккаунта Яндекса (с обязательным закрытием HTTP-сессии)."""
@@ -109,7 +147,7 @@ class UploadManager:
 
     def start_scan(self, source_dir: str) -> str:
         clean_dir = validate_source_dir_safe(source_dir)
-        if not os.path.isdir(clean_dir):
+        if not os.path.isdir(to_long_path(clean_dir)):
             raise ValueError("Указанная папка на компьютере не найдена")
 
         stop_ev = threading.Event()
@@ -117,6 +155,9 @@ class UploadManager:
         prog.set_phase("scanning")
 
         with self._lock:
+            frozen = self._frozen_check()
+            if frozen:
+                raise RuntimeError(str(frozen))
             if self._running:
                 raise RuntimeError("Сейчас уже идёт другая операция")
             self._running = True
@@ -195,7 +236,7 @@ class UploadManager:
         watch_mode: bool | None = None,
     ) -> str:
         clean_dir = validate_source_dir_safe(source_dir)
-        if not os.path.isdir(clean_dir):
+        if not os.path.isdir(to_long_path(clean_dir)):
             raise ValueError("Выберите существующую папку на компьютере")
         ck = self.check_cookies_file()
         if not ck["ok"]:
@@ -208,6 +249,9 @@ class UploadManager:
         prog = LiveProgress()
 
         with self._lock:
+            frozen = self._frozen_check()
+            if frozen:
+                raise RuntimeError(str(frozen))
             if self._running:
                 raise RuntimeError("Загрузка уже запущена")
             self._running = True
@@ -299,10 +343,67 @@ class UploadManager:
                     "Фоновый поток загрузки не завершился за %.1f с при остановке сервера", timeout
                 )
 
+    def retry_failed(self) -> tuple[bool, int | str]:
+        """Потокобезопасно возвращает failed-файлы в очередь под self._lock."""
+        with self._lock:
+            if self._running:
+                return False, "Сначала остановите текущую загрузку"
+            if paths.DB_FILE.exists():
+                state = UploadState(paths.DB_FILE)
+                count = state.retry_failed()
+            else:
+                count = 0
+            self._events.appendleft(
+                {
+                    "at": hhmm(),
+                    "kind": "info",
+                    "text": f"Возвращено в очередь для повтора: {count}",
+                }
+            )
+            return True, count
+
+    def clear_queue(self) -> tuple[bool, str]:
+        """Потокобезопасно очищает локальную очередь загрузки под self._lock."""
+        with self._lock:
+            if self._running:
+                return False, "Сначала остановите текущую загрузку"
+            if paths.DB_FILE.exists():
+                state = UploadState(paths.DB_FILE)
+                state.clear_queue()
+            msg = "Локальная очередь загрузки очищена (оригиналы на диске и облако не затронуты)"
+            self._events.appendleft({"at": hhmm(), "kind": "info", "text": msg})
+            return True, msg
+
     def status_dict(self) -> dict[str, Any]:
         cfg = cfg_mod.get_config()
-        state = UploadState(paths.DB_FILE)
-        stats = state.stats()
+        db_file = paths.DB_FILE
+        db_sig = self._db_wal_sig(db_file)
+        if db_sig is None:
+            with self._lock:
+                self._db_status_cache = {"sig": None, "data": None}
+            stats = UploadState.empty_stats()
+            source_saved = None
+            last_scan_at = None
+            remote_indexed_at = None
+        else:
+            with self._lock:
+                cached_db = (
+                    self._db_status_cache["data"]
+                    if self._db_status_cache["sig"] == db_sig
+                    else None
+                )
+            if cached_db is not None:
+                stats_raw, source_saved, last_scan_at, remote_indexed_at = cached_db
+                stats = dict(stats_raw)
+            else:
+                stats, source_saved, last_scan_at, remote_indexed_at = UploadState.read_status_snapshot(
+                    db_file
+                )
+                with self._lock:
+                    self._db_status_cache = {
+                        "sig": db_sig,
+                        "data": (dict(stats), source_saved, last_scan_at, remote_indexed_at),
+                    }
         ck = self.check_cookies_file()
         cur_sig = self._current_cookies_sig()
         with self._lock:
@@ -335,9 +436,9 @@ class UploadManager:
             "stats": stats,
             "live": live_snap,
             "events": events,
-            "source_saved": state.get_meta("source_dir"),
-            "last_scan_at": state.get_meta("last_scan_at"),
-            "remote_indexed_at": state.get_meta("remote_indexed_at"),
+            "source_saved": source_saved,
+            "last_scan_at": last_scan_at,
+            "remote_indexed_at": remote_indexed_at,
         }
 
 
@@ -346,66 +447,12 @@ manager = UploadManager()
 
 def pick_folder_dialog(initial_dir: str = "") -> tuple[str | None, str | None]:
     """Открывает системное окно выбора папки: (путь | None, ошибка | None)."""
-    errors: list[str] = []
-    if IS_WINDOWS:
-        # Статический скрипт: initial_dir передаётся только через переменную окружения YADISK_INIT_DIR,
-        # UTF-8 вывод фиксируется явно, чтобы кириллица не билась при консольной кодировке CP866.
-        ps = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            "$d.Description = 'Выберите папку с фото и видео'; "
-            "$p = $env:YADISK_INIT_DIR; "
-            "if ($p -and (Test-Path -LiteralPath $p -PathType Container)) { $d.SelectedPath = $p }; "
-            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
-        )
-        ps_exe = os.path.join(
-            os.environ.get("SystemRoot", r"C:\Windows"),
-            "System32",
-            "WindowsPowerShell",
-            "v1.0",
-            "powershell.exe",
-        )
-        env = {**os.environ, "YADISK_INIT_DIR": initial_dir or ""}
-        try:
-            proc = subprocess.run(
-                [ps_exe, "-NoProfile", "-NonInteractive", "-STA", "-Command", ps],
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-            )
-            if proc.returncode == 0:
-                chosen = (proc.stdout or "").strip()
-                return (chosen or None), None
-            msg = f"FolderBrowserDialog завершился с кодом {proc.returncode}"
-            log.warning("%s: %s", msg, (proc.stderr or "")[:200])
-            errors.append(msg)
-        except Exception as e:  # noqa: BLE001
-            log.warning("Не удалось открыть PowerShell FolderBrowserDialog: %s", e)
-            errors.append(f"PowerShell: {e}")
-
-    root = None
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        chosen = filedialog.askdirectory(
-            initialdir=initial_dir or None, title="Выберите папку с фото и видео"
-        )
-        return (chosen or None), None
-    except Exception as e:  # noqa: BLE001
-        log.warning("Не удалось открыть диалог выбора папки tkinter: %s", e)
-        errors.append(f"tkinter: {e}")
-        return None, "; ".join(errors) or "Не удалось открыть системное окно выбора папки"
-    finally:
-        if root is not None:
-            try:
-                root.destroy()
-            except Exception:  # noqa: BLE001
-                pass
+    res = _shared_pick_folder_dialog(
+        initial_dir=initial_dir, title="Выберите папку с фото и видео"
+    )
+    if not res.get("ok"):
+        err = str(res.get("error") or "Не удалось открыть системное окно выбора папки")
+        log.warning("%s", err)
+        return None, err
+    chosen = str(res.get("path") or "").strip()
+    return (chosen or None), None

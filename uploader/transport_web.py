@@ -122,10 +122,11 @@ class SessionContext:
         """Возвращает изолированную requests.Session текущего потока (для фейковых сессий в тестах — корневую)."""
         if not self._can_clone:
             return self.session
-        s = getattr(self._tls, "session", None)
+        tls = self._tls
+        s = getattr(tls, "session", None)
         if s is None:
             s = make_session(cookies=self._seed_cookies, base=self._base_url)
-            self._tls.session = s
+            tls.session = s
             with self._lock:
                 self._created_sessions.append(s)
         return s
@@ -149,6 +150,10 @@ class SessionContext:
         with self._lock:
             sessions = list(self._created_sessions)
             self._created_sessions.clear()
+            self._tls.session = None
+            new_tls = threading.local()
+            new_tls.session = None
+            self._tls = new_tls
         for s in sessions:
             try:
                 s.close()
@@ -186,6 +191,8 @@ class _ChunkStream:
 
     def __iter__(self) -> Iterator[bytes]:
         sent = 0
+        last_prog_sent = 0
+        last_prog_ts = time.monotonic()
         try:
             with open(to_long_path(self.local_path), "rb") as f:
                 f.seek(self.start)
@@ -199,7 +206,15 @@ class _ChunkStream:
                     remaining -= len(block)
                     sent += len(block)
                     if self.on_progress is not None:
-                        self.on_progress(self.start + sent, self.total_size)
+                        now_ts = time.monotonic()
+                        if (
+                            remaining == 0
+                            or (sent - last_prog_sent) >= 1024 * 1024
+                            or (now_ts - last_prog_ts) >= 0.1
+                        ):
+                            last_prog_sent = sent
+                            last_prog_ts = now_ts
+                            self.on_progress(self.start + sent, self.total_size)
                     yield block
         except OSError as e:
             raise _LocalStreamError(e) from None
@@ -248,10 +263,11 @@ class WebModelsTransport:
     def _get_put_session(self) -> requests.Session:
         if self._injected_put_session is not None:
             return self._injected_put_session
-        s = getattr(self._put_tls, "session", None)
+        tls = self._put_tls
+        s = getattr(tls, "session", None)
         if s is None:
             s = requests.Session()
-            self._put_tls.session = s
+            tls.session = s
             with self._put_lock:
                 self._created_put_sessions.append(s)
         return s
@@ -260,6 +276,10 @@ class WebModelsTransport:
         with self._put_lock:
             sessions = list(self._created_put_sessions)
             self._created_put_sessions.clear()
+            self._put_tls.session = None
+            new_tls = threading.local()
+            new_tls.session = None
+            self._put_tls = new_tls
         for s in sessions:
             try:
                 s.close()
@@ -497,10 +517,15 @@ class WebModelsTransport:
                     )
                 op = resp.data.get(oid)
                 if isinstance(op, dict):
-                    state = str(op.get("state") or "").upper()
+                    state = str(op.get("state") or op.get("status") or "").upper()
                     if state in ("DONE", "COMPLETED"):
                         res = op.get("resource")
                         return res if isinstance(res, dict) else None
+                    if op.get("error") and state not in ("DONE", "COMPLETED"):
+                        err = op.get("error")
+                        raise UnlimApiError(
+                            f"Яндекс не смог сохранить файл ({state or 'ERROR'}): {redact_urls(str(err))[:200]}"
+                        )
                     if state in ("FAILED", "ERROR", "ABORTED", "CANCELLED"):
                         err = op.get("error")
                         raise UnlimApiError(

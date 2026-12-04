@@ -731,3 +731,21 @@ def test_queue_follows_folders_then_categories(rescue, monkeypatch, tmp_path):
     rescue.disk_categories = None
     rescue._apply_disk_selection()
     assert all(s == "pending" for s, _e in _statuses(db).values())
+
+
+def test_folders_summary_cache_invalidates_on_disk_clear_and_missing_db(tmp_path, monkeypatch):
+    """disk_clear() сбрасывает кэш сводки папок; отсутствующая БД возвращает None."""
+    import webapp.control
+    import webapp.folders
+
+    db = tmp_path / "state.db"
+    _disk_db(db, [("disk:/A/x.jpg", 10, "downloaded", None)])
+    monkeypatch.setattr(webapp.paths, "DB_FILE", db)
+    webapp.folders.invalidate_folders_summary_cache()
+    first = webapp.folders.disk_folders_summary(db)
+    assert first is not None and first["total"] == 1
+
+    # disk_clear удаляет БД и сбрасывает кэш сводки папок
+    res = webapp.control.disk_clear()
+    assert res["ok"] is True
+    assert webapp.folders.disk_folders_summary(db) is None

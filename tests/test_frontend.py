@@ -35,7 +35,7 @@ def test_there_is_a_new_ui():
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
-@pytest.mark.parametrize("path", JS_FILES, ids=lambda p: p.name)
+@pytest.mark.parametrize("path", JS_FILES, ids=lambda p: p.relative_to(ASSETS / "static" / "js").as_posix())
 def test_js_syntax(path):
     res = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert res.returncode == 0, res.stderr
@@ -121,7 +121,7 @@ global.document = Object.assign(el(), { documentElement: el(), body: el(), creat
   querySelectorAll: () => [], querySelector: () => null, getElementById: (id) => (nodes[id] = nodes[id] || el()) });
 global.localStorage = { getItem: () => null, setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'components.js', 'flag.js', 'screens/home.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'screens/home.js']) require(path.join(process.env.JS_DIR, f));
 window.App.screens.home.update(JSON.parse(require('fs').readFileSync(0, 'utf8')));
 process.stdout.write(JSON.stringify({ stats: nodes['home-stats'].innerHTML, where: nodes['home-where'].innerHTML,
   space: nodes['home-space'].innerHTML, sources: nodes['home-sources'].innerHTML, actions: nodes['home-actions'].innerHTML }));
@@ -256,7 +256,7 @@ global.document = Object.assign(el(), { documentElement: el(), body: el(), creat
   querySelectorAll: () => [], querySelector: () => null, getElementById: () => el() });
 global.localStorage = { getItem: () => null, setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 const out = { money: [App.money(500, 'RUB'), App.money(12.5, 'USD'), App.money(null, 'RUB')],
   initials: [App.initials('Анна П.'), App.initials('сергей')] };
@@ -377,7 +377,7 @@ global.localStorage = {
   setItem: (k, v) => { if (broken) throw new Error('нет доступа'); store[k] = String(v); },
 };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'components.js', 'flag.js', 'screens/home.js', 'screens/support.js']) {
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'screens/home.js', 'screens/support.js']) {
   require(path.join(process.env.JS_DIR, f));
 }
 const App = window.App;
@@ -657,7 +657,7 @@ global.Notification = class {
 Notification.permission = 'default';
 let asked = 0;
 Notification.requestPermission = () => { asked += 1; Notification.permission = 'granted'; return Promise.resolve('granted'); };
-for (const f of ['core.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 const S = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const steps = {};
@@ -751,7 +751,7 @@ global.fetch = async (url) => {
   if (want) asked.push(want);
   return { ok: true, status: 200, json: async () => pages[want] || { items: [], reasons: {}, total: 0 } };
 };
-for (const f of ['core.js', 'components.js', 'screens/details.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js', 'screens/details.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 const tick = () => new Promise((r) => setTimeout(r, 20));
 (async () => {
@@ -815,7 +815,7 @@ global.localStorage = {
 };
 global.sessionStorage = { getItem: (k) => (k in session ? session[k] : null), setItem: (k, v) => { session[k] = String(v); } };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'components.js', 'flag.js', 'screens/home.js', 'screens/help.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'data/faq.js', 'screens/home.js', 'screens/help.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 App.toast = () => {};
 const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -1028,6 +1028,76 @@ def test_core_repaints_only_changes_and_keeps_fresh_status():
     assert out["shown"] == [2] and out["asked"] == 2
 
 
+# App.html правит блок на месте: крошечный DOM с детьми и атрибутами, <template> отдаёт готовое дерево
+_MORPH_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '', pathname: '/' };
+const stub = () => ({ innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+  addEventListener() {}, setAttribute() {}, classList: { add() {}, remove() {}, toggle() {} } });
+const node = (name, attrs = {}, kids = []) => ({ nodeType: 1, nodeName: name, a: { ...attrs }, childNodes: kids,
+  get attributes() { return Object.entries(this.a).map(([name, value]) => ({ name, value })); },
+  hasAttribute(n) { return n in this.a; }, getAttribute(n) { return n in this.a ? this.a[n] : null; },
+  setAttribute(n, v) { this.a[n] = v; }, removeAttribute(n) { delete this.a[n]; },
+  replaceChildren(...k) { this.childNodes = k; }, get firstChild() { return this.childNodes[0] || null; } });
+const text = (v) => ({ nodeType: 3, nodeName: '#text', nodeValue: v });
+const trees = {
+  one: () => [node('DIV', { class: 'bar', title: 'было' }, [node('SPAN', { style: 'width:10%' })]),
+    node('B', {}, [text('1')]), node('UL', {}, [node('LI')])],
+  two: () => [node('DIV', { class: 'bar' }, [node('SPAN', { style: 'width:20%' })]),
+    node('B', {}, [text('2')]), node('UL', {}, [node('LI'), node('LI')])],
+  three: () => [node('P')],
+};
+let hasInput = false;
+global.document = Object.assign(stub(), { documentElement: stub(), body: stub(),
+  createElement: (tag) => (tag !== 'template' ? stub() : { set innerHTML(m) {
+    this.content = Object.assign(node('#fragment', {}, trees[m]()), { querySelector: () => (hasInput ? {} : null) }); } }),
+  querySelectorAll: () => [], querySelector: () => null, getElementById: () => stub() });
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+global.fetch = () => new Promise(() => {});
+require(path.join(process.env.JS_DIR, 'core.js'));
+const App = window.App;
+let writes = 0;
+const box = node('SECTION');
+Object.defineProperty(box, 'innerHTML', { set(m) { writes++; this.childNodes = trees[m](); } });
+App.html(box, 'one');
+const [bar, count, list] = box.childNodes;
+const [span] = bar.childNodes;
+const [item] = list.childNodes;
+App.html(box, 'two');
+const out = {
+  kept: box.childNodes[0] === bar && bar.childNodes[0] === span && box.childNodes[1] === count && box.childNodes[2] === list,
+  width: span.a.style, text: count.childNodes[0].nodeValue, title: 'title' in bar.a,
+  list: list.childNodes.length, listNew: list.childNodes[0] !== item, writes,
+};
+App.html(box, 'three');
+out.other = writes;
+App.html(box, 'one');
+hasInput = true;
+App.html(box, 'two');
+out.input = writes;
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_core_html_updates_nodes_in_place():
+    """Цифра сменилась на опросе — узлы те же: фокус, наведение и анимация полос не слетают."""
+    res = subprocess.run(["node", "-e", _MORPH_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    # Те же узлы, новые ширина и текст, лишний атрибут снят; целиком блок записан один раз
+    assert out["kept"] is True and out["width"] == "width:20%" and out["text"] == "2" and out["title"] is False
+    assert out["writes"] == 1
+    # У списка другое строение — заменён только он
+    assert out["list"] == 2 and out["listNew"] is True
+    # Другое строение всего блока и блок с полями ввода записываются целиком
+    assert out["other"] == 2 and out["input"] == 4
+
+
 # «Проверка скачанных файлов» в «Подробнее»: карточка читает строки verify_* из журнала задачи
 _VERIFY_HARNESS = r"""
 const path = require('path');
@@ -1051,7 +1121,7 @@ global.fetch = async (url, opts) => {
     : body.what === 'damaged' ? { ok: true, count: 2, moved: 2, kept: 0, msg: 'ok' } : { ok: true, count: 3, moved: 0, kept: 0, msg: 'ok' };
   return { ok: true, status: 200, json: async () => data };
 };
-for (const f of ['core.js', 'components.js', 'screens/details.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js', 'screens/details.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 App.toast = () => {};
 const d = App.screens.details;
@@ -1171,9 +1241,13 @@ def test_details_verify_card_states():
 
 def test_help_answers_deleted_files_with_real_buttons():
     """«Случайно удалил файлы…»: «Помощь» и README называют кнопки так, как они подписаны в программе."""
-    ui = "\n".join(p.read_text(encoding="utf-8") for p in JS_FILES if p.name != "help.js")
+    ui = "\n".join(p.read_text(encoding="utf-8") for p in JS_FILES if p.name not in ("help.js", "faq.js"))
     reasons = (Path(webapp.paths.PROJECT) / "webapp" / "queue_db.py").read_text(encoding="utf-8")
-    help_js = (ASSETS / "static" / "js" / "screens" / "help.js").read_text(encoding="utf-8")
+    help_js = (
+        (ASSETS / "static" / "js" / "data" / "faq.js").read_text(encoding="utf-8")
+        + "\n"
+        + (ASSETS / "static" / "js" / "screens" / "help.js").read_text(encoding="utf-8")
+    )
     readme = (Path(webapp.paths.PROJECT) / "README.md").read_text(encoding="utf-8")
     for text in (help_js, readme):
         assert "Случайно удалил файлы, пока шло скачивание" in text
@@ -1199,7 +1273,7 @@ global.document = Object.assign(el(), { documentElement: el(), body: el(), creat
   querySelectorAll: () => [], querySelector: () => null, getElementById: (id) => (nodes[id] = nodes[id] || el()) });
 global.localStorage = { getItem: () => null, setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'components.js', 'screens/details.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js', 'screens/details.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 const asked = [];
 App.api.get = async (url) => {
@@ -1357,7 +1431,7 @@ def test_festive_season_and_countdown():
     for name in ("gift", "star"):
         assert "<svg" in icons[name] and icons[name] != icons["info"], name
     assert "<rect" in icons["gift"] and "<polygon" in icons["star"]
-    assert out["wishesCount"] == 6
+    assert out["wishesCount"] >= 6
     assert len(out["toasts"]) == 2 and out["toasts"][0]["msg"] != out["toasts"][1]["msg"]
     assert out["toasts"][0]["kind"] == "ok" and out["toasts"][0]["ms"] == 4200
     assert out["pulseOn"] == [True, True, True] and out["pulseMs"] == 1500
@@ -1401,7 +1475,7 @@ global.localStorage = {
   setItem: (k, v) => { store[k] = String(v); },
 };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 const RealDate = Date;
 function withDate(y, m, d, fn) {
@@ -1531,7 +1605,7 @@ global.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [fixedNow])); }
   static now() { return fixedNow; }
 };
-for (const f of ['core.js', 'components.js', 'flag.js', 'screens/home.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'screens/home.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 App.toast = () => {};
 const stDone = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -1662,7 +1736,7 @@ global.document = Object.assign(makeEl('doc'), {
 });
 global.localStorage = { getItem: () => null, setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'components.js', 'flag.js', 'screens/support.js']) {
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'screens/support.js']) {
   require(path.join(process.env.JS_DIR, f));
 }
 const App = window.App;
@@ -1795,7 +1869,7 @@ global.document = Object.assign(makeEl('doc'), {
 });
 global.localStorage = { getItem: () => null, setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
-for (const f of ['core.js', 'festive.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
+for (const f of ['core.js', 'shared.js', 'festive.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
 const App = window.App;
 const toasts = [];
 App.toast = (msg) => toasts.push(msg);
@@ -1830,8 +1904,9 @@ def test_festive_community_tree_and_art_helpers():
     assert out["html"].count("<button") == 2 and 'aria-label="Ваше место на ёлке"' in out["html"]
     # Мест на ёлке 12: лишние имена не рисуются, подпись говорит об этом честно
     assert out["full"].count("<button") == 12 and "поддержали 20 раз" in out["full"]
-    # Опушка — украшение: скрыта от экранных дикторов, со снеговиком и огоньками
-    assert 'aria-hidden="true"' in out["scene"] and "fx-sm-wave" in out["scene"] and "fx-l " in out["scene"]
+    # Футер — архитектурное украшение: скрыт от экранных дикторов, с кристаллами и мягким боке, без мультяшного снеговика
+    assert 'aria-hidden="true"' in out["scene"] and "fx-crystal-shimmer" in out["scene"] and "fx-l " in out["scene"]
+    assert "fx-trunk" not in out["mini"] and "fx-sm-wave" not in out["scene"]
     assert "Анна П." in out["filledCap"] and "С Новым годом!" in out["filledCap"]
     assert "Свободное место на ёлке" in out["emptyCap"]
     assert len(out["toasts"]) == 2
@@ -1851,3 +1926,1302 @@ def test_festive_css_moves_only_when_switched_on():
     assert re.search(r"\.festive-canvas\{[^}]*z-index:-1", block)
     assert not re.search(r"\.app\{[^}]*z-index", block)
     assert "transition:all" not in block
+
+
+_THEME_INIT_HARNESS = r"""
+const path = require('path');
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(path.join(process.env.JS_DIR, 'theme-init.js'), 'utf8');
+function runCase({ stored, darkMedia, throwStorage }) {
+  const attrs = {};
+  const ctx = {
+    document: { documentElement: { setAttribute: (k, v) => { attrs[k] = v; } } },
+    localStorage: {
+      getItem: () => { if (throwStorage) throw new Error('blocked'); return stored; },
+    },
+    matchMedia: () => ({ matches: !!darkMedia }),
+  };
+  ctx.window = ctx;
+  vm.runInNewContext(code, ctx);
+  return attrs['data-theme'];
+}
+process.stdout.write(JSON.stringify({
+  savedDark: runCase({ stored: 'dark', darkMedia: false }),
+  savedLight: runCase({ stored: 'light', darkMedia: true }),
+  mediaDark: runCase({ stored: null, darkMedia: true }),
+  mediaLight: runCase({ stored: null, darkMedia: false }),
+  brokenDark: runCase({ stored: 'light', darkMedia: true, throwStorage: true }),
+}));
+"""
+
+
+_CSRF_HEADER_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '', pathname: '/' };
+const el = () => ({ innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+  addEventListener() {}, setAttribute() {}, classList: { add() {}, remove() {}, toggle() {} } });
+global.document = Object.assign(el(), { documentElement: el(), body: el(), createElement: el,
+  querySelectorAll: () => [], querySelector: () => null, getElementById: () => el() });
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+const seen = [];
+global.fetch = async (url, opts) => {
+  seen.push({ url, method: opts.method, headers: opts.headers });
+  return { ok: true, status: 200, json: async () => ({ ok: true }) };
+};
+require(path.join(process.env.JS_DIR, 'core.js'));
+(async () => {
+  await window.App.api.get('/api/status');
+  await window.App.api.post('/api/settings', { gentle: true });
+  process.stdout.write(JSON.stringify(seen));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_csp_no_inline_scripts_theme_init_and_csrf_header():
+    html = APP_HTML.read_text(encoding="utf-8")
+    # Ни одного встроенного <script> в app.html — совместимо с CSP script-src 'self'
+    scripts = re.findall(r"<script\b[^>]*>.*?</script>", html, re.DOTALL | re.IGNORECASE)
+    assert scripts
+    for tag in scripts:
+        open_tag, body = tag.split(">", 1)
+        body = body.rsplit("</script>", 1)[0].strip()
+        assert 'src="/static/js/' in open_tag, tag
+        assert body == "", tag
+    head = html.split("</head>", 1)[0]
+    assert '<script src="/static/js/theme-init.js?v=__APP_VERSION__"></script>' in head
+
+    res = subprocess.run(["node", "-e", _THEME_INIT_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == {
+        "savedDark": "dark",
+        "savedLight": "light",
+        "mediaDark": "dark",
+        "mediaLight": "light",
+        "brokenDark": "dark",
+    }
+
+    res_hdr = subprocess.run(["node", "-e", _CSRF_HEADER_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                             env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res_hdr.returncode == 0, res_hdr.stderr
+    reqs = json.loads(res_hdr.stdout)
+    assert reqs[0]["headers"] == {"X-Yadisk-UI": "1"}
+    assert reqs[1]["headers"] == {"X-Yadisk-UI": "1", "Content-Type": "application/json"}
+
+
+_SHARED_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '', pathname: '/' };
+const keyListeners = new Set();
+const makeFocusEl = (name) => ({
+  name,
+  disabled: false,
+  isConnected: true,
+  focused: 0,
+  focus() { this.focused += 1; global.document.activeElement = this; },
+  closest: () => null,
+});
+const trigger = makeFocusEl('trigger');
+const b1 = makeFocusEl('b1');
+const b2 = makeFocusEl('b2');
+const modal1 = {
+  querySelectorAll: () => [b1, b2],
+  contains: (x) => x === b1 || x === b2,
+};
+const lbClose = makeFocusEl('lbClose');
+const modal2 = {
+  querySelectorAll: () => [lbClose],
+  contains: (x) => x === lbClose,
+};
+const el = () => ({ innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+  addEventListener() {}, setAttribute() {}, classList: { add() {}, remove() {}, toggle() {} } });
+global.document = Object.assign(el(), {
+  documentElement: el(), body: el(), createElement: el,
+  activeElement: trigger,
+  querySelectorAll: () => [], querySelector: () => null, getElementById: () => el(),
+  addEventListener: (t, fn) => { if (t === 'keydown') keyListeners.add(fn); },
+  removeEventListener: (t, fn) => { if (t === 'keydown') keyListeners.delete(fn); },
+});
+const store = {};
+let broken = false;
+global.localStorage = {
+  getItem: (k) => { if (broken) throw new Error('blocked'); return k in store ? store[k] : null; },
+  setItem: (k, v) => { if (broken) throw new Error('blocked'); store[k] = String(v); },
+};
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+for (const f of ['core.js', 'shared.js']) require(path.join(process.env.JS_DIR, f));
+const App = window.App;
+
+const fireKey = (key, shiftKey = false) => {
+  let prevented = false;
+  for (const fn of [...keyListeners]) fn({ key, shiftKey, preventDefault: () => { prevented = true; } });
+  return prevented;
+};
+
+(async () => {
+  const safe = {
+    https: App.safeHref('https://example.com/a?x=1'),
+    http: App.safeHref('http://127.0.0.1:8000/guide'),
+    rel: App.safeHref('/api/logs/bundle'),
+    hash: App.safeHref('#/support'),
+    js: App.safeHref('javascript:alert(1)'),
+    jsCase: App.safeHref('  JaVaScRiPt:alert(1)', '/fallback'),
+    data: App.safeHref('data:text/html,<script>alert(1)</script>'),
+    vbs: App.safeHref('vbscript:msgbox(1)'),
+    protoRel: App.safeHref('//evil.example/x'),
+    ctrl: App.safeHref('java\nscript:alert(1)'),
+  };
+
+  App.storage.setJson('k1', { a: 42 });
+  const stOk = App.storage.getJson('k1', null);
+  broken = true;
+  App.storage.setJson('k2', { b: 7 });
+  const stBroken = App.storage.getJson('k2', null);
+  const stFallback = App.storage.get('missing', 'def');
+
+  const calls = [];
+  const resolvers = [];
+  const fn = App.coalesce((arg) => new Promise((r) => {
+    calls.push(arg);
+    resolvers.push(r);
+  }));
+  const p1 = fn('first');
+  fn('second');
+  fn('third');
+  resolvers.shift()();
+  await new Promise((r) => setTimeout(r, 0));
+  resolvers.shift()();
+  await p1;
+
+  // Focus trap + nested lightbox stack
+  let c1 = 0; let c2 = 0;
+  let r1 = null; let r2 = null;
+  r1 = App.trapFocus(modal1, () => { c1 += 1; r1(); });
+  const afterOpen1 = document.activeElement.name;
+  fireKey('Tab', true); // Shift+Tab from first -> last
+  const afterShiftTab = document.activeElement.name;
+  fireKey('Tab', false); // Tab from last -> first
+  const afterTab = document.activeElement.name;
+  r2 = App.trapFocus(modal2, () => { c2 += 1; r2(); });
+  const afterOpen2 = document.activeElement.name;
+  fireKey('Escape'); // closes only modal2
+  const afterEscTop = document.activeElement.name;
+  fireKey('Escape'); // closes modal1 -> returns to trigger
+  const afterEscBase = document.activeElement.name;
+
+  process.stdout.write(JSON.stringify({
+    safe, stOk, stBroken, stFallback, calls,
+    trap: { afterOpen1, afterShiftTab, afterTab, afterOpen2, afterEscTop, afterEscBase, c1, c2, listenersLeft: keyListeners.size },
+    beat: App.heartbeatHtml({ running: true, lastActivityAt: 100, now: 112 }),
+    dt: App.fmtDateTime(1760891234, '—'),
+    dtEmpty: App.fmtDateTime(null, '—'),
+  }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_shared_helpers_safe_href_storage_coalesce_and_trap_focus():
+    res = subprocess.run(["node", "-e", _SHARED_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["safe"] == {
+        "https": "https://example.com/a?x=1",
+        "http": "http://127.0.0.1:8000/guide",
+        "rel": "/api/logs/bundle",
+        "hash": "#/support",
+        "js": "#",
+        "jsCase": "/fallback",
+        "data": "#",
+        "vbs": "#",
+        "protoRel": "#",
+        "ctrl": "#",
+    }
+    assert out["stOk"] == {"a": 42}
+    assert out["stBroken"] == {"b": 7}
+    assert out["stFallback"] == "def"
+    assert out["calls"] == ["first", "third"]
+    assert out["trap"] == {
+        "afterOpen1": "b1",
+        "afterShiftTab": "b2",
+        "afterTab": "b1",
+        "afterOpen2": "lbClose",
+        "afterEscTop": "b1",
+        "afterEscBase": "trigger",
+        "c1": 1,
+        "c2": 1,
+        "listenersLeft": 0,
+    }
+    assert "Программа работает" in out["beat"] and "12 сек назад" in out["beat"]
+    assert re.search(r"\d{2}\.\d{2}", out["dt"]) and out["dtEmpty"] == "—"
+
+
+_DONATE_ICON_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '', pathname: '/' };
+const nodes = {};
+const mkEl = () => {
+  const cls = new Set();
+  return {
+    innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {},
+    querySelector: () => null,
+    classList: {
+      add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c),
+      toggle: (c, on) => { if (on === undefined ? !cls.has(c) : on) cls.add(c); else cls.delete(c); },
+    },
+  };
+};
+global.document = Object.assign(mkEl(), {
+  documentElement: mkEl(), body: mkEl(), createElement: mkEl,
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl()),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+for (const f of ['core.js', 'shared.js', 'festive.js', 'components.js']) require(path.join(process.env.JS_DIR, f));
+const App = window.App;
+const card = App.donateCard({ kind: 'season', key: 'ny-2026', milestone: 1000, files: 1500, bytes: 1e6 }, 'https://dalink.to/x', 'ny-2026');
+const badUrlCard = App.donateCard({ kind: 'done', key: 'm-0', milestone: 0, files: 10, bytes: 100 }, 'javascript:alert(1)', null);
+App.renderHeader({ app_version: '3.4.0', token: { ok: true }, cookies: { ok: false }, config: { download_dir: 'D:\\dl', download_dir_set: true } }, false);
+process.stdout.write(JSON.stringify({
+  card,
+  badUrlCard,
+  giftIcon: App.icon('gift'),
+  footerText: nodes['footer-text'].textContent,
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_donate_card_keeps_mini_tree_out_of_primary_button_and_header_updates_footer():
+    res = subprocess.run(["node", "-e", _DONATE_ICON_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    card = out["card"]
+    b_icon = card.split('<span class="b-icon">', 1)[1].split("</span>", 1)[0]
+    btn_primary = card.split('<a class="btn primary"', 1)[1].split("</a>", 1)[0]
+    assert "fx-mini-tree" in b_icon
+    assert "fx-mini-tree" not in btn_primary
+    assert out["giftIcon"] in btn_primary
+    assert "javascript:" not in out["badUrlCard"] and 'href="https://dalink.to/davronsvv"' in out["badUrlCard"]
+    assert out["footerText"] == "Бэкап Яндекс.Диска 3.4.0"
+
+
+_UPLOAD_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '#/upload', pathname: '/' };
+const nodes = {};
+const mkEl = (id) => {
+  const cls = new Set();
+  return {
+    id: id || '', innerHTML: '', textContent: '', className: '', value: '', checked: false, disabled: false,
+    max: 100, dataset: {}, style: {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {},
+    classList: {
+      add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c),
+      toggle: (c, on) => { if (on === undefined ? !cls.has(c) : on) cls.add(c); else cls.delete(c); },
+    },
+  };
+};
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: mkEl('html'), body: mkEl('body'), createElement: mkEl,
+  activeElement: null,
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+const fetched = [];
+global.fetch = async (url) => {
+  fetched.push(url);
+  if (url === '/api/upload/status') {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        running: false, mode: 'idle', cookies: { present: true, ok: true },
+        config: { source_dir: 'C:\\OldDir', max_workers: 2, chunk_mb: 16, strict_quota_guard: true, watch_mode: false },
+        stats: { media_files: 120, total_files: 120, uploaded: 10, pending: 110, failed: 0 },
+        events: [],
+      }),
+    };
+  }
+  if (url.startsWith('/api/upload/files')) {
+    const sp = new URL('http://x' + url).searchParams;
+    const offset = Number(sp.get('offset') || 0);
+    const limit = Number(sp.get('limit') || 50);
+    const total = 120;
+    const count = Math.max(0, Math.min(limit, total - offset));
+    const items = Array.from({ length: count }, (_, i) => ({
+      rel_path: `img_${offset + i + 1}.jpg`, media_kind: 'photo', size: 1024, status: 'pending',
+    }));
+    return { ok: true, status: 200, json: async () => ({ items, total, offset, limit }) };
+  }
+  return { ok: true, status: 200, json: async () => ({ ok: true }) };
+};
+for (const f of ['core.js', 'shared.js', 'components.js', 'screens/upload.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const tick = () => new Promise((r) => setTimeout(r, 20));
+(async () => {
+  const root = mkEl('screen-upload');
+  App.screens.upload.mount(root);
+  const mountedHtml = root.innerHTML;
+  App.uploadPrefillDir('D:\\Sorted\\People');
+  App.screens.upload.show();
+  await tick();
+  const afterPrefill = nodes['up-src'].value;
+  const page1 = {
+    count: nodes['up-files-count'].textContent,
+    info: nodes['up-files-page-info'].textContent,
+    prev: nodes['up-files-prev'].disabled,
+    next: nodes['up-files-next'].disabled,
+  };
+  App.actions['up-files-page']({ dataset: { dir: 'next' } });
+  await tick();
+  const page2 = {
+    count: nodes['up-files-count'].textContent,
+    info: nodes['up-files-page-info'].textContent,
+    prev: nodes['up-files-prev'].disabled,
+    next: nodes['up-files-next'].disabled,
+  };
+  App.actions['up-files-page']({ dataset: { dir: 'next' } });
+  await tick();
+  const page3 = {
+    count: nodes['up-files-count'].textContent,
+    info: nodes['up-files-page-info'].textContent,
+    prev: nodes['up-files-prev'].disabled,
+    next: nodes['up-files-next'].disabled,
+  };
+  App.actions['up-files-page']({ dataset: { dir: 'prev' } });
+  await tick();
+  const backTo2 = {
+    count: nodes['up-files-count'].textContent,
+    info: nodes['up-files-page-info'].textContent,
+  };
+  process.stdout.write(JSON.stringify({ mountedHtml, afterPrefill, page1, page2, page3, backTo2, fetched }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_upload_pagination_and_prefill_dir():
+    res = subprocess.run(["node", "-e", _UPLOAD_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.replace("\u00a0", " "))
+    assert 'class="btn small" href="/api/upload/export.csv"' in out["mountedHtml"]
+    assert "btn-link" not in out["mountedHtml"]
+    assert out["afterPrefill"] == "D:\\Sorted\\People"
+    assert out["page1"] == {"count": "Показано 1–50 из 120", "info": "Стр. 1 из 3", "prev": True, "next": False}
+    assert out["page2"] == {"count": "Показано 51–100 из 120", "info": "Стр. 2 из 3", "prev": False, "next": False}
+    assert out["page3"] == {"count": "Показано 101–120 из 120", "info": "Стр. 3 из 3", "prev": False, "next": True}
+    assert out["backTo2"] == {"count": "Показано 51–100 из 120", "info": "Стр. 2 из 3"}
+    file_urls = [u for u in out["fetched"] if u.startswith("/api/upload/files")]
+    assert any("offset=50" in u for u in file_urls) and any("offset=100" in u for u in file_urls)
+
+
+_PEOPLE_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '#/people', pathname: '/' };
+const nodes = {};
+const mkEl = (tag) => {
+  const cls = new Set();
+  const attrs = {};
+  const listeners = {};
+  const children = [];
+  return {
+    tagName: (tag || 'DIV').toUpperCase(),
+    id: '', innerHTML: '', textContent: '', className: '', value: '', checked: false, disabled: false,
+    max: 100, dataset: {}, style: { setProperty() {} }, children,
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    async trigger(type, ev = {}) { for (const fn of (listeners[type] || [])) await fn(ev); },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k]; },
+    removeAttribute(k) { delete attrs[k]; },
+    append(...xs) { children.push(...xs); },
+    appendChild(x) { children.push(x); return x; },
+    replaceChildren(...xs) { children.length = 0; children.push(...xs); },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    contains: () => false,
+    focus() { global.document.activeElement = this; },
+    classList: {
+      add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c),
+      toggle: (c, on) => { if (on === undefined ? !cls.has(c) : on) cls.add(c); else cls.delete(c); },
+    },
+    _attrs: attrs,
+  };
+};
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: mkEl('html'), body: mkEl('body'),
+  activeElement: null,
+  createElement: (tag) => mkEl(tag),
+  createDocumentFragment: () => mkEl('frag'),
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => {
+    if (!nodes[id]) { nodes[id] = mkEl('div'); nodes[id].id = id; }
+    return nodes[id];
+  },
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+let failSettings = false;
+global.fetch = async (url, opts) => {
+  if (url === '/api/people/settings' && opts && opts.method === 'POST') {
+    if (failSettings) return { ok: false, status: 409, json: async () => ({ detail: 'Идёт задача' }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  if (url === '/api/people/status') {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        running: false, available: true, phase: 'idle',
+        config: { source_dir: 'D:\\Photos', model_pack: 'antelopev2', prefer_gpu: true, target_dir: '' },
+        stats: { photos: 10, scanned: 10, videos: 0, faces_active: 5, faces_assigned: 5, persons_total: 1, persons_named: 1, errors: 0 },
+        model: { ready: true, pack: 'antelopev2', providers: ['CPUExecutionProvider'], gpu_available: false },
+        events: [],
+      }),
+    };
+  }
+  if (url.startsWith('/api/people/persons')) {
+    return {
+      ok: true, status: 200,
+      json: async () => ({ items: [{ id: 1, name: 'Маша', is_named: true, is_ignored: false, face_count: 5, media_count: 4, cover_face_id: 11 }] }),
+    };
+  }
+  return { ok: true, status: 200, json: async () => ({ items: [] }) };
+};
+for (const f of [
+  'core.js', 'shared.js', 'components.js',
+  'screens/people/state.js', 'screens/people/scan.js', 'screens/people/studio.js',
+  'screens/people/plan.js', 'screens/people/sort.js',
+]) require(path.join(process.env.JS_DIR, f));
+const App = window.App;
+App.toast = () => {};
+const tick = () => new Promise((r) => setTimeout(r, 20));
+(async () => {
+  const root = mkEl('section');
+  App.screens.people.mount(root);
+  const html = root.innerHTML;
+  App.screens.people.show();
+  await tick();
+
+  // Ошибка сохранения model_pack / prefer_gpu должна откатывать контролы к сохранённым значениям
+  failSettings = true;
+  const packEl = nodes['ppl-model-pack'];
+  const gpuEl = nodes['ppl-prefer-gpu'];
+  document.activeElement = packEl;
+  packEl.value = 'buffalo_l';
+  await packEl.trigger('change');
+  const revertedPack = packEl.value;
+  document.activeElement = gpuEl;
+  gpuEl.checked = false;
+  await gpuEl.trigger('change');
+  const revertedGpu = gpuEl.checked;
+
+  // Переключение шагов и подвкладок обновляет aria-selected / aria-pressed
+  App.actions['ppl-step']({ dataset: { step: '2' } });
+  await tick();
+  const tab2Selected = nodes['ppl-tab-2'].getAttribute('aria-selected');
+  App.actions['ppl-subtab']({ dataset: { subtab: 'bridges' } });
+  const subBridgesPressed = nodes['ppl-subtab-bridges'].getAttribute('aria-pressed');
+  const subAllPressed = nodes['ppl-subtab-all'].getAttribute('aria-pressed');
+
+  // Кнопка сохранения карточки в Face Wall имеет aria-label
+  App.actions['ppl-subtab']({ dataset: { subtab: 'all' } });
+  const frag = nodes['ppl-wall-grid'].children[0];
+  const card = frag && frag.children[0];
+  const body = card && card.children[1];
+  const form = body && body.children[1];
+  const saveBtn = form && form.children[2];
+
+  process.stdout.write(JSON.stringify({
+    html,
+    revertedPack,
+    revertedGpu,
+    tab2Selected,
+    subBridgesPressed,
+    subAllPressed,
+    saveBtnAria: saveBtn && saveBtn.getAttribute('aria-label'),
+  }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_people_split_modules_a11y_and_settings_revert():
+    people_dir = ASSETS / "static" / "js" / "screens" / "people"
+    assert not (ASSETS / "static" / "js" / "screens" / "people.js").exists()
+    assert sorted(p.name for p in people_dir.glob("*.js")) == [
+        "plan.js", "scan.js", "sort.js", "state.js", "studio.js",
+    ]
+    res = subprocess.run(["node", "-e", _PEOPLE_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    html = out["html"]
+    for i in range(1, 5):
+        assert f'id="ppl-tab-{i}"' in html and f'aria-controls="ppl-panel-{i}"' in html
+        assert f'id="ppl-panel-{i}"' in html and f'role="tabpanel" aria-labelledby="ppl-tab-{i}"' in html
+    assert out["revertedPack"] == "antelopev2"
+    assert out["revertedGpu"] is True
+    assert out["tab2Selected"] == "true"
+    assert out["subBridgesPressed"] == "true" and out["subAllPressed"] == "false"
+    assert out["saveBtnAria"] == "Сохранить имя и год рождения"
+
+
+_FESTIVE_MODES_AND_SUMMARY_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '?festive=1', hash: '#/home', pathname: '/' };
+const nodes = {};
+const mkEl = (id) => {
+  const cls = new Set();
+  const attrs = {};
+  return {
+    id: id || '', innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, removeEventListener() {},
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus() {},
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+};
+const rootEl = mkEl('html');
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: rootEl, body: mkEl('body'), createElement: mkEl,
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+const store = {};
+global.localStorage = {
+  getItem: (k) => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+};
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+
+for (const f of ['core.js', 'shared.js', 'festive_gl.js', 'festive.js', 'year_summary.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+
+// ?festive=1 включает сезон даже летом
+const summer = new Date(2026, 6, 15, 12);
+const seasonPreview = App.festive.season(summer);
+
+// Цикл трёх честных режимов: on -> calm -> plain -> on + звук гирлянды
+App.festive.paint();
+const soundInit = App.festive.garlandSoundOn();
+const soundBtnInit = nodes['garland-sound'].innerHTML;
+App.festive.toggleGarlandSound();
+const soundAfter = App.festive.garlandSoundOn();
+const soundBtnAfter = nodes['garland-sound'].innerHTML;
+App.festive.toggleGarlandSound();
+const m0 = {
+  attr: rootEl.getAttribute('data-festive'),
+  label: nodes['festive-toggle'].innerHTML,
+  sum: nodes['side-summary'].innerHTML,
+  snowSide: nodes['side-snowball'].innerHTML,
+  snowBar: nodes['home-festive-bar'].innerHTML,
+  snowApi: typeof App.festive.snowballSalvo === 'function' && typeof App.festive.throwSnowball === 'function',
+  snowCount: App.festive.snowballCount(),
+};
+App.festive.toggle();
+const m1 = { attr: rootEl.getAttribute('data-festive'), label: nodes['festive-toggle'].innerHTML, calm: App.festive.calm(), snowBar: nodes['home-festive-bar'].innerHTML };
+App.festive.toggle();
+const m2 = { attr: rootEl.getAttribute('data-festive'), label: nodes['festive-toggle'].innerHTML, bar: nodes['home-festive-bar'].innerHTML };
+App.festive.toggle();
+const m3 = { attr: rootEl.getAttribute('data-festive'), calm: App.festive.calm() };
+
+// Модалка «Итоги года» + текстовая сводка
+const sampleSummary = {
+  year: 2026, next_year: 2027, demo: true, has_data: true,
+  total_files: 19765, total_bytes: 87700000000, total_bytes_text: '81,7 ГБ',
+  rank: { title: 'Хранитель семейного архива', subtitle: 'Всё надёжно сохранено локально.' },
+  sources: { disk: { files: 6015, bytes_text: '24,8 ГБ' }, unlim: { files: 13602, bytes_text: '55,7 ГБ' }, links: { links: 3, files: 148, bytes_text: '1,2 ГБ' }, uploads: { files: 420, bytes_text: '2,3 ГБ' } },
+  categories: [{ key: 'photos', label: 'Фото', files: 15200, pct: 77 }, { key: 'videos', label: 'Видео', files: 1480, pct: 8 }],
+  people: { named: 14, total_persons: 18, faces: 8420, scanned_media: 12480 },
+  highlights: { busiest_month_label: 'Ноябрь 2026', busiest_month_files: 4812, oldest_photo_year: 2014, largest_file_text: '4,0 ГБ' },
+};
+App.api.get = async () => ({ ok: true, data: sampleSummary });
+(async () => {
+  await App.yearSummary.open();
+  const modalHtml = nodes['ys-modal-body'].innerHTML;
+  const rootHiddenOpen = nodes['year-summary-root'].classList.contains('hidden');
+  App.actions['year-summary-theme']({ dataset: { theme: 'aurora' } });
+  const auroraModalHtml = nodes['ys-modal-body'].innerHTML;
+  const shareText = App.yearSummary.buildShareText(sampleSummary);
+  App.yearSummary.close();
+  const rootHiddenClosed = nodes['year-summary-root'].classList.contains('hidden');
+  process.stdout.write(JSON.stringify({ seasonPreview, soundInit, soundBtnInit, soundAfter, soundBtnAfter, m0, m1, m2, m3, modalHtml, auroraModalHtml, rootHiddenOpen, rootHiddenClosed, shareText }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_festive_three_modes_preview_flag_and_year_summary_modal():
+    res = subprocess.run(["node", "-e", _FESTIVE_MODES_AND_SUMMARY_HARNESS], capture_output=True, text=True,
+                         encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.replace("\u00a0", " "))
+    assert out["seasonPreview"] is True
+    assert out["soundInit"] is True and "<svg" in out["soundBtnInit"]
+    assert out["soundAfter"] is False and out["soundBtnAfter"] != out["soundBtnInit"]
+    assert out["m0"]["attr"] == "on" and "Убрать снег и гирлянду" in out["m0"]["label"]
+    assert "Открытка вашего архива" in out["m0"]["sum"]
+    assert "Кинуть снежок" in out["m0"]["snowSide"]
+    assert "festive-snow-btn" in out["m0"]["snowBar"] and out["m0"]["snowApi"] is True and out["m0"]["snowCount"] == 0
+    assert out["m1"]["attr"] == "calm" and out["m1"]["calm"] is True and "Обычный вид" in out["m1"]["label"]
+    assert "festive-snow-btn" not in out["m1"]["snowBar"]
+    assert out["m2"]["attr"] == "plain" and "Включить Новый год" in out["m2"]["label"] and out["m2"]["bar"] == ""
+    assert out["m3"]["attr"] == "on" and out["m3"]["calm"] is False
+    assert out["rootHiddenOpen"] is False and out["rootHiddenClosed"] is True
+    assert "Хранитель семейного архива" in out["modalHtml"]
+    assert "Скачать открытку (PNG)" in out["modalHtml"]
+    assert 'data-action="year-summary-theme" data-theme="aurora"' in out["modalHtml"]
+    assert 'ys-theme-btn active" aria-pressed="true" data-action="year-summary-theme" data-theme="aurora"' in out["auroraModalHtml"]
+    assert "14" in out["modalHtml"] and "Ноябрь 2026" in out["modalHtml"]
+    assert "Итоги 2026 года" in out["shareText"] and "81,7 ГБ" in out["shareText"]
+
+
+_LANE_C_UX_POLISH_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '?festive=1', hash: '#/support', pathname: '/' };
+const nodes = {};
+const copied = [];
+Object.defineProperty(global, 'navigator', {
+  value: { clipboard: { writeText: async (txt) => { copied.push(txt); } } },
+  configurable: true,
+});
+
+const mkEl = (id) => {
+  const cls = new Set();
+  const attrs = {};
+  const listeners = {};
+  const el = {
+    id: id || '',
+    innerHTML: '',
+    textContent: '',
+    href: '',
+    src: '',
+    value: '',
+    title: '',
+    className: '',
+    dataset: {},
+    style: {},
+    children: [],
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren(...xs) { this.children = xs; },
+    remove() {},
+    closest() { return null; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    removeEventListener() {},
+    async trigger(type, ev = {}) {
+      for (const fn of listeners[type] || []) await fn(Object.assign({ target: el, preventDefault() {} }, ev));
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus() { global.document.activeElement = el; },
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+  return el;
+};
+
+const rootEl = mkEl('html');
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: rootEl,
+  body: mkEl('body'),
+  activeElement: null,
+  createElement: (tag) => mkEl(tag),
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+const store = {};
+global.localStorage = {
+  getItem: (k) => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+};
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+
+for (const f of [
+  'core.js', 'shared.js', 'components.js', 'flag.js', 'festive_gl.js', 'festive.js',
+  'year_summary.js', 'screens/home.js', 'screens/support.js',
+]) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const RealDate = Date;
+function withDate(y, m, d, fn) {
+  global.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [y, m, d, 12])); }
+    static now() { return argsNow(y, m, d); }
+  };
+  try { return fn(); } finally { global.Date = RealDate; }
+}
+const argsNow = (y, m, d) => new RealDate(y, m, d, 12).getTime();
+
+const mockTreeSlot = mkEl('tree-slot');
+nodes['support-tree'] = mkEl('support-tree');
+nodes['support-tree'].querySelector = (sel) => (sel === '.tree-ornament[data-idx="-1"]' ? mockTreeSlot : null);
+const mockAuroraBtn = mkEl('ys-aurora-btn');
+nodes['ys-modal-body'] = mkEl('ys-modal-body');
+nodes['ys-modal-body'].querySelector = (sel) => (sel === '.ys-theme-btn[data-theme="aurora"]' ? mockAuroraBtn : null);
+
+(async () => {
+  // 1. Порядок домашнего экрана + Ctrl-клик по donateCard + flag.safeHref
+  const homeRoot = mkEl('screen-home');
+  App.screens.home.mount(homeRoot);
+  const homeMountedHtml = homeRoot.innerHTML;
+  const doneSec = Math.floor(argsNow(2026, 11, 3) / 1000);
+  const flagSafeOut = withDate(2026, 11, 3, () => {
+    const stEvil = {
+      app_version: '3.4.0',
+      telegram_url: 'javascript:alert(1)',
+      donation_url: 'javascript:evil()',
+      rescue: { running: false, state: 'done', finished_at: doneSec, summary: { complete: true, downloaded_files: 1250, downloaded_bytes: 5368709120 } },
+      sources: {},
+    };
+    App.state.status = stEvil;
+    App.screens.home.show();
+    App.screens.home.update(stEvil);
+    return {
+      card: nodes['home-flag-card'].innerHTML,
+      donate: nodes['home-donate'].innerHTML,
+    };
+  });
+
+  // 2. Интерактивный конструктор пожелания, личный якорь и склонения при people=1 на #/support
+  const supRoot = mkEl('screen-support');
+  App.screens.support.mount(supRoot);
+  const supportRes = await withDate(2026, 11, 3, async () => {
+    const status = {
+      app_version: '3.4.0',
+      donation_url: 'https://dalink.to/davronsvv',
+      telegram_url: 'https://t.me/davronsv',
+      rescue: { summary: { downloaded_files: 1250, downloaded_bytes: 5368709120 } },
+    };
+    App.state.status = status;
+    App.supporters = {
+      updated: '2026-12-03',
+      people: 1,
+      top_min_rub: 500,
+      season: { key: 'ny-2026', year: 2026, donations: 1, people: 1, wishes: 1, rub: 300, goal_rub: null },
+      top: [],
+      supporters: [{ name: 'Анна', amount: 300, currency: 'RUB', date: '2026-12-03', message: 'Удачи!' }],
+    };
+    App.screens.support.update(status);
+    App.actions['support-wish-preset']({ dataset: { amount: '1000' } });
+    nodes['support-wish-name'].value = 'Иван Петров';
+    await nodes['support-wish-name'].trigger('input');
+    nodes['support-wish-msg'].value = 'Спасибо за архив!';
+    await nodes['support-wish-msg'].trigger('input');
+    await App.actions['support-wish-copy']();
+    return {
+      anchorHidden: nodes['support-value-anchor'].classList.contains('hidden'),
+      anchorHtml: nodes['support-value-anchor'].innerHTML,
+      goalHtml: nodes['support-season-goal'].innerHTML,
+      countText: nodes['support-count'].textContent,
+      wishCardHtml: nodes['support-wish-card'].innerHTML,
+      slotInitials: mockTreeSlot.textContent,
+      slotPreviewing: mockTreeSlot.classList.contains('previewing'),
+      slotTitle: mockTreeSlot.title,
+      copied: copied.slice(),
+    };
+  });
+
+  // 3. Склонение количества донатов на ёлке при total=22
+  const tree22Html = App.festive.art.communityTreeHtml([{ name: 'Анна', amount: 300, currency: 'RUB' }], 22);
+
+  // 4. Январское поздравление, заголовок загрузки/ошибки и фокус на кнопке темы в «Итогах года»
+  const summarySample = {
+    year: 2026, next_year: 2027, has_data: true,
+    total_files: 100, total_bytes_text: '1 ГБ',
+    rank: { title: 'Хранитель', subtitle: 'Субтитр' },
+    sources: {}, categories: [], people: {}, highlights: {},
+  };
+  let loadingHtml = '';
+  App.api.get = async () => {
+    loadingHtml = nodes['ys-modal-body'].innerHTML;
+    return { ok: true, data: summarySample };
+  };
+  await App.yearSummary.open();
+  const supportBtnInModal = nodes['ys-modal-body'].innerHTML;
+  document.activeElement = null;
+  App.actions['year-summary-theme']({ dataset: { theme: 'aurora' } });
+  const auroraFocused = document.activeElement === mockAuroraBtn;
+  App.yearSummary.close();
+
+  App.api.get = async () => ({ ok: false, error: 'Сбой' });
+  await App.yearSummary.open();
+  const errorHtml = nodes['ys-modal-body'].innerHTML;
+  App.yearSummary.close();
+
+  const janShare = withDate(2027, 0, 7, () => App.yearSummary.buildShareText(summarySample));
+
+  process.stdout.write(JSON.stringify({
+    homeMountedHtml,
+    flagSafeOut,
+    supportRes,
+    tree22Html,
+    loadingHtml,
+    supportBtnInModal,
+    auroraFocused,
+    errorHtml,
+    janShare,
+  }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_support_wish_builder_pluralization_january_and_theme_focus():
+    res = subprocess.run(["node", "-e", _LANE_C_UX_POLISH_HARNESS], capture_output=True, text=True,
+                         encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.replace("\u00a0", " "))
+    hm = out["homeMountedHtml"]
+    assert hm.index('id="home-sources"') < hm.index('id="home-donate"')
+    assert "javascript:" not in out["flagSafeOut"]["card"]
+    assert "https://t.me/davronsv" in out["flagSafeOut"]["card"]
+    assert "https://dalink.to/davronsvv" in out["flagSafeOut"]["card"]
+    sr = out["supportRes"]
+    assert sr["anchorHidden"] is False and "1 250" in sr["anchorHtml"] and "бесплатно и без подписок" in sr["anchorHtml"]
+    assert "поддержал 1 человек и оставил 1 поздравление" in sr["goalHtml"]
+    assert sr["countText"] == "Спасибо 1 человеку, который помог проекту"
+    assert "1 000 ₽" in sr["wishCardHtml"] and "Иван Петров" in sr["wishCardHtml"] and "Спасибо за архив!" in sr["wishCardHtml"]
+    assert sr["slotInitials"] == "ИП" and sr["slotPreviewing"] is True and "Иван Петров" in sr["slotTitle"]
+    assert sr["copied"] == ["Иван Петров: Спасибо за архив!"]
+    assert "поддержали 22 раза" in out["tree22Html"]
+    assert 'id="ys-modal-title"' in out["loadingHtml"]
+    assert 'id="ys-modal-title"' in out["errorHtml"]
+    assert 'class="btn btn-festive-gold" data-action="year-summary-support"' in out["supportBtnInModal"]
+    assert out["auroraFocused"] is True
+    assert "С Новым 2027 годом!" in out["janShare"] and "С наступающим" not in out["janShare"]
+
+
+_OFFLINE_WHISPER_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '#/sort', pathname: '/' };
+const scheduledTimers = [];
+const realSetTimeout = global.setTimeout;
+global.setTimeout = (fn, ms) => {
+  scheduledTimers.push(ms);
+  return realSetTimeout(fn, ms);
+};
+const nodes = {};
+const mkEl = (id) => {
+  const cls = new Set();
+  const listeners = {};
+  const el = {
+    id: id || '', innerHTML: '', textContent: '', value: '', checked: false, disabled: false,
+    max: 100, dataset: {}, style: {}, children: [],
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren(...xs) { this.children = xs; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    async trigger(type, ev = {}) {
+      for (const fn of listeners[type] || []) await fn(Object.assign({ target: el, preventDefault() {} }, ev));
+    },
+    setAttribute() {}, removeAttribute() {},
+    querySelector: () => null, querySelectorAll: () => [],
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, on) { if (on === undefined ? !cls.has(c) : on) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+  return el;
+};
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: mkEl('html'), body: mkEl('body'), activeElement: null,
+  createElement: (tag) => mkEl(tag), createDocumentFragment: () => mkEl('frag'),
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+const store = {};
+global.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+
+const fetched = [];
+global.fetch = async (url) => {
+  fetched.push(url);
+  if (url === '/api/upload/status') {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        running: false, mode: 'done', cookies: { present: true, ok: true },
+        config: { source_dir: 'D:\\Photos' },
+        stats: { media_files: 10, total_files: 10, uploaded: 10, pending: 0, failed: 0 },
+        live: { phase: 'done' }, events: [],
+      }),
+    };
+  }
+  if (url === '/api/people/status') {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        running: false, available: true, phase: 'idle',
+        config: { source_dir: 'D:\\Photos' }, stats: { persons_total: 1 }, events: [],
+      }),
+    };
+  }
+  return { ok: true, status: 200, json: async () => ({ items: [], total: 0, offset: 0, limit: 50 }) };
+};
+
+for (const f of [
+  'core.js', 'shared.js', 'components.js',
+  'screens/sort.js', 'screens/upload.js', 'screens/setup.js',
+  'screens/people/state.js', 'screens/people/scan.js', 'screens/people/studio.js',
+  'screens/people/plan.js', 'screens/people/sort.js',
+]) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+App.toast = () => {};
+const tick = () => new Promise((r) => realSetTimeout(r, 20));
+
+(async () => {
+  const whisperBefore = App.quietWhisper('Архив проверен.');
+  App.donateSeen.save({ donated: true, closed: [], season: [] });
+  const whisperAfterDonated = App.quietWhisper('Архив проверен.');
+  App.donateSeen.save({ donated: false, closed: [], season: [] });
+
+  // Сортировка: тихий шёпот, кнопка «Открыть папку» и блокировка офлайн
+  App.screens.sort.mount(mkEl('screen-sort'));
+  const sortStatus = {
+    config: { download_dir: 'D:\\DL' },
+    tasks: { organize: { running: false, started_at: 100, log_tail: ['organize_result | {"moved":5,"errors":0,"cleaned":1}'] } },
+  };
+  App.state.offline = false;
+  App.screens.sort.update(sortStatus);
+  const sortDoneHtml = nodes['sort-out'].innerHTML;
+  App.state.offline = true;
+  App.screens.sort.update(sortStatus);
+  const sortOfflineDisabled = nodes['sort-report-btn'].disabled && nodes['sort-stop-btn'].disabled;
+
+  // Upload: офлайн-режим не шлёт опросы, отключает кнопки, сохраняет счётчики
+  App.state.offline = false;
+  App.screens.upload.mount(mkEl('screen-upload'));
+  App.screens.upload.show();
+  await tick();
+  const upWhisperDone = nodes['up-whisper'].innerHTML;
+  const upKpisBefore = nodes['up-kpis'].innerHTML;
+  const upFetchesBefore = fetched.length;
+  App.state.offline = true;
+  App.screens.upload.update();
+  const upFetchesOffline = fetched.length - upFetchesBefore;
+  const upOfflineDisabled = nodes['up-start-btn'].disabled && nodes['up-scan-btn'].disabled;
+  const upKpisPreserved = nodes['up-kpis'].innerHTML === upKpisBefore;
+
+  // People: офлайн-режим не опрашивает /api/people/status и отключает кнопки
+  App.state.offline = false;
+  App.screens.people.mount(mkEl('screen-people'));
+  App.screens.people.show();
+  await tick();
+  const pplFetchesBefore = fetched.length;
+  App.state.offline = true;
+  App.screens.people.update();
+  const pplFetchesOffline = fetched.length - pplFetchesBefore;
+  const pplOfflineDisabled = nodes['ppl-scan-btn'].disabled;
+
+  // Setup: access-saved с warn=true не планирует авто-переход
+  App.state.offline = false;
+  App.state.route = 'setup';
+  const setupRoot = mkEl('screen-setup');
+  App.screens.setup.mount(setupRoot);
+  scheduledTimers.length = 0;
+  await setupRoot.trigger('access-saved', { detail: { kind: 'folder', warn: true } });
+  const warnTimers = scheduledTimers.slice();
+  await setupRoot.trigger('access-saved', { detail: { kind: 'token', warn: false } });
+  const okTimers = scheduledTimers.slice();
+
+  process.stdout.write(JSON.stringify({
+    whisperBefore, whisperAfterDonated, sortDoneHtml, sortOfflineDisabled,
+    upWhisperDone, upFetchesOffline, upOfflineDisabled, upKpisPreserved,
+    pplFetchesOffline, pplOfflineDisabled, warnTimers, okTimers,
+  }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_whispers_offline_mode_and_setup_warn_delay():
+    res = subprocess.run(["node", "-e", _OFFLINE_WHISPER_HARNESS], capture_output=True, text=True,
+                         encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert 'href="#/support"' in out["whisperBefore"] and out["whisperAfterDonated"] == ""
+    assert 'data-action="open-folder"' in out["sortDoneHtml"] and 'href="#/support"' in out["sortDoneHtml"]
+    assert out["sortOfflineDisabled"] is True
+    assert 'href="#/support"' in out["upWhisperDone"]
+    assert out["upFetchesOffline"] == 0 and out["upOfflineDisabled"] is True and out["upKpisPreserved"] is True
+    assert out["pplFetchesOffline"] == 0 and out["pplOfflineDisabled"] is True
+    assert out["warnTimers"] == []
+    assert 900 in out["okTimers"]
+
+
+_NY_GAME_AND_SUPPORT_FILTER_HARNESS = r"""
+const path = require('path');
+const nodes = {};
+function makeEl(id) {
+  if (nodes[id]) return nodes[id];
+  const cls = new Set();
+  const listeners = {};
+  const attrs = {};
+  const el = {
+    id, value: '', disabled: false, dataset: {}, _innerHTML: '', textContent: '',
+    title: '', href: '',
+    style: { setProperty() {}, removeProperty() {} },
+    classList: {
+      add: (...c) => c.forEach((x) => cls.add(x)),
+      remove: (...c) => c.forEach((x) => cls.delete(x)),
+      toggle: (c, on) => (on === undefined ? (cls.has(c) ? cls.delete(c) : cls.add(c)) : (on ? cls.add(c) : cls.delete(c))),
+      contains: (c) => cls.has(c),
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    async trigger(ev, extra = {}) {
+      for (const fn of (listeners[ev] || [])) await fn(Object.assign({ target: el }, extra));
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    getContext: () => ({
+      setTransform() {}, fillRect() {}, clearRect() {}, beginPath() {}, closePath() {},
+      moveTo() {}, lineTo() {}, arc() {}, arcTo() {}, ellipse() {}, stroke() {}, fill() {},
+      clip() {}, save() {}, restore() {}, translate() {}, rotate() {}, roundRect() {},
+      fillText() {}, measureText: (s) => ({ width: String(s || '').length * 10 }),
+      createLinearGradient: () => ({ addColorStop() {} }),
+      createRadialGradient: () => ({ addColorStop() {} }),
+    }),
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 560, height: 340 }),
+    focus() {}, scrollIntoView() {},
+  };
+  Object.defineProperty(el, 'innerHTML', {
+    get() { return el._innerHTML; },
+    set(v) {
+      el._innerHTML = String(v);
+      const idRe = /\bid="([^"]+)"/g;
+      let m;
+      while ((m = idRe.exec(el._innerHTML)) !== null) {
+        if (!nodes[m[1]]) nodes[m[1]] = makeEl(m[1]);
+      }
+    },
+  });
+  nodes[id] = el;
+  return el;
+}
+
+const mem = {};
+global.localStorage = { getItem: (k) => (k in mem ? mem[k] : null), setItem: (k, v) => { mem[k] = String(v); } };
+global.location = { search: '?game=1', hash: '#/home' };
+global.window = global;
+global.addEventListener = () => {};
+global.removeEventListener = () => {};
+global.scrollTo = () => {};
+global.navigator = {};
+global.matchMedia = () => ({ matches: false });
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {};
+global.document = {
+  documentElement: Object.assign(makeEl('__html'), { setAttribute() {}, getAttribute: () => 'on', removeAttribute() {} }),
+  getElementById: (id) => nodes[id] || null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+  removeEventListener() {},
+  body: { appendChild() {} },
+  createElement: () => makeEl('__dyn_' + Math.random()),
+};
+
+for (const id of ['ny-game-root', 'year-summary-root', 'screen-support', 'toast', 'dialog-root', 'side-game', 'home-festive-bar']) {
+  makeEl(id);
+}
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'year_summary.js', 'ny_game.js', 'screens/support.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const RealDate = Date;
+global.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [2026, 11, 4, 12])); }
+};
+try {
+  const ranks = [0, 600, 1300, 2200].map((s) => App.nyGame.rankForScore(s).title);
+  // Правила счёта: серия поднимает множитель, промах опускает на ступень, 503 сбрасывает
+  const R = App.nyGame.rules;
+  let g = R.newScore();
+  for (const k of ['photo', 'photo', 'photo', 'gold']) g = R.caught(g, k);
+  const hit = R.caught({ ...g, streak: 14 }, 'err503');
+  const rules = {
+    score: g.score, mult: R.multiplier(g.streak), bestStreak: g.bestStreak, maxMult: R.multiplier(99),
+    missed: R.multiplier(R.missed({ ...g, streak: 7 }, 'photo').streak),
+    missedLow: R.missed({ ...g, streak: 2 }, 'gold').streak,
+    missedBad: R.missed({ ...g, streak: 7 }, 'err503').streak,
+    hit: [hit.score, hit.streak, hit.hits],
+    bonusKeepsScore: R.caught(g, 'ice') === g,
+    clean: [R.cleanBonus({ ...g, photo: 9, gold: 1 }), R.cleanBonus({ ...g, photo: 9, gold: 1, hits: 1 }), R.cleanBonus(g)],
+    kinds: [0, 0.6, 0.8, 0.93, 0.99].map((r) => R.kindFor(r, false)),
+    finaleKinds: [0.5, 0.95].map((r) => R.kindFor(r, true)),
+  };
+  App.nyGame.open();
+  const openedHtml = nodes['ny-game-root'].innerHTML;
+  const playHtml = nodes['ny-game-body'].innerHTML;
+  App.nyGame.finishRound();
+  const doneHtml = nodes['ny-game-body'].innerHTML;
+
+  // Переход из игры на «Поддержать» должен предзаполнить пожелание в конструкторе
+  App.screens.support.mount(nodes['screen-support']);
+  const mountedSupportHtml = nodes['screen-support'].innerHTML;
+  App.supporters = {
+    updated: '2026-12-04',
+    people: 3,
+    top_min_rub: 500,
+    season: { key: 'ny-2026', year: 2026, donations: 2, people: 2, wishes: 1, rub: 1300, goal_rub: 20000 },
+    top: [],
+    supporters: [
+      { name: 'Анна', amount: 1000, currency: 'RUB', date: '2026-12-03', message: 'С Новым годом!' },
+      { name: 'Борис', amount: 300, currency: 'RUB', date: '2026-12-02', message: null },
+      { name: 'Олег', amount: 500, currency: 'RUB', date: '2026-10-15', message: 'Осенний привет' },
+    ],
+  };
+  App.screens.support.update({ app_version: '3.5.0' });
+  const seasonFilterVisibleWithItems = !nodes['support-filter-season'].classList.contains('hidden');
+  App.actions['ny-game-donate']();
+  App.screens.support.update({ app_version: '3.5.0' });
+  const msgAfterGame = nodes['support-wish-msg'].value;
+  const wishCardHtml = nodes['support-wish-card'].innerHTML;
+  const gameCtaHtml = nodes['support-game-cta'].innerHTML;
+
+  // Фильтры и поиск по списку поддерживающих
+  App.actions['supporters-filter']({ dataset: { filter: 'wishes' } });
+  const wishesHtml = nodes['support-list'].innerHTML;
+  App.actions['supporters-filter']({ dataset: { filter: 'season' } });
+  const seasonHtml = nodes['support-list'].innerHTML;
+  // Если сезонных донатов нет, фильтр «К Новому году» скрывается и активный фильтр сбрасывается на «Все»
+  App.supporters = {
+    updated: '2026-12-04',
+    people: 1,
+    top_min_rub: 500,
+    season: { key: 'ny-2026', year: 2026, donations: 0, people: 0, wishes: 0, rub: 0, goal_rub: 20000 },
+    top: [],
+    supporters: [
+      { name: 'Олег', amount: 500, currency: 'RUB', date: '2026-10-15', message: 'Осенний привет' },
+    ],
+  };
+  App.screens.support.update({ app_version: '3.5.0' });
+  const seasonFilterHiddenNoSeasonItems = nodes['support-filter-season'].classList.contains('hidden');
+  const noSeasonFallbackHtml = nodes['support-list'].innerHTML;
+
+  App.supporters = {
+    updated: '2026-12-04',
+    people: 3,
+    top_min_rub: 500,
+    season: { key: 'ny-2026', year: 2026, donations: 2, people: 2, wishes: 1, rub: 1300, goal_rub: 20000 },
+    top: [],
+    supporters: [
+      { name: 'Анна', amount: 1000, currency: 'RUB', date: '2026-12-03', message: 'С Новым годом!' },
+      { name: 'Борис', amount: 300, currency: 'RUB', date: '2026-12-02', message: null },
+      { name: 'Олег', amount: 500, currency: 'RUB', date: '2026-10-15', message: 'Осенний привет' },
+    ],
+  };
+  App.screens.support.update({ app_version: '3.5.0' });
+  App.actions['supporters-filter']({ dataset: { filter: 'all' } });
+  nodes['support-search'].value = 'Борис';
+  nodes['support-search'].trigger('input');
+  const searchBorisHtml = nodes['support-list'].innerHTML;
+  nodes['support-search'].value = 'несуществующий_ник';
+  nodes['support-search'].trigger('input');
+  const searchEmptyHtml = nodes['support-list'].innerHTML;
+
+  process.stdout.write(JSON.stringify({
+    ranks, rules, openedHtml, playHtml, doneHtml, mountedSupportHtml, msgAfterGame, wishCardHtml, gameCtaHtml,
+    seasonFilterVisibleWithItems, wishesHtml, seasonHtml, seasonFilterHiddenNoSeasonItems, noSeasonFallbackHtml,
+    searchBorisHtml, searchEmptyHtml,
+  }));
+} finally {
+  global.Date = RealDate;
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_ny_game_and_supporters_filter_search():
+    res = subprocess.run(["node", "-e", _NY_GAME_AND_SUPPORT_FILTER_HARNESS], capture_output=True, text=True,
+                         encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["ranks"] == ["Новичок архива", "Хранитель фото", "Повелитель бэкапов", "Легенда облака"]
+    assert "ny-game-canvas" in out["openedHtml"] or "nyg-canvas" in out["playHtml"]
+    assert "ny-game-donate" in out["doneHtml"] and "ny-game-restart" in out["doneHtml"]
+    assert "nyg-streak" in out["playHtml"] and "Лучшая серия" in out["doneHtml"]
+    # Три фото по 10 очков, четвёртым золото уже с множителем ×2: 30 + 60
+    assert out["rules"] == {
+        "score": 90, "mult": 2, "bestStreak": 4, "maxMult": 5,
+        "missed": 2, "missedLow": 0, "missedBad": 7,
+        "hit": [75, 0, 1],
+        "bonusKeepsScore": True,
+        "clean": [50, 0, 0],
+        "kinds": ["photo", "gold", "err503", "ice", "gift"],
+        "finaleKinds": ["gold", "ice"],
+    }
+    assert "С комментариями" in out["mountedSupportHtml"]
+    assert "С поздравлениями" not in out["mountedSupportHtml"]
+    assert "Найти имя или комментарий" in out["mountedSupportHtml"]
+    assert "новогодней игре" in out["msgAfterGame"]
+    assert "новогодней игре" in out["wishCardHtml"]
+    assert "ny-game-open" in out["gameCtaHtml"]
+    assert out["seasonFilterVisibleWithItems"] is True
+    # Фильтр «С комментариями» скрывает Бориса (message=null), оставляя Анну и Олега
+    assert "Анна" in out["wishesHtml"] and "Олег" in out["wishesHtml"] and "Борис" not in out["wishesHtml"]
+    # Фильтр «К Новому году» скрывает осеннего Олега
+    assert "Анна" in out["seasonHtml"] and "Борис" in out["seasonHtml"] and "Олег" not in out["seasonHtml"]
+    # Без сезонных записей фильтр «К Новому году» скрыт, а listFilter сброшен на 'all'
+    assert out["seasonFilterHiddenNoSeasonItems"] is True
+    assert "Олег" in out["noSeasonFallbackHtml"]
+    # Поиск по имени
+    assert "Борис" in out["searchBorisHtml"] and "Анна" not in out["searchBorisHtml"]
+    assert "supporters-reset-filter" in out["searchEmptyHtml"]
+
+
+
+

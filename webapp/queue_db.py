@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 from state import CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER
 from unlim_common import DEFERRED_MARKER, RELEASE_IN_PROGRESS_SQL, unlim_tx
-from utils import CATEGORY_LABELS, categorize, sqlite_ro_uri, sqlite_tx, utc_ts
+from utils import CATEGORY_LABELS, categorize, sqlite_tx, utc_ts
 from webapp import paths
-from webapp.db_predicates import connect_ro, deferred_sql
+from webapp.db_predicates import connect_ro, connect_rw, deferred_sql
 from webapp.listing import LISTING_KEY, parse_listing
 
 # Белый список для SQL-идентификаторов — защита от инъекций через f-string
@@ -82,14 +85,53 @@ def empty_db_stats() -> dict:
     }
 
 
+_DB_STATS_LOCK = threading.Lock()
+_DB_STATS_CACHE: dict[tuple[str, str, str], tuple[tuple[Any, ...], float, dict]] = {}
+_DB_STATS_RATE_TTL = 5.0
+
+
+def _db_wal_sig(db_file: Path) -> tuple[Any, ...] | None:
+    """Сигнатура файла БД и его WAL для инвалидации кеша db_stats."""
+    try:
+        st = db_file.stat()
+    except OSError:
+        return None
+    wal_path = Path(f"{db_file}-wal")
+    try:
+        wst = wal_path.stat()
+        wal_sig: tuple[Any, ...] = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal_sig = (None, None)
+    return (str(db_file), st.st_ino, st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
+
+
+def _copy_stats(data: dict) -> dict:
+    out = dict(data)
+    out["recent"] = [dict(r) for r in data.get("recent", [])]
+    return out
+
+
 def db_stats(db_file: Path, table: str = "files",
              id_col: str = "remote_path") -> dict:
     table = validate_sql_ident(table, ALLOWED_TABLES, "table")
     id_col = validate_sql_ident(id_col, ALLOWED_COLUMNS, "column")
-    out = empty_db_stats()
-    if not db_file.exists():
+    cache_key = (str(db_file), table, id_col)
+    sig = _db_wal_sig(db_file)
+    if sig is None:
+        with _DB_STATS_LOCK:
+            _DB_STATS_CACHE.pop(cache_key, None)
+        out = empty_db_stats()
         out["recent"] = []
         return out
+    now = time.monotonic()
+    with _DB_STATS_LOCK:
+        hit = _DB_STATS_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            cached_at, cached_data = hit[1], hit[2]
+            rate_active = bool(cached_data.get("bytes_10m", 0) > 0 or cached_data.get("done_10m", 0) > 0)
+            if not rate_active or (now - cached_at < _DB_STATS_RATE_TTL):
+                return _copy_stats(cached_data)
+    out = empty_db_stats()
     c = None
     try:
         c = connect_ro(db_file)
@@ -178,9 +220,11 @@ def db_stats(db_file: Path, table: str = "files",
                 out["listed_at"] = rec["at"] if rec else None
             except sqlite3.OperationalError:  # старая база без служебной таблицы
                 pass
+        with _DB_STATS_LOCK:
+            _DB_STATS_CACHE[cache_key] = (sig, time.monotonic(), _copy_stats(out))
         return out
     except sqlite3.Error as e:
-        return {"error": str(e)}
+        return {**empty_db_stats(), "recent": [], "error": str(e)}
     finally:
         if c is not None:
             c.close()
@@ -199,7 +243,7 @@ def db_has_rows(db_file: Path, table: str) -> bool:
     if not db_file.exists():
         return False
     try:
-        c = sqlite3.connect(sqlite_ro_uri(db_file), uri=True, timeout=30)
+        c = connect_ro(db_file)
         try:
             return c.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
         finally:
@@ -214,7 +258,7 @@ def db_has_pending(db_file: Path, table: str) -> bool:
     if not db_file.exists():
         return False
     try:
-        c = sqlite3.connect(sqlite_ro_uri(db_file), uri=True, timeout=30)
+        c = connect_ro(db_file)
         try:
             return c.execute(f"SELECT 1 FROM {table} WHERE status = 'pending' LIMIT 1").fetchone() is not None
         finally:
@@ -230,7 +274,7 @@ def unlim_has_rows_outside(db_file: Path) -> bool:
     if not db_file.exists():
         return False
     try:
-        c = sqlite3.connect(sqlite_ro_uri(db_file), uri=True, timeout=30)
+        c = connect_ro(db_file)
         try:
             return c.execute(
                 "SELECT 1 FROM unlim_files WHERE status IN ('pending', 'failed') "
@@ -247,15 +291,18 @@ def reset_transient_disk_failures() -> int:
     if not paths.DB_FILE.exists():
         return 0
     try:
-        c = sqlite3.connect(paths.DB_FILE, timeout=30)
+        c = connect_rw(paths.DB_FILE)
     except sqlite3.Error:
         return 0
     try:
-        where = " OR ".join("error LIKE ?" for _ in DISK_TRANSIENT_ERRORS)
+        where = " OR ".join("substr(COALESCE(error, ''), 1, ?) = ?" for _ in DISK_TRANSIENT_ERRORS)
+        params: list = []
+        for prefix in DISK_TRANSIENT_ERRORS:
+            params.extend((len(prefix), prefix))
         with sqlite_tx(c):
             return c.execute(
                 f"UPDATE files SET status='pending', error=NULL WHERE status='failed' AND ({where})",
-                [p + "%" for p in DISK_TRANSIENT_ERRORS],
+                params,
             ).rowcount
     except sqlite3.Error:
         return 0
@@ -267,7 +314,7 @@ def reset_failed_disk_files() -> int:
     """«Повторить ошибки» у Диска: все упавшие файлы — снова в очередь. sqlite3.Error — наружу."""
     if not paths.DB_FILE.exists():
         return 0
-    c = sqlite3.connect(paths.DB_FILE, timeout=30)
+    c = connect_rw(paths.DB_FILE)
     try:
         with sqlite_tx(c):
             return c.execute("UPDATE files SET status='pending', error=NULL WHERE status='failed'").rowcount
@@ -304,7 +351,7 @@ def preview_db(db_file: Path, table: str, id_col: str) -> dict:
         return {"empty": True, "categories": {}}
     c = None
     try:
-        c = sqlite3.connect(sqlite_ro_uri(db_file), uri=True, timeout=30)
+        c = connect_ro(db_file)
         summary: dict[str, dict] = {
             k: {"count": 0, "bytes": 0, "label": label}
             for k, label in CATEGORY_LABELS.items()
@@ -343,17 +390,17 @@ def filter_to_categories(db_file: Path, table: str, id_col: str,
     sel = set(selected)
     c = None
     try:
-        c = sqlite3.connect(db_file, timeout=30)
+        c = connect_rw(db_file)
         c.execute("PRAGMA journal_mode=WAL")
-        rows = c.execute(
-            f"SELECT {id_col}, {category_key_expr(table, id_col)} FROM {table} WHERE status='pending'"
-        ).fetchall()
-        to_skip = [ident for (ident, key) in rows if categorize(key) not in sel]
-        kept = len(rows) - len(to_skip)
-        if to_skip:
-            with sqlite_tx(c):
+        with sqlite_tx(c):
+            rows = c.execute(
+                f"SELECT {id_col}, {category_key_expr(table, id_col)} FROM {table} WHERE status='pending'"
+            ).fetchall()
+            to_skip = [ident for (ident, key) in rows if categorize(key) not in sel]
+            kept = len(rows) - len(to_skip)
+            if to_skip:
                 c.executemany(
-                    f"UPDATE {table} SET status='skipped', error=? WHERE {id_col}=?",
+                    f"UPDATE {table} SET status='skipped', error=? WHERE {id_col}=? AND status='pending'",
                     [(CATEGORY_SKIP_MARKER, p) for p in to_skip],
                 )
         return (len(to_skip), kept)
@@ -369,7 +416,7 @@ def unskip_markers(db_file: Path, table: str, markers: tuple[str, ...]) -> int:
         return 0
     c = None
     try:
-        c = sqlite3.connect(db_file, timeout=30)
+        c = connect_rw(db_file)
         c.execute("PRAGMA journal_mode=WAL")
         with sqlite_tx(c):
             return c.execute(
@@ -403,7 +450,7 @@ def filter_to_folders(db_file: Path, folders: list[str]) -> tuple[int, int]:
         params += [f, len(f) + 1, f + "/"]
     c = None
     try:
-        c = sqlite3.connect(db_file, timeout=30)
+        c = connect_rw(db_file)
         c.execute("PRAGMA journal_mode=WAL")
         with sqlite_tx(c):
             skipped = c.execute(
@@ -438,13 +485,12 @@ def list_problem_files(db_file: Path, table: str, id_col: str, limit: int) -> di
         return out
     c = None
     try:
-        c = sqlite3.connect(sqlite_ro_uri(db_file), uri=True, timeout=30)
-        c.row_factory = sqlite3.Row
+        c = connect_ro(db_file)
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         preview_col = "preview_path" if "preview_path" in cols else "NULL AS preview_path"
-        where = ("status='failed' OR (status='pending' AND COALESCE(error, '') LIKE ?)")
+        where = f"status='failed' OR (status='pending' AND {deferred_sql()})"
         for r in c.execute(f"SELECT status, error, COUNT(*) AS n FROM {table} WHERE {where} "
-                           f"GROUP BY status, substr(error, 1, 20)", (DEFERRED_MARKER + "%",)):
+                           f"GROUP BY status, substr(error, 1, 20)", (DEFERRED_MARKER,)):
             text = reason_text(r["error"])
             out["reasons"][text] = out["reasons"].get(text, 0) + r["n"]
             out["total"] += r["n"]
@@ -455,7 +501,7 @@ def list_problem_files(db_file: Path, table: str, id_col: str, limit: int) -> di
         for r in c.execute(
             f"SELECT {id_col} AS path, size, status, error, {preview_col} FROM {table} WHERE {where} "
             f"ORDER BY status, {id_col} LIMIT ?",
-            (DEFERRED_MARKER + "%", limit),
+            (DEFERRED_MARKER, limit),
         ):
             out["items"].append({
                 "path": r["path"], "name": os.path.basename(str(r["path"]).rstrip("/")),

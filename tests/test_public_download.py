@@ -541,3 +541,77 @@ def test_full_disk_under_the_links_database_is_exit_4(db, net, tmp_path, monkeyp
     monkeypatch.setenv("DOWNLOAD_DIR", str(tmp_path / "dl"))
     assert pd.main([]) == EXIT_DISK_FULL
     assert "local_disk |" in capsys.readouterr().out
+
+
+def test_label_handles_none_row():
+    assert pd.label(None) == "#?"
+    assert pd.label(None, 42) == "#42"
+
+
+def test_connect_db_closes_connection_on_schema_error(tmp_path, monkeypatch):
+    closed = []
+
+    class BadConn:
+        row_factory = None
+
+        def execute(self, sql):
+            return self
+
+        def close(self):
+            closed.append(1)
+
+    monkeypatch.setattr(pd.sqlite3, "connect", lambda *a, **kw: BadConn())
+    monkeypatch.setattr(pd, "ensure_schema", lambda conn: (_ for _ in ()).throw(RuntimeError("schema fail")))
+    with pytest.raises(RuntimeError, match="schema fail"):
+        pd.connect_db(tmp_path / "links.db")
+    assert closed == [1]
+
+
+def test_round_run_closes_sessions_when_no_jobs(db, net, tmp_path, monkeypatch):
+    net(FakeYandex({}))
+    _add(db)
+    closed = []
+    monkeypatch.setattr(pd, "_close_thread_sessions", lambda: closed.append(1))
+    rnd = pd.Round(db, str(tmp_path / "dl"), workers=1, dead=pd.DeadHosts())
+    rnd.run()
+    assert closed == [1]
+
+
+def test_file_gone_holds_link_when_root_check_returns_hold(db, tmp_path, monkeypatch):
+    link_id = _add(db)
+    db.execute("INSERT INTO link_files (link_id, path, status) VALUES (?, '/a.jpg', 'pending')", (link_id,))
+
+    class HoldApi:
+        def meta(self, *a, **kw):
+            raise pd.LinkError("captcha", "капча", hold=True)
+
+    monkeypatch.setattr(pd, "_thread_api", lambda: HoldApi())
+    rnd = pd.Round(db, str(tmp_path / "dl"), workers=1, dead=pd.DeadHosts())
+    job = pd.Job(link_id, "/a.jpg", 1, None, None, None, None, LINK, f"{LINKS_DIRNAME}/Свадьба", "dir")
+    rnd._file_gone(job, pd.Result(job, "gone", error="not_found | 404"))
+    assert link_id in rnd.held
+    assert rnd.counters["held"] == 1
+    assert _files(db)["/a.jpg"]["status"] == "pending"
+
+
+def test_round_download_uses_non_blocking_shutdown_on_keyboard_interrupt(db, tmp_path, monkeypatch):
+    link_id = _add(db)
+    shutdown_calls = []
+
+    class FakePool:
+        def __init__(self, max_workers):
+            pass
+
+        def submit(self, fn, *args):
+            return object()
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            shutdown_calls.append((wait, cancel_futures))
+
+    monkeypatch.setattr(pd, "ThreadPoolExecutor", FakePool)
+    monkeypatch.setattr(pd, "wait", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt))
+    rnd = pd.Round(db, str(tmp_path / "dl"), workers=1, dead=pd.DeadHosts())
+    job = pd.Job(link_id, "/a.jpg", 1, None, None, None, None, LINK, f"{LINKS_DIRNAME}/Свадьба", "dir")
+    with pytest.raises(KeyboardInterrupt):
+        rnd.download([job])
+    assert shutdown_calls == [(False, True)]

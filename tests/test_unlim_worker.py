@@ -1791,3 +1791,110 @@ def test_prepare_zip_captcha_403_is_rate_limit():
 
     url, err = uw.prepare_zip(FakeS(), "sk", "1", ["/photounlim/a.jpg"])
     assert url is None and err is not None and err.kind == "rate_limit"
+
+
+def test_save_preview_guards_exceptions_and_rejects_foreign_host_with_auth_session(db, quiet_worker, dirs, monkeypatch, caplog):
+    import logging
+    import unlim_common as uc
+
+    w = quiet_worker
+    w.session = _DirectSession({})
+    monkeypatch.setattr(uw, "get_preview_url", lambda *a, **k: "https://avatars.mds.yandex.net/p.jpg")
+    monkeypatch.setattr(uw, "fetch_preview", lambda *a, **k: None)
+    monkeypatch.setattr(uw, "set_preview_path", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    with caplog.at_level(logging.WARNING, logger="unlim_worker"):
+        w._save_preview({"file_id": "1"}, "a.jpg")
+    assert any("превью" in r.getMessage() for r in caplog.records)
+
+    # Авторизованная сессия с куками не ходит за превью на чужой или HTTP-хост
+    hits = []
+    auth_sess = uc.make_session({"Session_id": "s1", "yandexuid": "u1", "sessionid2": "s2"})
+    monkeypatch.setattr(auth_sess, "get", lambda *a, **k: hits.append(a))
+    w.session = auth_sess
+    monkeypatch.setattr(uw, "get_preview_url", lambda *a, **k: "https://evil.example/p.jpg")
+    w._save_preview({"file_id": "1"}, "a.jpg")
+    assert hits == []
+    auth_sess.close()
+
+
+def test_authenticated_session_refuses_non_https_or_non_yandex_download_urls(dirs, monkeypatch):
+    import unlim_common as uc
+
+    auth_sess = uc.make_session({"Session_id": "s1", "yandexuid": "u1", "sessionid2": "s2"})
+    hits = []
+    monkeypatch.setattr(auth_sess, "get", lambda *a, **k: hits.append(a))
+    try:
+        for bad_url in ("http://downloader.disk.yandex.ru/file", "https://evil.example/file", "https://yandex.ru.evil.com/x"):
+            path, failure = uw.download_file(auth_sess, bad_url, str(dirs / "a.jpg"), 10, 1)
+            assert path == "" and failure is not None and failure.kind == "refused"
+            res = uw.download_and_extract(auth_sess, bad_url, 1, 1)
+            assert res.failure is not None and res.failure.kind == "refused"
+        assert hits == []
+    finally:
+        auth_sess.close()
+
+
+def test_extract_zip_enforces_member_and_byte_caps_and_catches_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(uw, "EXTRACT_DIR", str(tmp_path / "extract"))
+    # 1. Лимит количества файлов в архиве
+    many_zip = tmp_path / "many.zip"
+    many_zip.write_bytes(_zip_bytes({f"f{i}.jpg": b"x" for i in range(5)}))
+    monkeypatch.setattr(uw, "MAX_ZIP_MEMBERS", 3)
+    res = uw._extract_zip(str(many_zip), 1, 1)
+    assert res.failure is not None and res.failure.kind == "bad_zip" and "слишком много" in res.failure.text
+
+    # 2. Лимит суммарного распакованного размера
+    monkeypatch.setattr(uw, "MAX_ZIP_MEMBERS", 100)
+    monkeypatch.setattr(uw, "MAX_ZIP_BYTES", 50)
+    big_zip = tmp_path / "big.zip"
+    big_zip.write_bytes(_zip_bytes({"a.jpg": b"a" * 30, "b.jpg": b"b" * 30}))
+    res2 = uw._extract_zip(str(big_zip), 1, 2)
+    assert res2.failure is not None and res2.failure.kind == "bad_zip"
+
+    # 3. LargeZipFile / OSError при открытии архива
+    def raise_large(*a, **k):
+        raise zipfile.LargeZipFile("zip64 required")
+
+    monkeypatch.setattr(uw.zipfile, "ZipFile", raise_large)
+    res3 = uw._extract_zip(str(big_zip), 1, 3)
+    assert res3.failure is not None and res3.failure.kind == "bad_zip"
+
+
+def test_safe_extract_dst_catches_value_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(uw.os.path, "commonpath", lambda _paths: (_ for _ in ()).throw(ValueError("different drives")))
+    assert uw.safe_extract_dst(str(tmp_path), "photo.jpg") is None
+
+
+def test_confirm_gone_propagates_auth_expired(db, quiet_worker):
+    w = quiet_worker
+    uw.mark_done(["2"])
+    w.session = _DirectSession({}, broken={"2": 401})
+    res = w._confirm_gone("1", uw.PrepareError("gone", "HTTP 404", 404))
+    assert res.is_auth
+
+
+def test_fetch_one_handles_getsize_oserror_and_check_disk_space_logs(db, quiet_worker, dirs, monkeypatch, caplog):
+    import logging
+
+    w = quiet_worker
+    w.session = _DirectSession({"1": b"a" * 10})
+    (item,) = uw.take_batch(1, size=1)
+    monkeypatch.setattr(uw.os.path, "getsize", lambda _p: (_ for _ in ()).throw(OSError("disappeared")))
+    with caplog.at_level(logging.WARNING, logger="unlim_worker"):
+        assert w._fetch_one(item, []) == "done"
+    assert w.total_bytes == 10
+    assert any("не удалось узнать размер" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setattr(uw.shutil, "disk_usage", lambda _p: (_ for _ in ()).throw(OSError("drive gone")))
+    with caplog.at_level(logging.WARNING, logger="unlim_worker"):
+        assert uw.check_disk_space(str(dirs)) == (True, -1)
+    assert any("свободное место" in r.getMessage() for r in caplog.records)
+
+
+def test_prepare_and_url_errors_scrub_signed_urls():
+    leaked = "oops https://s1klg.storage.yandex.net/rdisk/abc?token=SECRET_KEY"
+    url, err = uw.get_file_url(_url_session(_UrlResp(500, text=leaked)), "sk", "1", "/p")
+    assert url is None and err is not None and "SECRET_KEY" not in str(err)
+    url2, err2 = uw.prepare_zip(_FakeSession(200, text=leaked), "sk", "1", ["/p"])
+    assert url2 is None and err2 is not None and "SECRET_KEY" not in str(err2)

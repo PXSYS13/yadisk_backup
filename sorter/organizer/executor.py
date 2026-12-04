@@ -21,6 +21,7 @@ from sorter.organizer.planner import (
     _nearest_existing_dir,
     _validate_source_and_target,
     check_hardlink_support,
+    is_path_inside_real,
 )
 from sorter.state import SorterState
 from sorter.utils import (
@@ -29,7 +30,6 @@ from sorter.utils import (
     compute_sha256,
     human_bytes,
     is_fatal_storage_error,
-    is_path_inside,
     is_symlink_or_junction,
     keep_awake,
     path_key,
@@ -37,6 +37,7 @@ from sorter.utils import (
     set_file_time,
     to_long_path,
 )
+from utils import replace_with_retry
 
 log = logging.getLogger("photo_sorter.organizer.executor")
 
@@ -162,7 +163,7 @@ def _atomic_copy_and_hash(
                     f"{src_path} -> {dst_path}"
                 )
 
-        os.replace(part_lp, dst_lp)
+        replace_with_retry(part_lp, dst_lp)
         return copied_sha
     except BaseException:
         if fd >= 0:
@@ -185,18 +186,25 @@ def _record_folder_dates(
     target_dir: str,
     source_dir: str,
     shot_ts: float | None,
+    *,
+    target_real: str | None = None,
+    source_real: str | None = None,
+    target_key: str | None = None,
+    source_key: str | None = None,
 ) -> None:
     valid_ts = plausible_ts(shot_ts)
     if valid_ts is None:
         return
-    target_key = path_key(target_dir)
-    source_key = path_key(source_dir)
+    t_key = target_key if target_key is not None else path_key(target_dir)
+    s_key = source_key if source_key is not None else path_key(source_dir)
+    t_real = target_real if target_real is not None else path_key(os.path.realpath(to_long_path(target_dir)))
+    s_real = source_real if source_real is not None else path_key(os.path.realpath(to_long_path(source_dir)))
     cur = os.path.dirname(dst_path)
     while cur:
         cur_key = path_key(cur)
-        if cur_key == target_key or cur_key == source_key:
+        if cur_key == t_key or cur_key == s_key:
             break
-        if not is_path_inside(cur, target_dir) or is_path_inside(cur, source_dir):
+        if not is_path_inside_real(cur, t_real) or is_path_inside_real(cur, s_real):
             break
         prev = folder_bounds.get(cur_key)
         if prev is None:
@@ -278,7 +286,7 @@ def _move_file_safely(
 
     if src_dir_st.st_dev == dst_dir_st.st_dev:
         try:
-            os.replace(src_lp, dst_lp)
+            replace_with_retry(src_lp, dst_lp)
             return
         except OSError as exc:
             winerr = getattr(exc, "winerror", None)
@@ -406,6 +414,11 @@ def _execute_run_operations(
             payload["error"] = error_text
         progress_cb(payload)
 
+    source_key = path_key(source_dir)
+    target_key = path_key(target_dir)
+    source_real = path_key(os.path.realpath(to_long_path(source_dir)))
+    target_real = path_key(os.path.realpath(to_long_path(target_dir)))
+
     try:
         with keep_awake():
             for op in pending_ops:
@@ -425,15 +438,11 @@ def _execute_run_operations(
                 )
 
                 try:
-                    if not is_path_inside(dst_path, target_dir) or path_key(dst_path) == path_key(
-                        target_dir
-                    ):
+                    if not is_path_inside_real(dst_path, target_real) or path_key(dst_path) == target_key:
                         raise ValueError(
                             f"Целевой путь выходит за пределы целевой папки: {dst_path}"
                         )
-                    if not is_path_inside(src_path, source_dir) or path_key(src_path) == path_key(
-                        source_dir
-                    ):
+                    if not is_path_inside_real(src_path, source_real) or path_key(src_path) == source_key:
                         raise ValueError(
                             f"Исходный путь выходит за пределы исходной папки: {src_path}"
                         )
@@ -480,7 +489,15 @@ def _execute_run_operations(
                                 dst_inode = f"{existing_st.st_dev}:{existing_st.st_ino}"
                                 if preserve_dates and shot_ts is not None:
                                     _record_folder_dates(
-                                        folder_bounds, dst_path, target_dir, source_dir, shot_ts
+                                        folder_bounds,
+                                        dst_path,
+                                        target_dir,
+                                        source_dir,
+                                        shot_ts,
+                                        target_real=target_real,
+                                        source_real=source_real,
+                                        target_key=target_key,
+                                        source_key=source_key,
                                     )
                                 state.update_operation_status(
                                     op_id, "done", src_sha256=src_sha, dst_inode=dst_inode
@@ -534,7 +551,15 @@ def _execute_run_operations(
                             if fell_back_to_copy:
                                 set_file_time(dst_path, shot_ts, created=shot_ts)
                             _record_folder_dates(
-                                folder_bounds, dst_path, target_dir, source_dir, shot_ts
+                                folder_bounds,
+                                dst_path,
+                                target_dir,
+                                source_dir,
+                                shot_ts,
+                                target_real=target_real,
+                                source_real=source_real,
+                                target_key=target_key,
+                                source_key=source_key,
                             )
 
                         dst_inode = _stat_inode_str(dst_path)
@@ -558,7 +583,15 @@ def _execute_run_operations(
                         if preserve_dates and shot_ts is not None:
                             set_file_time(dst_path, shot_ts, created=shot_ts)
                             _record_folder_dates(
-                                folder_bounds, dst_path, target_dir, source_dir, shot_ts
+                                folder_bounds,
+                                dst_path,
+                                target_dir,
+                                source_dir,
+                                shot_ts,
+                                target_real=target_real,
+                                source_real=source_real,
+                                target_key=target_key,
+                                source_key=source_key,
                             )
                         dst_inode = _stat_inode_str(dst_path)
                         state.update_operation_status(
@@ -581,7 +614,15 @@ def _execute_run_operations(
                         if preserve_dates and shot_ts is not None:
                             set_file_time(dst_path, shot_ts, created=shot_ts)
                             _record_folder_dates(
-                                folder_bounds, dst_path, target_dir, source_dir, shot_ts
+                                folder_bounds,
+                                dst_path,
+                                target_dir,
+                                source_dir,
+                                shot_ts,
+                                target_real=target_real,
+                                source_real=source_real,
+                                target_key=target_key,
+                                source_key=source_key,
                             )
                         dst_inode = _stat_inode_str(dst_path)
                         state.update_operation_status(
@@ -615,9 +656,9 @@ def _execute_run_operations(
             safe_folder_dates = [
                 (folder_path, min_ts, max_ts)
                 for folder_path, min_ts, max_ts in folder_bounds.values()
-                if is_path_inside(folder_path, target_dir)
-                and not is_path_inside(folder_path, source_dir)
-                and path_key(folder_path) != path_key(target_dir)
+                if is_path_inside_real(folder_path, target_real)
+                and not is_path_inside_real(folder_path, source_real)
+                and path_key(folder_path) != target_key
             ]
             if safe_folder_dates:
                 apply_folder_dates(safe_folder_dates)

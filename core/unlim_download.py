@@ -24,11 +24,16 @@ import sqlite3
 import sys
 import threading
 import time
+from pathlib import Path
 
 from tqdm import tqdm
 
-from file_dates import plausible
-from unlim_common import (
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
+
+from file_dates import plausible  # noqa: E402
+from unlim_common import (  # noqa: E402
     DOWNLOAD_DIR,
     LOG_DIR,
     UNLIM_DB_FILE as DB_FILE,
@@ -48,10 +53,11 @@ from unlim_common import (
     save_unlim_verify_cache,
     save_verify_problems,
 )
-from utils import (
+from utils import (  # noqa: E402
     EXIT_AUTH,
     EXIT_DISK_FULL,
     EXIT_OUTAGE,
+    EXIT_PARTIAL,
     TELEGRAM_CHANNEL,
     ensure_utf8_stdio,
     files_text,
@@ -60,7 +66,7 @@ from utils import (
     remove_preview,
     sqlite_tx,
 )
-from verify import Item as VerifyItem, run_check
+from verify import Item as VerifyItem, run_check  # noqa: E402
 
 LOG_FILE = os.path.join(LOG_DIR, "unlim.log")
 # Сколько кластеров (дней) запрашиваем одним вызовом API
@@ -114,11 +120,26 @@ def db() -> sqlite3.Connection:
     if c is None:
         c = sqlite3.connect(DB_FILE, timeout=30, isolation_level=None,
                             check_same_thread=False)
-        c.execute("PRAGMA journal_mode=WAL;")
-        c.execute("PRAGMA synchronous=NORMAL;")
-        c.row_factory = sqlite3.Row
+        try:
+            c.execute("PRAGMA journal_mode=WAL;")
+            c.execute("PRAGMA synchronous=NORMAL;")
+            c.row_factory = sqlite3.Row
+        except BaseException:
+            c.close()
+            raise
         _tls.c = c
     return c
+
+
+def close_db() -> None:
+    """Закрывает соединение SQLite текущего потока (если открыто)."""
+    c = getattr(_tls, "c", None)
+    if c is not None:
+        _tls.c = None
+        try:
+            c.close()
+        except sqlite3.Error:
+            pass
 
 
 def db_init():
@@ -162,36 +183,68 @@ def save_listed_files(items: list[dict]) -> int:
     дублируется — ему только записываются размер, MD5 и дата из mpfs, они точнее. Скачанный
     файл, чей MD5 на Диске изменился, возвращается в очередь: бэкап догоняет новую версию.
     """
+    valid: list[tuple[dict, str, str]] = []
+    candidates: list[str] = []
+    seen_cand: set[str] = set()
+    for f in items:
+        path = f.get("path") or ""
+        if not path.startswith(UNLIM_ROOT + "/"):
+            continue
+        alt = unlim_twin(path)
+        valid.append((f, path, alt))
+        for fid in (path, alt):
+            if fid not in seen_cand:
+                seen_cand.add(fid)
+                candidates.append(fid)
+    if not valid:
+        return 0
+
     added = 0
     with sqlite_tx(db()) as c:
-        for f in items:
-            path = f.get("path") or ""
-            if not path.startswith(UNLIM_ROOT + "/"):
-                continue
+        existing: dict[str, str | None] = {}
+        for start in range(0, len(candidates), 500):
+            chunk = candidates[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for fid, md5_val in c.execute(
+                f"SELECT file_id, md5 FROM unlim_files WHERE file_id IN ({marks})",
+                chunk,
+            ):
+                existing[fid] = md5_val
+
+        inserts: list[tuple] = []
+        updates: list[tuple] = []
+        for f, path, alt in valid:
             meta = f.get("meta") or {}
             size = int(meta.get("size") or 0)
             md5 = meta.get("md5") or None
             mime = meta.get("mimetype") or meta.get("mediatype")
             when = listed_time(f)
-            alt = unlim_twin(path)
-            known = c.execute(
+            matched = [fid for fid in (path, alt) if fid in existing]
+            if matched:
+                for fid in matched:
+                    updates.append((md5, md5, size, md5, mime, when, fid))
+                continue
+            inserts.append((path, f.get("name") or path.rsplit("/", 1)[-1], size, md5, mime, when))
+            existing[path] = md5
+            added += 1
+
+        if inserts:
+            c.executemany(
+                "INSERT INTO unlim_files (file_id, name, size, md5, mime, file_time, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+                inserts,
+            )
+        if updates:
+            c.executemany(
                 "UPDATE unlim_files SET "
                 "status = CASE WHEN status = 'downloaded' AND ? IS NOT NULL AND md5 IS NOT NULL "
                 "AND md5 <> ? THEN 'pending' ELSE status END, "
                 "size = COALESCE(NULLIF(?, 0), size), md5 = COALESCE(?, md5), "
                 "mime = COALESCE(mime, ?), file_time = COALESCE(?, file_time), "
                 # Файл снова в Безлимите (вернули из Корзины) — отметка чистки устарела
-                "trashed_at = NULL WHERE file_id IN (?, ?)",
-                (md5, md5, size, md5, mime, when, path, alt),
-            ).rowcount
-            if known:
-                continue
-            c.execute(
-                "INSERT INTO unlim_files (file_id, name, size, md5, mime, file_time, status) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'pending')",
-                (path, f.get("name") or path.rsplit("/", 1)[-1], size, md5, mime, when),
+                "trashed_at = NULL WHERE file_id = ?",
+                updates,
             )
-            added += 1
     return added
 
 
@@ -420,8 +473,8 @@ def collect_via_photoslice(s, sk, uid) -> int | None:
                 print("   Обновите cookies.json в Web UI или браузере и запустите сбор заново.")
                 return EXIT_AUTH
             except Exception as e:
-                if is_sqlite_disk_error(e):
-                    raise  # база не пишется — следующие пачки не запишутся тоже
+                if isinstance(e, sqlite3.Error):
+                    raise  # ошибка БД — следующие пачки не запишутся тоже
                 failed_batches += 1
                 log.error(f"batch {i}: {e}")
                 time.sleep(2)
@@ -429,7 +482,7 @@ def collect_via_photoslice(s, sk, uid) -> int | None:
             bar.set_postfix(files=added_total)
     finally:
         bar.close()
-    if failed_batches and added_total == 0:
+    if failed_batches > 0:
         return EXIT_OUTAGE
     return None
 
@@ -452,13 +505,22 @@ def _db_disk_full(e: BaseException) -> int:
     return EXIT_DISK_FULL
 
 
+def _db_error(e: BaseException) -> int:
+    """Локальная ошибка SQLite (нехватка места проверяется отдельно) — не сбой Яндекса."""
+    log.error("ошибка локальной БД unlim_state.db: %s", e)
+    print(f"❌ Ошибка локальной базы unlim_state.db: {e}.", flush=True)
+    return EXIT_PARTIAL
+
+
 def cmd_collect():
     try:
         return _collect()
-    except sqlite3.OperationalError as e:
-        if not is_sqlite_disk_error(e):
-            raise
-        return _db_disk_full(e)
+    except sqlite3.Error as e:
+        if is_sqlite_disk_error(e):
+            return _db_disk_full(e)
+        return _db_error(e)
+    finally:
+        close_db()
 
 
 def _collect():
@@ -497,6 +559,8 @@ def _collect():
             cause = e.cause if isinstance(e, ListBroken) else e
             if is_sqlite_disk_error(cause):
                 return _db_disk_full(cause)
+            if isinstance(cause, sqlite3.Error):
+                return _db_error(cause)
             if isinstance(cause, AuthExpiredError):
                 # 401/403 на внутренний метод бывает и при живых куках — перепроверяем вход
                 if not _session_alive(s):
@@ -526,6 +590,8 @@ def _collect():
             except Exception as e:  # noqa: BLE001 — запасной путь не должен ронять сбор
                 if is_sqlite_disk_error(e):
                     return _db_disk_full(e)
+                if isinstance(e, sqlite3.Error):
+                    return _db_error(e)
                 log.error(f"photoslice: {e}")
                 list_error = list_error or str(e)
                 code = None
@@ -565,11 +631,14 @@ def cmd_status():
     if not os.path.exists(DB_FILE):
         print("БД пуста — запусти --collect")
         return
-    db_init()
-    stats = status_counts()
-    print(f"Всего файлов в безлимите: {sum(stats.values())}")
-    for k, v in stats.items():
-        print(f"  {k}: {v}")
+    try:
+        db_init()
+        stats = status_counts()
+        print(f"Всего файлов в безлимите: {sum(stats.values())}")
+        for k, v in stats.items():
+            print(f"  {k}: {v}")
+    finally:
+        close_db()
 
 
 def cmd_retry_failed():
@@ -577,9 +646,12 @@ def cmd_retry_failed():
     if not os.path.exists(DB_FILE):
         print("БД пуста — запусти --collect")
         return
-    db_init()
-    n = reset_failed_files(DB_FILE, include_in_progress=True)
-    print(f"Возвращено в очередь: {n}")
+    try:
+        db_init()
+        n = reset_failed_files(DB_FILE, include_in_progress=True)
+        print(f"Возвращено в очередь: {n}")
+    finally:
+        close_db()
 
 
 def cmd_verify(full: bool = False) -> int:
@@ -634,7 +706,7 @@ def cmd_export(out_path: str | None = None, status: str = "not_downloaded", fmt:
     return 0
 
 
-def main():
+def main(argv: list[str] | None = None):
     ensure_utf8_stdio()
 
     ap = argparse.ArgumentParser()
@@ -654,20 +726,23 @@ def main():
                     help="Статус для --export: downloaded, not_downloaded, all, queued, deferred, failed, excluded")
     ap.add_argument("--export-format", choices=("csv", "txt"), default="csv",
                     help="Формат для --export: csv или txt")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     _setup_logging()
-    if args.collect:
-        return cmd_collect()
-    elif args.status:
-        cmd_status()
-    elif args.retry_failed:
-        cmd_retry_failed()
-    elif args.verify:
-        return cmd_verify(full=args.full)
-    elif args.export is not None:
-        return cmd_export(args.export or None, status=args.export_status, fmt=args.export_format)
-    else:
-        ap.print_help()
+    try:
+        if args.collect:
+            return cmd_collect()
+        elif args.status:
+            cmd_status()
+        elif args.retry_failed:
+            cmd_retry_failed()
+        elif args.verify:
+            return cmd_verify(full=args.full)
+        elif args.export is not None:
+            return cmd_export(args.export or None, status=args.export_status, fmt=args.export_format)
+        else:
+            ap.print_help()
+    finally:
+        close_db()
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import stat
 import sys
@@ -26,6 +27,8 @@ from tqdm import tqdm
 
 from storage_fetch import is_md5
 from utils import files_text, human_bytes, human_duration_ru, keep_awake, path_key, to_long_path, under_webui
+
+log = logging.getLogger("verify")
 
 # Примеров каждого вида в строке verify_summary: интерфейс показывает их списком
 EXAMPLES_PER_KIND = 50
@@ -93,8 +96,8 @@ def _not_owners(todo: list[Item]) -> set[int]:
                 try:
                     actual = _md5(path, lambda _n: None)
                 except OSError:
-                    actual = None
-                owner = next((i for i in fits if actual and is_md5(todo[i].md5) and todo[i].md5.lower() == actual), None)
+                    continue  # файл занят или не прочитать — общий проход пометит unreadable, а не missing
+                owner = next((i for i in fits if is_md5(todo[i].md5) and todo[i].md5.lower() == actual), None)
             else:
                 owner = fits[0]  # ни у одной записи нет MD5 — отдаём файл первой детерминированно
         out.update(i for i in idx if i != owner)
@@ -210,7 +213,7 @@ def check_files(
             found("unreadable", it, error=_error_text(e))
         else:
             if actual == it.md5.lower():
-                new_cache.append((it.local_path, got, mtime_ns, actual))  # только подтверждённые
+                new_cache.append((path_key(it.local_path), got, mtime_ns, actual))  # только подтверждённые
                 counts["ok"] += 1
             else:
                 found("md5", it)
@@ -221,8 +224,8 @@ def check_files(
     if save_cache is not None and new_cache:
         try:
             save_cache(new_cache)
-        except Exception:  # noqa: BLE001 — кэш не должен ломать проверку
-            pass
+        except Exception as e:  # noqa: BLE001 — кэш не должен ломать проверку
+            log.warning("verify_cache: не удалось сохранить кэш MD5: %s", e)
 
     summary = {
         "checked": len(todo),

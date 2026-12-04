@@ -102,6 +102,7 @@ SKIP_DIR_NAMES = frozenset(
 SKIP_SUFFIXES = (".part", ".tmp", ".crdownload", ".download", ".db", ".db-wal", ".db-shm")
 
 _MP4_EPOCH_OFFSET = 2_082_844_800
+MAX_MP4_BOXES = 4096
 _FILENAME_DATE_PATTERNS = (
     re.compile(
         r"(?<!\d)(19\d{2}|20\d{2})[-_.](\d{2})[-_.](\d{2})(?:[-_ T](\d{2})[-_.:]?(\d{2})[-_.:]?(\d{2}))?(?!\d)"
@@ -336,7 +337,11 @@ def _read_mp4_mvhd_time(local_path: str) -> float | None:
             file_size = f.tell()
             f.seek(0)
             pos = 0
+            boxes_seen = 0
             while pos + 8 <= file_size:
+                boxes_seen += 1
+                if boxes_seen > MAX_MP4_BOXES:
+                    return None
                 f.seek(pos)
                 hdr = f.read(8)
                 if len(hdr) < 8:
@@ -357,6 +362,9 @@ def _read_mp4_mvhd_time(local_path: str) -> float | None:
                     end_moov = min(file_size, pos + size)
                     sub = pos + hdr_len
                     while sub + 8 <= end_moov:
+                        boxes_seen += 1
+                        if boxes_seen > MAX_MP4_BOXES:
+                            return None
                         f.seek(sub)
                         sh = f.read(8)
                         if len(sh) < 8:
@@ -520,6 +528,24 @@ def scan_directory(
                 continue
 
             rel_path = os.path.relpath(full_path, clean_root)
+            # Быстрая проверка, не изменился ли файл с прошлого сканирования — до чтения заголовка
+            existing = state.get_media_by_path_key(path_key(full_path))
+            if (
+                existing is not None
+                and int(existing["size"]) == int(st.st_size)
+                and int(existing["mtime_ns"]) == int(st.st_mtime_ns)
+                and existing["scan_status"] == "scanned"
+            ):
+                ext_verdict = classify_media_file(full_path, st.st_size, verify_magic=False)
+                if ext_verdict.accepted and ext_verdict.media_kind is not None:
+                    summary.discovered += 1
+                    if ext_verdict.media_kind == "photo":
+                        summary.photos += 1
+                    else:
+                        summary.videos += 1
+                    summary.unchanged_skipped += 1
+                    continue
+
             verdict = classify_media_file(full_path, st.st_size, verify_magic=True)
             if not verdict.accepted or verdict.media_kind is None:
                 if verdict.io_error:
@@ -539,8 +565,7 @@ def scan_directory(
             else:
                 summary.videos += 1
 
-            # Быстрая проверка, не изменился ли файл с прошлого сканирования
-            existing = state.get_media_by_path_key(path_key(full_path))
+            # Повторно не пересчитываем partial_hash и EXIF для неизменившихся pending/unchanged файлов
             if (
                 existing is not None
                 and int(existing["size"]) == int(st.st_size)

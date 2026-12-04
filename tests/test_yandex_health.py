@@ -136,3 +136,44 @@ def test_log_keeps_only_the_last_day(tmp_path):
     log.write_text(old + "\n", encoding="utf-8")
     yh.HealthMonitor(token_getter=lambda: None, log_path=log)
     assert log.read_text(encoding="utf-8") == ""
+
+
+def test_monitor_closes_session_respects_stop_and_summarizes_outside_lock(tmp_path, monkeypatch):
+    """HealthMonitor закрывает сессию при остановке, не дописывает после stop и вызывает summarize() вне _lock."""
+    closed = []
+
+    class ClosingSession(_Session):
+        def close(self):
+            closed.append(True)
+
+    log = tmp_path / "health.jsonl"
+    m = yh.HealthMonitor(token_getter=lambda: None, log_path=log, interval_sec=3600)
+    m._session = ClosingSession(200)
+    m.start()
+    m.stop()
+    if m._thread is not None:
+        m._thread.join(2)
+    assert closed == [True]
+
+    # После stop probe_once() не обращается к сети и не пишет в историю
+    m2 = yh.HealthMonitor(token_getter=lambda: None, log_path=tmp_path / "h2.jsonl")
+    m2._session = ClosingSession(200)
+    m2._stop.set()
+    m2.probe_once()
+    assert m2._session.calls == []
+    assert not (tmp_path / "h2.jsonl").exists()
+
+    # snapshot() считает summarize() вне self._lock
+    lock_free: list[bool] = []
+    real_summarize = yh.summarize
+
+    def tracked_summarize(*args, **kwargs):
+        acq = m2._lock.acquire(blocking=False)
+        if acq:
+            m2._lock.release()
+        lock_free.append(acq)
+        return real_summarize(*args, **kwargs)
+
+    monkeypatch.setattr(yh, "summarize", tracked_summarize)
+    m2.snapshot()
+    assert lock_free and all(lock_free)

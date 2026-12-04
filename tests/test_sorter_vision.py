@@ -752,3 +752,184 @@ def test_onnx_wrappers_preprocessing_and_output_contracts(
     assert float(ga_blob[0, 0, 48, 48]) == pytest.approx(50.0, abs=1.0)
     assert float(ga_blob[0, 2, 48, 48]) == pytest.approx(200.0, abs=1.0)
 
+
+def test_video_marked_scanned_without_error_when_pyav_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """H10: при VIDEO_AVAILABLE=False видео помечается scanned (0 лиц), не error, и сортируется."""
+    from sorter.organizer import SortOptions, build_sort_plan
+    from sorter.vision import video as video_mod
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    v1 = src / "20240501_clip1.mp4"
+    v2 = src / "20240502_clip2.mp4"
+    _make_test_mp4(v1, width=96, height=96, fps=5, num_frames=5)
+    _make_test_mp4(v2, width=96, height=96, fps=5, num_frames=5)
+
+    monkeypatch.setattr(video_mod, "VIDEO_AVAILABLE", False)
+
+    with SorterState(tmp_path / "no_av.db") as state:
+        scan_directory(str(src), state)
+        engine = VisionEngine(
+            detector=FakeFaceDetector(),
+            embedder=FakeFaceEmbedder(),
+            crops_dir=tmp_path / "crops",
+            thumbs_dir=tmp_path / "thumbs",
+        )
+        with caplog.at_level("WARNING", logger="photo_sorter.vision.pipeline"):
+            summary = engine.process_pending_media(state)
+
+        assert summary["scanned"] == 2
+        assert summary["errors"] == 0
+        assert summary["faces"] == 0
+        # Лог о недоступности PyAV выводится один раз на запуск, а не на каждый видеофайл
+        av_warns = [r for r in caplog.records if "PyAV" in r.getMessage()]
+        assert len(av_warns) == 1
+
+        for row in state.list_media(media_kind="video"):
+            assert row["scan_status"] == "scanned"
+            assert state.list_faces(media_id=int(row["id"])) == []
+
+        plan = build_sort_plan(state, SortOptions(source_dir=str(src), target_dir=str(dst)))
+        assert len(plan.ops) == 2
+        assert all(op.category == "no_faces" for op in plan.ops)
+
+
+def test_download_file_redirect_host_allowlist_and_content_length_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H11 & H-3: редирект только на allowlist GitHub CDN и проверка обрыва по Content-Length."""
+    from sorter.vision.models import download_file
+
+    class _Resp:
+        def __init__(
+            self, status_code: int, headers: dict[str, str], chunks: list[bytes] | None = None
+        ) -> None:
+            self.status_code = status_code
+            self.headers = headers
+            self._chunks = chunks or []
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def iter_content(self, chunk_size: int = 65536) -> Any:
+            yield from self._chunks
+
+    # 1. Редирект на сторонний хост блокируется
+    monkeypatch.setattr(
+        "sorter.vision.models.requests.get",
+        lambda url, **_kw: _Resp(302, {"Location": "https://evil.example/payload.zip"}),
+    )
+    with pytest.raises(ValueError, match="неразрешённого хоста"):
+        download_file("https://github.com/deepinsight/insightface/a.zip", tmp_path / "evil.zip")
+    assert not (tmp_path / "evil.zip").exists()
+
+    # 2. Редирект на objects.githubusercontent.com разрешён
+    def _ok_redirect(url: str, **_kw: object) -> _Resp:
+        if "github.com" in url:
+            return _Resp(302, {"Location": "https://objects.githubusercontent.com/file.zip"})
+        return _Resp(200, {"Content-Length": "10"}, [b"01234", b"56789"])
+
+    monkeypatch.setattr("sorter.vision.models.requests.get", _ok_redirect)
+    digest = download_file("https://github.com/deepinsight/insightface/a.zip", tmp_path / "ok.zip")
+    assert digest == hashlib.sha256(b"0123456789").hexdigest()
+    assert (tmp_path / "ok.zip").read_bytes() == b"0123456789"
+
+    # 3. Оборванная загрузка (downloaded != Content-Length без Content-Encoding) отклоняется
+    monkeypatch.setattr(
+        "sorter.vision.models.requests.get",
+        lambda url, **_kw: _Resp(200, {"Content-Length": "100"}, [b"short"]),
+    )
+    with pytest.raises(RuntimeError, match="Content-Length"):
+        download_file("https://github.com/deepinsight/insightface/b.zip", tmp_path / "trunc.zip")
+    assert not (tmp_path / "trunc.zip").exists()
+
+    # 4. При Content-Encoding: gzip несоответствие сжатого Content-Length не даёт ложную ошибку
+    monkeypatch.setattr(
+        "sorter.vision.models.requests.get",
+        lambda url, **_kw: _Resp(
+            200, {"Content-Length": "5", "Content-Encoding": "gzip"}, [b"expanded-payload"]
+        ),
+    )
+    download_file("https://github.com/deepinsight/insightface/c.zip", tmp_path / "gz.zip")
+    assert (tmp_path / "gz.zip").read_bytes() == b"expanded-payload"
+
+
+def test_ensure_model_pack_bak_swap_preserves_old_pack_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H11: при сбое замены staging -> pack_dir прежний каталог восстанавливается из .bak."""
+    from sorter.vision import models as models_mod
+
+    spec = MODEL_PACKS["antelopev2"]
+    models_dir = tmp_path / ".models"
+    pack_dir = models_dir / spec.name
+    pack_dir.mkdir(parents=True)
+    sentinel = pack_dir / "old_sentinel.txt"
+    sentinel.write_text("keep-me", encoding="utf-8")
+
+    zip_buf = io.BytesIO()
+    payloads = {
+        spec.detector_file: b"new-det",
+        spec.embedder_file: b"new-emb",
+        spec.genderage_file: b"new-ga",
+    }
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        for fname, content in payloads.items():
+            zf.writestr(f"antelopev2/{fname}", content)
+    zip_bytes = zip_buf.getvalue()
+    zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+    expected_files = {fn: hashlib.sha256(c).hexdigest() for fn, c in payloads.items()}
+
+    class _FakeResp:
+        status_code = 200
+        headers = {"Content-Length": str(len(zip_bytes))}
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_content(self, chunk_size: int = 65536) -> Any:
+            yield zip_bytes
+
+    monkeypatch.setattr("sorter.vision.models.requests.get", lambda *a, **kw: _FakeResp())
+    patched_spec = type(spec)(
+        name=spec.name,
+        url=spec.url,
+        detector_file=spec.detector_file,
+        embedder_file=spec.embedder_file,
+        genderage_file=spec.genderage_file,
+        zip_sha256=zip_sha,
+        file_sha256s=expected_files,
+    )
+    monkeypatch.setitem(MODEL_PACKS, "antelopev2", patched_spec)
+
+    real_replace = models_mod.replace_with_retry
+
+    def _fail_staging_swap(src: Any, dst: Any, **kw: Any) -> None:
+        if str(src).endswith(".staging") and Path(dst) == pack_dir:
+            raise PermissionError("simulated AV lock on swap")
+        real_replace(src, dst, **kw)
+
+    monkeypatch.setattr(models_mod, "replace_with_retry", _fail_staging_swap)
+
+    with pytest.raises(PermissionError, match="simulated AV lock"):
+        ensure_model_pack("antelopev2", models_dir)
+
+    assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "keep-me"
+    assert not (models_dir / f".{spec.name}.bak").exists()
+

@@ -3,6 +3,7 @@
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -175,7 +176,7 @@ def test_rows_outside_unlim_list_first_but_not_again_after_a_broken_listing(resc
     assert webapp.listing.outside_list_failed_recently(time.time())
     again = webapp.rescue.Rescue()
     again.retry_every, again.workers, again.skip_disk = 0.05, 1, True
-    sc2 = Script(monkeypatch, again, {"unlim_collect": [EXIT_OUTAGE]}, worker_codes=[0])
+    sc2 = Script(monkeypatch, again, {"unlim_collect": [EXIT_OUTAGE, 0]}, worker_codes=[0])
     again._run()
     second = [s for s, _ in sc2.steps() if s == "unlim_collect" or s.startswith("unlim_w")]
     assert second[0].startswith("unlim_w") and "unlim_collect" in second  # сначала качаем, список — после
@@ -454,8 +455,9 @@ def test_a_crashed_download_is_not_reported_as_done(rescue, monkeypatch, tmp_pat
     )
     con.close()
     monkeypatch.setattr(webapp.paths, "DB_FILE", db)
+    webapp.listing.write_listing("disk", {"at": time.time(), "whole": True, "folders": []})
     rescue.skip_unlim = True
-    sc = Script(monkeypatch, rescue, {"disk": [0, EXIT_PARTIAL]})
+    sc = Script(monkeypatch, rescue, {"disk": [EXIT_PARTIAL]})
     rescue._run()
     disk = rescue.status()["branches"]["disk"]
     assert disk["state"] == "needs_action" and disk["action"] == "send_logs"
@@ -627,3 +629,168 @@ def test_failures_from_versions_before_1_2_go_back_to_the_queue(tmp_path, monkey
     still = {r[0] for r in con.execute("SELECT remote_path FROM files WHERE status='failed'")}
     con.close()
     assert still == {"f", "g"}  # файл удалён или испорчен — это не сбой, повтор не поможет
+
+
+def test_rescue_has_no_dead_owned_slots_and_status_acquires_lock(rescue):
+    """Мёртвый _owned_slots удалён; status() берёт self._lock и не видит рваных переходов."""
+    assert not hasattr(rescue, "_owned_slots")
+    entered = threading.Event()
+    release = threading.Event()
+    got_status = threading.Event()
+
+    def holder():
+        with rescue._lock:
+            entered.set()
+            release.wait(2)
+
+    def reader():
+        rescue.status()
+        got_status.set()
+
+    t_hold = threading.Thread(target=holder)
+    t_hold.start()
+    assert entered.wait(2)
+    t_read = threading.Thread(target=reader)
+    t_read.start()
+    time.sleep(0.05)
+    assert not got_status.is_set()
+    release.set()
+    t_hold.join(2)
+    t_read.join(2)
+    assert got_status.is_set()
+
+
+def test_set_branch_writes_fields_before_state(rescue):
+    """_set_branch обновляет action/reason/activity до записи state — под self._lock."""
+    order: list[str] = []
+
+    class TrackingBranch(webapp.rescue.Branch):
+        def __setattr__(self, name, value):
+            if name in ("action", "reason", "activity", "state", "next_retry_at", "wait_kind"):
+                order.append(name)
+            super().__setattr__(name, value)
+
+    tb = TrackingBranch("disk")
+    order.clear()
+    rescue._set_branch(tb, state="needs_action", action="token", reason="err", activity="act")
+    assert order[-1] == "state"
+    assert tb.state == "needs_action" and tb.action == "token" and tb.reason == "err" and tb.activity == "act"
+
+
+def test_relist_off_branch_does_not_wipe_listing_or_record_relist(rescue, monkeypatch):
+    """relist() на выключенной ветке не трогает БД и _relist_asked."""
+    forgot = []
+    monkeypatch.setattr(rescue, "_forget_listing", lambda name: forgot.append(name))
+    hold = threading.Event()
+    rescue._thread = threading.Thread(target=hold.wait, daemon=True)
+    rescue._thread.start()
+    try:
+        rescue.branches["disk"].state = "off"
+        ok, msg = rescue.relist("disk")
+        assert ok is False and "не скачивается" in msg
+        assert forgot == []
+        assert "disk" not in rescue._relist_asked
+    finally:
+        hold.set()
+        rescue._thread.join(2)
+
+
+def test_wake_waiting_calls_clear_dead_hosts_outside_lock(rescue, monkeypatch):
+    """_wake_waiting() освобождает self._lock перед вызовом clear_dead_hosts() (SQLite I/O)."""
+    b = rescue.branches["disk"]
+    b.state = "waiting"
+    b.thread = SimpleNamespace(is_alive=lambda: True)
+    lock_held_during_clear = []
+
+    def fake_clear(name):
+        # В другом потоке RLock нельзя взять, если его держит вызывающий поток
+        result = []
+
+        def probe():
+            acquired = rescue._lock.acquire(blocking=False)
+            if acquired:
+                rescue._lock.release()
+            result.append(not acquired)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(2)
+        lock_held_during_clear.append(result[0])
+
+    monkeypatch.setattr(webapp.rescue, "clear_dead_hosts", fake_clear)
+    assert rescue._wake_waiting() is True
+    assert lock_held_during_clear == [False]
+
+
+def test_run_awake_stops_right_after_check_token_or_check_cookies(rescue, monkeypatch):
+    """Если stop() пришёл во время check_token() или check_cookies(), _run_awake сразу выходит в stopped."""
+    rescue.skip_unlim = True
+
+    def stop_during_token(tok):
+        rescue._stop_evt.set()
+        return {"ok": True, "login": "u"}
+
+    monkeypatch.setattr(webapp.access, "check_token", stop_during_token)
+    rescue._run_awake()
+    assert rescue.state == "stopped"
+
+    # То же во время check_cookies
+    r2 = webapp.rescue.Rescue()
+    r2.skip_disk = True
+    monkeypatch.setattr(webapp.access, "check_cookies", lambda: r2._stop_evt.set() or {"ok": True})
+    r2._run_awake()
+    assert r2.state == "stopped"
+
+
+def test_late_cloud_listing_failure_retries_and_never_marks_done(rescue, monkeypatch):
+    """Падение позднего сбора списка с allow_stale=False не маскирует ошибку как 0 и не ставит done."""
+    _disk_rows("a.jpg")
+    rescue.skip_unlim = True
+
+    class LateFailDisk(Script):
+        def _wait(self, slot, on_finish_msg=""):
+            step = self.started[-1][2][0]
+            if step == "download":
+                _download_everything(webapp.paths.DB_FILE, "files")
+                return 0
+            return EXIT_PARTIAL
+
+    # Выкачивает старую очередь -> _disk_list_late падает с EXIT_PARTIAL -> 3 повтора -> needs_action, НЕ done!
+    sc = LateFailDisk(monkeypatch, rescue, {})
+    rescue._run()
+    branch = rescue.status()["branches"]["disk"]
+    assert branch["state"] == "needs_action" and branch["action"] == "send_logs"
+    assert rescue.state == "failed"
+    assert sc.steps("disk").count(("disk", "download")) == 1
+    assert sc.steps("disk").count(("disk", "scan")) == webapp.rescue.RESCUE_STUCK_ROUNDS
+
+    # То же для Безлимита: _unlim_list_late при EXIT_OUTAGE повторяет и при успехе завершает
+    r2 = webapp.rescue.Rescue()
+    r2.retry_every, r2.workers, r2.skip_disk = 0.05, 1, True
+    monkeypatch.setattr(webapp.access, "check_cookies", lambda: {"ok": True})
+    _unlim_rows("u.jpg")
+
+    class LateRetryUnlim(Script):
+        def _wait_workers(self, ids):
+            _download_everything(webapp.paths.UNLIM_DB_FILE, "unlim_files")
+            return super()._wait_workers(ids)
+
+    sc2 = LateRetryUnlim(monkeypatch, r2, {"unlim_collect": [EXIT_OUTAGE, 0]}, worker_codes=[0])
+    r2._run()
+    assert r2.branches["unlim"].state == "done"
+    assert sc2.steps("unlim_collect").count(("unlim_collect", "--collect")) == 2
+
+
+def test_run_awake_log_does_not_leak_account_login(rescue, monkeypatch):
+    """Логин аккаунта Яндекса не пишется в журнал _run_awake."""
+    monkeypatch.setattr(
+        webapp.access,
+        "check_token",
+        lambda tok: {"ok": True, "login": "secret_ivan_login", "used": 2_000_000_000},
+    )
+    rescue.skip_unlim = True
+    Script(monkeypatch, rescue, {"disk": [0, 0]})
+    rescue._run_awake()
+    assert all("secret_ivan_login" not in line for line in rescue.log)
+    assert any("Ключ работает" in line for line in rescue.log)
+

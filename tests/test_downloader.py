@@ -646,3 +646,79 @@ def test_download_all_lazy_bounded_queue(tmp_path, monkeypatch):
     assert not t.is_alive()
 
 
+def test_download_all_closes_clients_on_non_keyboard_interrupt_error(tmp_path, monkeypatch):
+    import sqlite3
+    import downloader
+
+    closed = []
+
+    class DummyClient:
+        def close(self):
+            closed.append(1)
+
+    class BoomState:
+        def assign_local_paths(self, download_dir):
+            pass
+
+        def stale_previews(self):
+            return []
+
+        def get_pending_stats(self):
+            return {"count": 1, "bytes": 10}
+
+        def part_named_paths(self):
+            return set(), set()
+
+        def get_pending(self):
+            yield {"remote_path": "disk:/a.txt", "size": 10, "md5": None, "local_path": None}
+
+        def mark_downloaded(self, remote_path, local_path):
+            raise sqlite3.OperationalError("database or disk is full")
+
+    def fake_get_client(_token):
+        cli = DummyClient()
+        with downloader._all_clients_lock:
+            downloader._all_clients.append(cli)
+        return cli
+
+    monkeypatch.setattr(downloader, "_get_thread_client", fake_get_client)
+    monkeypatch.setattr(
+        downloader,
+        "_download_one",
+        lambda job, cli, d: downloader.DownloadResult(job, "downloaded", str(tmp_path / "a.txt"), 10, None, 1),
+    )
+
+    with pytest.raises(sqlite3.OperationalError, match="disk is full"):
+        downloader.download_all("fake_token", BoomState(), str(tmp_path), workers=1)
+    assert closed == [1]
+    assert downloader._all_clients == []
+
+
+def test_token_state_logs_exceptions_at_debug_level(monkeypatch, caplog):
+    import logging
+    import downloader
+
+    class BadClient:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def check_token(self):
+            raise self._exc
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(downloader, "make_client", lambda token: BadClient(yadisk.exceptions.UnauthorizedError("401")))
+    with caplog.at_level(logging.DEBUG, logger="yadisk_backup"):
+        state, _msg = downloader.token_state("y0_test_token")
+    assert state == "invalid"
+    assert any("token_state" in r.getMessage() and r.levelno == logging.DEBUG for r in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setattr(downloader, "make_client", lambda token: BadClient(requests.exceptions.ConnectionError("net")))
+    with caplog.at_level(logging.DEBUG, logger="yadisk_backup"):
+        state, _msg = downloader.token_state("y0_test_token")
+    assert state == "unreachable"
+    assert any("token_state" in r.getMessage() and r.levelno == logging.DEBUG for r in caplog.records)
+
+

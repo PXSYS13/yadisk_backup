@@ -83,7 +83,7 @@ class ProgressMeter:
         self._samples: dict[str, deque] = {}
 
     def sample(self, name: str, checked: int, done: int, now: float | None = None) -> dict | None:
-        now = now or time.time()
+        now = time.time() if now is None else now
         with self._lock:
             q = self._samples.setdefault(name, deque())
             q.append((now, checked, done))
@@ -193,7 +193,7 @@ def source_block(name: str, db: dict, branch: dict | None, configured: bool, fol
     # сбора списка вышло бы «за 5 минут новых файлов нет»
     recent = live.get("recent")
     since = (branch or {}).get("state_since")
-    if recent and since and now:
+    if recent and since is not None and now is not None:
         span = min(float(recent.get("window_sec") or 0), now - since)
         recent = dict(recent, window_sec=round(span)) if span >= ProgressMeter.MIN_SPAN_SEC else None
     total = int(db.get("total") or 0)
@@ -267,59 +267,33 @@ def source_block(name: str, db: dict, branch: dict | None, configured: bool, fol
     }
 
 
-def build_rescue_status(rescue_st: dict, disk_db: dict, unlim_db: dict, token: dict, cookies: dict,
-                        cfg: dict, diag: dict | None = None, free_space: dict | None = None,
-                        disk_local: dict | None = None, unlim_local: dict | None = None,
-                        now: float | None = None, live: dict | None = None,
-                        disk_folders: dict | None = None, disk_selected: bool = True) -> dict:
-    """Всё, что нужно главному экрану, одним объектом: без разбора логов во фронтенде.
-
-    Чистая функция от уже собранных данных — её легко проверить тестом. live —
-    признаки жизни по источникам (см. source_live), их собирает /api/status.
-    disk_folders — сводка disk_folders_summary: сколько папок Диска скачано целиком.
-    disk_selected — Диск выбран в «Настройках» (иначе его переполнение главную не занимает).
-    """
-    now = now or time.time()
-    live = live or {}
-    branches = rescue_st.get("branches") or {}
-    running = bool(rescue_st.get("running"))
-    started = rescue_st.get("started_at")
-    window = (now - started) if (running and started) else None
-    download_dir = cfg.get("download_dir", "")
-    disk_branch = branches.get("disk") if started else None
-    unlim_branch = branches.get("unlim") if started else None
-    # Часть подключена, если доступ к ней работает — или если запуск остановился на ней и ждёт
-    # человека. Яндекс перестал принимать ключ: проверка ключа больше не проходит, но скачанное
-    # Диском никуда не делось, а кнопку «Получить новый ключ» даёт действие этой части
-    disk_on = (bool(token.get("ok") or token.get("unreachable") or token.get("overdraft"))
-               or waits_for_person(disk_branch))
-    unlim_on = bool(cookies.get("ok")) or waits_for_person(unlim_branch)
-    sources = {
-        "disk": source_block("disk", disk_db, disk_branch, disk_on, download_dir, disk_local, window,
-                             live.get("disk"), now),
-        "unlim": source_block("unlim", unlim_db, unlim_branch, unlim_on,
-                              os.path.join(download_dir, "_unlim") if download_dir else "",
-                              unlim_local, window, live.get("unlim"), now),
-    }
-    sources["disk"]["folders"] = ({"total": int(disk_folders.get("total") or 0),
-                                   "complete": int(disk_folders.get("complete") or 0)} if disk_folders else None)
-    active = [s for s in sources.values() if s["enabled"]]
-
-    # Состояние главного экрана
+def _resolve_screen_state(running: bool, started: float | None, rescue_st: dict, active: list[dict]) -> str:
+    """Общее состояние главного экрана: idle | running | waiting | needs_action | done | stopped."""
     branch_states = {s["state"] for s in active}
     if running:
         if "needs_action" in branch_states or "error" in branch_states:
-            state = "needs_action"
-        elif branch_states and branch_states <= {"waiting", "done", "off"} and "waiting" in branch_states:
-            state = "waiting"
-        else:
-            state = "running"
-    elif not started:
-        state = "idle"
-    else:
-        state = {"done": "done", "failed": "needs_action", "stopped": "stopped"}.get(rescue_st.get("state"), "idle")
+            return "needs_action"
+        if branch_states and branch_states <= {"waiting", "done", "off"} and "waiting" in branch_states:
+            return "waiting"
+        return "running"
+    if not started:
+        return "idle"
+    return {"done": "done", "failed": "needs_action", "stopped": "stopped"}.get(rescue_st.get("state"), "idle")
 
-    # Что нужно от человека
+
+def _resolve_action(
+    state: str,
+    running: bool,
+    sources: dict[str, dict],
+    branches: dict,
+    token: dict,
+    cookies: dict,
+    free_space: dict | None,
+    disk_on: bool,
+    unlim_on: bool,
+    disk_selected: bool,
+) -> tuple[str, dict | None, str]:
+    """Определяет действие от пользователя (setup/token/cookies/overdraft/free_space/folders/send_logs)."""
     action_id, action_source = None, None
     key_renewed = ""  # «… обновлён — можно продолжать», когда отклонённый доступ уже заменили
     for name in ("disk", "unlim"):
@@ -367,6 +341,159 @@ def build_rescue_status(rescue_st: dict, disk_db: dict, unlim_db: dict, token: d
                 button = "Попробовать снова"
         action = {"id": action_id, "source": action_source, "title": title, "text": text, "button": button,
                   "variant": variant}
+    return state, action, key_renewed
+
+
+def _resolve_headline(
+    state: str,
+    running: bool,
+    action: dict | None,
+    key_renewed: str,
+    sources: dict[str, dict],
+    active: list[dict],
+    totals: dict[str, int],
+    done_bytes: int,
+    download_dir: str,
+    next_retry: float | None,
+    complete: bool,
+) -> tuple[str, str]:
+    """Заголовок и подзаголовок главного экрана по состоянию и действию."""
+    if action and action["id"] == "setup":
+        return action["title"], action["text"]
+    if state == "idle":
+        what = [n for n, s in (("Диск", sources["disk"]), ("Безлимит", sources["unlim"])) if s["configured"]]
+        return "Всё готово к скачиванию", f"Скачаем {' и '.join(what) or 'ваши файлы'} в папку {download_dir}"
+    if state == "running" and active and all(s["state"] in ("checking", "listing") for s in active):
+        # Большой Диск Яндекс перечисляет долго: люди видели «минута-две» и думали, что программа зависла
+        return (
+            "Готовлюсь к скачиванию",
+            "Проверяю доступ и получаю у Яндекса список ваших файлов. Обычно это несколько минут, "
+            "а если файлов сотни тысяч — до часа. Счётчик показывает, сколько уже найдено.",
+        )
+    if state == "running":
+        return (
+            "Скачиваем ваши файлы",
+            "Ничего делать не нужно: программа сама скачивает файлы и повторяет те, что Яндекс "
+            "пока не отдаёт. Только не закрывайте окно программы.",
+        )
+    if state == "waiting" and "crash" in {s.get("wait_kind") for s in active}:
+        return (
+            "Скачивание прервалось — пробую ещё раз",
+            f"Программа запустит скачивание снова в {hhmm(next_retry)}. Уже скачанное сохранено. "
+            "Если это повторится, она попросит прислать отчёт для поддержки.",
+        )
+    if state == "waiting" and {s.get("wait_kind") for s in active if s["state"] == "waiting"} == {"outage"}:
+        return (
+            "Яндекс сейчас не отвечает",
+            f"Программа попробует снова в {hhmm(next_retry)}. Уже скачанное сохранено — "
+            "оставьте программу открытой.",
+        )
+    if state == "waiting":
+        previews = (f" Для {files_text(totals['preview_only'])} уже сохранены превью — уменьшенные копии."
+                    if totals["preview_only"] else "")
+        return (
+            "Всё, что Яндекс отдаёт сейчас, уже скачано",
+            f"Ждут Яндекса: {files_text(totals['deferred'])}. Следующая попытка в {hhmm(next_retry)}."
+            f"{previews} Оставьте программу открытой.",
+        )
+    if state == "needs_action" and action and running:
+        # Действие — в баннере над карточкой; здесь — что продолжает качаться
+        return (
+            "Скачиваем ваши файлы",
+            "Часть файлов ждёт вашего действия — оно описано выше. Остальное продолжает качаться.",
+        )
+    if state == "needs_action" and action:
+        return action["title"], action["text"]
+    if state == "done":
+        if complete:
+            return (
+                "Готово! Все ваши файлы сохранены",
+                f"{files_text(totals['done'])}, {ru_bytes(done_bytes)} — в папке {download_dir}",
+            )
+        return (
+            "Скачано почти всё",
+            f"Сохранено {files_text(totals['done'])}. Не скачались: {files_text(totals['failed'])}"
+            + (f", ждут Яндекса: {files_text(totals['deferred'])}" if totals["deferred"] else ""),
+        )
+    if state == "stopped" and key_renewed:
+        return (
+            key_renewed,
+            "Нажмите «Продолжить»: программа докачает остальное с того же места. Уже скачанное сохранено.",
+        )
+    if state == "stopped":
+        return (
+            "Скачивание на паузе",
+            "Уже скачанное сохранено. «Продолжить» докачает остальное без повторов.",
+        )
+    return "Скачиваем ваши файлы", ""
+
+
+def _build_summary(
+    active: list[dict],
+    sources: dict[str, dict],
+    totals: dict[str, int],
+    done_bytes: int,
+    complete: bool,
+    token: dict,
+) -> dict:
+    """Сводка счётчиков для /api/status.rescue.summary."""
+    return {
+        "complete": complete,
+        "selected_files": totals["selected"],
+        "left_files": totals["pending"] + totals["in_progress"],
+        "selected_bytes": sum(s["bytes"]["selected"] or s["bytes"]["total"] for s in active),
+        "downloaded_files": totals["done"],
+        "downloaded_bytes": done_bytes,
+        "deferred_files": totals["deferred"],
+        "failed_files": totals["failed"],
+        "preview_only_files": totals["preview_only"],
+        "skipped_sources": [n for n, s in sources.items() if not s["configured"]],
+        "photo_unlim_bytes": int((token.get("account") or {}).get("photo_unlim") or 0),
+    }
+
+
+def build_rescue_status(rescue_st: dict, disk_db: dict, unlim_db: dict, token: dict, cookies: dict,
+                        cfg: dict, diag: dict | None = None, free_space: dict | None = None,
+                        disk_local: dict | None = None, unlim_local: dict | None = None,
+                        now: float | None = None, live: dict | None = None,
+                        disk_folders: dict | None = None, disk_selected: bool = True) -> dict:
+    """Всё, что нужно главному экрану, одним объектом: без разбора логов во фронтенде.
+
+    Чистая функция от уже собранных данных — её легко проверить тестом. live —
+    признаки жизни по источникам (см. source_live), их собирает /api/status.
+    disk_folders — сводка disk_folders_summary: сколько папок Диска скачано целиком.
+    disk_selected — Диск выбран в «Настройках» (иначе его переполнение главную не занимает).
+    """
+    now = time.time() if now is None else now
+    live = live or {}
+    branches = rescue_st.get("branches") or {}
+    running = bool(rescue_st.get("running"))
+    started = rescue_st.get("started_at")
+    window = (now - started) if (running and started) else None
+    download_dir = cfg.get("download_dir", "")
+    disk_branch = branches.get("disk") if started else None
+    unlim_branch = branches.get("unlim") if started else None
+    # Часть подключена, если доступ к ней работает — или если запуск остановился на ней и ждёт
+    # человека. Яндекс перестал принимать ключ: проверка ключа больше не проходит, но скачанное
+    # Диском никуда не делось, а кнопку «Получить новый ключ» даёт действие этой части
+    disk_on = (bool(token.get("ok") or token.get("unreachable") or token.get("overdraft"))
+               or waits_for_person(disk_branch))
+    unlim_on = bool(cookies.get("ok")) or waits_for_person(unlim_branch)
+    sources = {
+        "disk": source_block("disk", disk_db, disk_branch, disk_on, download_dir, disk_local, window,
+                             live.get("disk"), now),
+        "unlim": source_block("unlim", unlim_db, unlim_branch, unlim_on,
+                              os.path.join(download_dir, "_unlim") if download_dir else "",
+                              unlim_local, window, live.get("unlim"), now),
+    }
+    sources["disk"]["folders"] = ({"total": int(disk_folders.get("total") or 0),
+                                   "complete": int(disk_folders.get("complete") or 0)} if disk_folders else None)
+    active = [s for s in sources.values() if s["enabled"]]
+
+    state = _resolve_screen_state(running, started, rescue_st, active)
+    state, action, key_renewed = _resolve_action(
+        state, running, sources, branches, token, cookies, free_space, disk_on, unlim_on, disk_selected,
+    )
 
     # Спокойное пояснение
     notice = None
@@ -382,58 +509,9 @@ def build_rescue_status(rescue_st: dict, disk_db: dict, unlim_db: dict, token: d
     next_retry = rescue_st.get("next_retry_at")
     complete = bool(active) and not (totals["pending"] or totals["in_progress"]
                                      or totals["deferred"] or totals["failed"])
-
-    if action and action_id == "setup":
-        headline, subline = action["title"], action["text"]
-    elif state == "idle":
-        what = [n for n, s in (("Диск", sources["disk"]), ("Безлимит", sources["unlim"])) if s["configured"]]
-        headline = "Всё готово к скачиванию"
-        subline = f"Скачаем {' и '.join(what) or 'ваши файлы'} в папку {download_dir}"
-    elif state == "running" and active and all(s["state"] in ("checking", "listing") for s in active):
-        headline = "Готовлюсь к скачиванию"
-        # Большой Диск Яндекс перечисляет долго: люди видели «минута-две» и думали, что программа зависла
-        subline = ("Проверяю доступ и получаю у Яндекса список ваших файлов. Обычно это несколько минут, "
-                   "а если файлов сотни тысяч — до часа. Счётчик показывает, сколько уже найдено.")
-    elif state == "running":
-        headline = "Скачиваем ваши файлы"
-        subline = ("Ничего делать не нужно: программа сама скачивает файлы и повторяет те, что Яндекс "
-                   "пока не отдаёт. Только не закрывайте окно программы.")
-    elif state == "waiting" and "crash" in {s.get("wait_kind") for s in active}:
-        headline = "Скачивание прервалось — пробую ещё раз"
-        subline = (f"Программа запустит скачивание снова в {hhmm(next_retry)}. Уже скачанное сохранено. "
-                   "Если это повторится, она попросит прислать отчёт для поддержки.")
-    elif state == "waiting" and {s.get("wait_kind") for s in active if s["state"] == "waiting"} == {"outage"}:
-        headline = "Яндекс сейчас не отвечает"
-        subline = (f"Программа попробует снова в {hhmm(next_retry)}. Уже скачанное сохранено — "
-                   "оставьте программу открытой.")
-    elif state == "waiting":
-        headline = "Всё, что Яндекс отдаёт сейчас, уже скачано"
-        previews = (f" Для {files_text(totals['preview_only'])} уже сохранены превью — уменьшенные копии."
-                    if totals["preview_only"] else "")
-        subline = (f"Ждут Яндекса: {files_text(totals['deferred'])}. Следующая попытка в {hhmm(next_retry)}."
-                   f"{previews} Оставьте программу открытой.")
-    elif state == "needs_action" and action and running:
-        # Действие — в баннере над карточкой; здесь — что продолжает качаться
-        headline = "Скачиваем ваши файлы"
-        subline = "Часть файлов ждёт вашего действия — оно описано выше. Остальное продолжает качаться."
-    elif state == "needs_action" and action:
-        headline, subline = action["title"], action["text"]
-    elif state == "done":
-        if complete:
-            headline = "Готово! Все ваши файлы сохранены"
-            subline = f"{files_text(totals['done'])}, {ru_bytes(done_bytes)} — в папке {download_dir}"
-        else:
-            headline = "Скачано почти всё"
-            subline = (f"Сохранено {files_text(totals['done'])}. Не скачались: {files_text(totals['failed'])}"
-                       + (f", ждут Яндекса: {files_text(totals['deferred'])}" if totals["deferred"] else ""))
-    elif state == "stopped" and key_renewed:
-        headline = key_renewed
-        subline = "Нажмите «Продолжить»: программа докачает остальное с того же места. Уже скачанное сохранено."
-    elif state == "stopped":
-        headline = "Скачивание на паузе"
-        subline = "Уже скачанное сохранено. «Продолжить» докачает остальное без повторов."
-    else:
-        headline, subline = "Скачиваем ваши файлы", ""
+    headline, subline = _resolve_headline(
+        state, running, action, key_renewed, sources, active, totals, done_bytes, download_dir, next_retry, complete,
+    )
 
     windows = [s["recent"] for s in active if s.get("recent")]
     recent = ({"window_sec": max(w["window_sec"] for w in windows),
@@ -467,17 +545,5 @@ def build_rescue_status(rescue_st: dict, disk_db: dict, unlim_db: dict, token: d
         "events": list(reversed(rescue_st.get("events") or []))[:12],
         "last_activity_at": max((s.get("last_activity_at") or 0 for s in active), default=0) or None,
         "recent": recent,
-        "summary": {
-            "complete": complete,
-            "selected_files": totals["selected"],
-            "left_files": totals["pending"] + totals["in_progress"],
-            "selected_bytes": sum(s["bytes"]["selected"] or s["bytes"]["total"] for s in active),
-            "downloaded_files": totals["done"],
-            "downloaded_bytes": done_bytes,
-            "deferred_files": totals["deferred"],
-            "failed_files": totals["failed"],
-            "preview_only_files": totals["preview_only"],
-            "skipped_sources": [n for n, s in sources.items() if not s["configured"]],
-            "photo_unlim_bytes": int((token.get("account") or {}).get("photo_unlim") or 0),
-        },
+        "summary": _build_summary(active, sources, totals, done_bytes, complete, token),
     }

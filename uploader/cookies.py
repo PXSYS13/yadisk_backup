@@ -596,5 +596,6 @@ def api_call(
             last_exc = e
         if att + 1 < retries:
             _sleep_interruptible(2**att, stop_event)
-    assert last_exc is not None
+    if last_exc is None:
+        raise RuntimeError(f"{method}: запрос завершился без результата после {retries} попыток")
     raise last_exc

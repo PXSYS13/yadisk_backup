@@ -31,11 +31,12 @@ webapp/               сервер интерфейса по разделам:
   upload_unlim.py     /api/upload/* — загрузка локальных фото и видео в Безлимит (/photounlim)
   people.py           /api/people/* — локальный поиск лиц, учёт взросления детей и раскладка с откатом
   tasks.py            фоновые процессы (CLI-скрипты) по слотам и их журналы
+  year_summary.py     /api/year_summary — обезличенные новогодние итоги года архива
   queue_db.py         счётчики и выбор «что качать» в state.db и unlim_state.db
   access.py, links.py, folders.py, logs.py, …  остальные разделы (список — в webapp/__init__.py)
 webui_assets/
   app.html            каркас интерфейса
-  static/             app.css и js/: core.js, components.js, screens/*.js (без сборки)
+  static/             app.css («Обсидиан и Фарфор») и js/: core.js, festive_gl.js, festive.js, year_summary.js, ny_game.js, screens/*.js (без сборки)
 
 uploader/             движок загрузки локальных фото и видео в Безлимит (общие cookies.json)
 sorter/               локальный движок сортировки фото и видео по людям:

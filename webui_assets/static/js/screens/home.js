@@ -21,29 +21,36 @@
     return r.state === 'running' && act.length > 0 && act.every((x) => x.state === 'checking' || x.state === 'listing');
   }
 
+  function summaryAction() {
+    if (!App.festive || !App.festive.season || !App.festive.season()) return '';
+    if (App.festive.mode && App.festive.mode() === 'plain') return '';
+    return `<button type="button" class="btn-festive-gold" data-action="year-summary-open">${icon('award')}Итоги года</button>`;
+  }
+
   function heroActions(r, s) {
     const failed = (r.summary || {}).failed_files || 0;
     // Настройка нужна и после прошлого запуска (ключ и доступ удалили) — тогда состояние
     // «готово» или «нужно действие», и без этой кнопки карточка оставалась без кнопок
-    if (isSetup(r)) return `<button class="primary big" data-action="go-setup">Начать настройку${icon('arrow')}</button>`;
+    if (isSetup(r)) return `<button type="button" class="primary big" data-action="go-setup">Начать настройку${icon('arrow')}</button>`;
+    const ys = summaryAction();
     switch (r.state) {
       case 'idle':
-        return `<button class="primary big" data-action="rescue-start">${icon('download')}Сохранить мои файлы</button>`;
+        return `<button type="button" class="primary big" data-action="rescue-start">${icon('download')}Сохранить мои файлы</button>${ys}`;
       case 'running':
-        return `<button data-action="rescue-stop">${icon('stop')}Остановить</button>`;
+        return `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>${ys}`;
       case 'waiting':
-        return `<button class="primary big" data-action="retry-now">${icon('refresh')}Попробовать сейчас</button>` +
-          `<button data-action="rescue-stop">${icon('stop')}Остановить</button>`;
+        return `<button type="button" class="primary big" data-action="retry-now">${icon('refresh')}Попробовать сейчас</button>` +
+          `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>${ys}`;
       case 'needs_action':
-        return r.running ? `<button data-action="rescue-stop">${icon('stop')}Остановить</button>` : App.actionButtons(r.action, s, true);
+        return r.running ? `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>` : App.actionButtons(r.action, s, true);
       case 'done':
-        return `<button class="primary big" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>` +
-          (failed ? `<button data-action="retry-failed" data-source="all">${icon('refresh')}Повторить для ${fmt.filesOf(failed)}</button>` : '') +
-          `<button data-action="relist" data-source="all">${icon('download')}Проверить новые файлы</button>`;
+        return `<button type="button" class="primary big" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>` +
+          (failed ? `<button type="button" data-action="retry-failed" data-source="all">${icon('refresh')}Повторить для ${fmt.filesOf(failed)}</button>` : '') +
+          `<button type="button" data-action="relist" data-source="all">${icon('download')}Проверить новые файлы</button>${ys}`;
       case 'stopped':
-        return `<button class="primary big" data-action="rescue-start">${icon('play')}Продолжить</button>`;
+        return `<button type="button" class="primary big" data-action="rescue-start">${icon('play')}Продолжить</button>${ys}`;
       default:
-        return '';
+        return ys;
     }
   }
 
@@ -71,6 +78,15 @@
   // «Программа работает · последнее действие 3 сек назад»
   function heartbeat(r, offline) {
     if (offline || !r.running || !(r.state === 'running' || r.state === 'needs_action')) return '';
+    if (App.heartbeatHtml) {
+      return App.heartbeatHtml({
+        running: true,
+        lastActivityAt: r.last_activity_at,
+        now: nowOf(r),
+        staleSec: STALE_SEC,
+        allowStale: !preparing(r),
+      });
+    }
     const last = r.last_activity_at;
     if (!last) return `<span class="heartbeat">${icon('activity')}Запускаю…</span>`;
     const ago = nowOf(r) - last;
@@ -209,8 +225,10 @@
     byId('home-donate').classList.add('hidden');
   }
 
-  App.action('donate-open', (el) => {
-    window.open(el.href, '_blank', 'noopener');
+  App.action('donate-open', (el, ev) => {
+    if (ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.button === 1)) return;
+    const href = App.safeHref ? App.safeHref(el.href, 'https://dalink.to/davronsvv') : el.href;
+    window.open(href, '_blank', 'noopener');
     closeDonate(el.dataset.key, false, el.dataset.kind);
   });
   App.action('donate-later', (el) => closeDonate(el.dataset.key, false, el.dataset.kind));
@@ -252,8 +270,8 @@
         <div class="mt" id="home-space"></div>
         <div class="mt" id="home-safety"></div>
         <div class="mt" id="home-notice"></div>
-        <div class="mt" id="home-donate"></div>
         <div class="grid-2 mt" id="home-sources"></div>
+        <div class="mt" id="home-donate"></div>
         <div class="home-grid mt" id="home-grid">
           <div id="home-feed"></div>
           <div class="stack"><div id="home-where"></div><div id="home-recent"></div></div>

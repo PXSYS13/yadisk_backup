@@ -25,6 +25,7 @@ from sorter.utils import (
     to_long_path,
     validate_dir_safe,
 )
+from utils import replace_with_retry
 
 log = logging.getLogger("photo_sorter.organizer.rollback")
 
@@ -84,7 +85,7 @@ def _restore_moved_file(
     src_dir_st = os.stat(to_long_path(src_parent))
     if dst_dir_st.st_dev == src_dir_st.st_dev:
         try:
-            os.replace(dst_lp, src_lp)
+            replace_with_retry(dst_lp, src_lp)
             return
         except OSError as exc:
             winerr = getattr(exc, "winerror", None)
@@ -117,7 +118,7 @@ def _restore_moved_file(
         written_sha = compute_sha256(part_path, stop_event=stop_event)
         if written_sha != expected_sha256:
             raise OSError("Контрольная сумма SHA-256 временного файла не совпала при возврате")
-        os.replace(part_lp, src_lp)
+        replace_with_retry(part_lp, src_lp)
     except BaseException:
         if fd >= 0:
             try:
@@ -126,7 +127,22 @@ def _restore_moved_file(
                 pass
         _remove_part_quietly(part_path)
         raise
-    os.unlink(dst_lp)
+    try:
+        os.unlink(dst_lp)
+    except FileNotFoundError:
+        return
+    except BaseException:
+        if os.path.lexists(dst_lp):
+            try:
+                os.unlink(src_lp)
+            except OSError as cleanup_exc:
+                log.warning(
+                    "Не удалось удалить восстановленную копию %s после сбоя удаления %s: %s",
+                    src_path,
+                    dst_path,
+                    cleanup_exc,
+                )
+        raise
 
 
 def _collect_parent_dirs(dst_path: str, target_dir: str, out_dirs: dict[str, str]) -> None:

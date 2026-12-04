@@ -16,15 +16,19 @@ import time
 from collections import deque
 from pathlib import Path
 
-from state import DEFERRED_MARKER
-from utils import TELEGRAM_CHANNEL, ensure_utf8_stdio, human_bytes, sqlite_ro_uri
-from utils import human_duration_ru as human_duration
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
+
+from state import DEFERRED_MARKER  # noqa: E402
+from utils import TELEGRAM_CHANNEL, ensure_utf8_stdio, human_bytes, sqlite_ro_uri  # noqa: E402
+from utils import human_duration_ru as human_duration  # noqa: E402
 
 REFRESH_SEC = 2.0
 HISTORY_LEN = 30   # храним последние N измерений для скорости / ETA
 RECENT_LIMIT = 6   # сколько последних файлов показывать
 
-DB_FILE = Path(__file__).resolve().parent / "state.db"
+DB_FILE = Path(__file__).resolve().parent.parent / "state.db"
 
 
 def clear_screen() -> None:
@@ -78,8 +82,9 @@ def fetch_state() -> dict | None:
                 "SELECT COUNT(*) AS n, COUNT(DISTINCT storage_host) AS h FROM files "
                 "WHERE status='pending' AND error LIKE ?", (DEFERRED_MARKER + "%",)).fetchone()
             stats["deferred"], stats["deferred_hosts"] = row["n"], row["h"]
-        except sqlite3.OperationalError:  # база версии до 1.2: колонки storage_host нет
-            pass
+        except sqlite3.OperationalError as e:  # база версии до 1.2: колонки storage_host нет
+            if "no such column" not in str(e).lower():
+                raise
 
         # Последние скачанные
         recent = list(
@@ -112,7 +117,7 @@ def main() -> int:
     ensure_utf8_stdio()  # кириллица в Windows-консоли
 
     history: deque[tuple[float, int, int]] = deque(maxlen=HISTORY_LEN)
-    started_at = time.time()
+    started_at = time.monotonic()
 
     try:
         print("Жду появления state.db...")
@@ -121,7 +126,7 @@ def main() -> int:
 
         while True:
             data = fetch_state()
-            now = time.time()
+            now = time.monotonic()
 
             clear_screen()
             print("=" * 70)

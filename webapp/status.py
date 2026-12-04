@@ -10,14 +10,15 @@ import time
 
 from fastapi import APIRouter
 
-from utils import APP_VERSION, DONATION_URL, LINKS_DIRNAME, TELEGRAM_CHANNEL, TELEGRAM_HANDLE, YOUTUBE_VIDEO_URL
+import utils
+from utils import DONATION_URL, LINKS_DIRNAME, TELEGRAM_CHANNEL, TELEGRAM_HANDLE, YOUTUBE_VIDEO_URL
 from webapp import access, config, diagnostics, paths, selfupdate, updates
+from webapp import rescue as rescue_mod
 from webapp.demo import DEMO_STATES, demo_on, demo_rescue
 from webapp.folders import disk_folders_summary
 from webapp.links import demo_links, links_status
 from webapp.local_disk import free_space, local_size
 from webapp.queue_db import disk_db_stats, unlim_db_stats
-from webapp.rescue import rescue
 from webapp.rescue_view import build_rescue_status, db_checked_done, progress_meter, source_live
 from webapp.tasks import tm
 
@@ -38,7 +39,7 @@ def api_status(demo: str | None = None):
     cookies = access.check_cookies()
     disk_db = disk_db_stats()
     unlim_db = unlim_db_stats()
-    pipe_st = rescue.status()
+    pipe_st = rescue_mod.rescue.status()
     free = free_space(cfg["download_dir"])
     demo_data = demo_rescue(demo, cfg) if demo in DEMO_STATES and demo_on(demo) else None
     if demo_data:
@@ -46,8 +47,16 @@ def api_status(demo: str | None = None):
         disk_db, unlim_db = demo_data["disk_db"], demo_data["unlim_db"]
         free = demo_data["free_space"]
     diag = diagnostics.diagnose_tasks()
-    disk_local = local_size(cfg["download_dir"])
-    unlim_local = local_size(os.path.join(cfg["download_dir"], "_unlim"))
+    unlim_local = local_size(os.path.join(cfg["download_dir"], "_unlim"), sync=False)
+    disk_local_base = local_size(cfg["download_dir"], exclude_names=("_unlim",), sync=False)
+    if "skipped" in disk_local_base:
+        disk_local = disk_local_base
+    else:
+        disk_local = {
+            "files": int(disk_local_base.get("files", 0)) + int(unlim_local.get("files", 0)),
+            "bytes": int(disk_local_base.get("bytes", 0)) + int(unlim_local.get("bytes", 0)),
+            "partial": bool(disk_local_base.get("partial") or unlim_local.get("partial")),
+        }
     tasks = tm.status()
     live = None
     folders = None
@@ -60,7 +69,7 @@ def api_status(demo: str | None = None):
             live[name] = source_live(name, tasks, (branches.get(name) or {}).get("state"), rate)
         folders = disk_folders_summary(paths.DB_FILE) if disk_db.get("total") else None
     return {
-        "app_version": APP_VERSION,
+        "app_version": utils.APP_VERSION,
         "donation_url": DONATION_URL,
         "telegram_url": TELEGRAM_CHANNEL,
         "telegram_handle": TELEGRAM_HANDLE,

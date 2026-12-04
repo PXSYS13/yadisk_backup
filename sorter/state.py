@@ -109,6 +109,9 @@ CREATE TABLE IF NOT EXISTS faces (
 CREATE INDEX IF NOT EXISTS idx_faces_media ON faces(media_id);
 CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
+CREATE INDEX IF NOT EXISTS idx_faces_person_quality ON faces(
+    person_id, is_rejected, quality_score DESC, det_score DESC, id ASC
+);
 
 CREATE TABLE IF NOT EXISTS person_prototypes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,7 +193,11 @@ class SorterState:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
-        self._init_schema()
+        try:
+            self._init_schema()
+        except BaseException:
+            self.close()
+            raise
 
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -200,11 +207,15 @@ class SorterState:
                 isolation_level=None,
                 check_same_thread=False,
             )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=15000")
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA busy_timeout=15000")
+            except BaseException:
+                conn.close()
+                raise
             self._conn = conn
             if not IS_WINDOWS:
                 for suffix in ("", "-wal", "-shm"):
@@ -224,6 +235,10 @@ class SorterState:
                     "SELECT value FROM meta WHERE key = 'schema_version'"
                 ).fetchone()
                 if row is not None and str(row["value"]) == str(SCHEMA_VERSION):
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_faces_person_quality ON faces("
+                        "person_id, is_rejected, quality_score DESC, det_score DESC, id ASC)"
+                    )
                     return
             except sqlite3.OperationalError:
                 pass
@@ -297,11 +312,13 @@ class SorterState:
                 (p_key,),
             ).fetchone()
             if existing is not None:
-                unchanged = (
-                    int(existing["size"]) == int(size)
-                    and int(existing["mtime_ns"]) == int(mtime_ns)
-                    and (not partial_hash or existing["partial_hash"] == partial_hash)
+                media_id = int(existing["id"])
+                stat_changed = (
+                    int(existing["size"]) != int(size)
+                    or int(existing["mtime_ns"]) != int(mtime_ns)
                 )
+                hash_changed = bool(partial_hash) and existing["partial_hash"] != partial_hash
+                unchanged = not stat_changed and not hash_changed
                 if unchanged and existing["scan_status"] == "scanned":
                     # Обновим только метаданные пути/даты, не сбрасывая найденные лица
                     with sqlite_tx(conn):
@@ -318,15 +335,42 @@ class SorterState:
                                 date_source,
                                 date_source,
                                 now,
-                                int(existing["id"]),
+                                media_id,
                             ),
                         )
-                    return int(existing["id"]), False
+                    return media_id, False
 
+                content_changed = stat_changed or (
+                    bool(partial_hash)
+                    and bool(existing["partial_hash"])
+                    and existing["partial_hash"] != partial_hash
+                )
                 with sqlite_tx(conn):
+                    if content_changed:
+                        old_face_ids = [
+                            int(r["id"])
+                            for r in conn.execute(
+                                "SELECT id FROM faces WHERE media_id = ?", (media_id,)
+                            ).fetchall()
+                        ]
+                        if old_face_ids:
+                            placeholders = ",".join("?" for _ in old_face_ids)
+                            conn.execute(
+                                f"DELETE FROM face_constraints WHERE entity_type = 'face' "
+                                f"AND (entity_a IN ({placeholders}) OR entity_b IN ({placeholders}))",
+                                old_face_ids + old_face_ids,
+                            )
+                            conn.execute(
+                                f"UPDATE persons SET cover_face_id = NULL "
+                                f"WHERE cover_face_id IN ({placeholders})",
+                                old_face_ids,
+                            )
+                        conn.execute("DELETE FROM faces WHERE media_id = ?", (media_id,))
+                    sha_clause = "sha256 = '', " if content_changed else ""
                     conn.execute(
                         "UPDATE media_files SET local_path = ?, rel_path = ?, source_root = ?, "
-                        "media_kind = ?, size = ?, mtime_ns = ?, partial_hash = ?, shot_ts = ?, "
+                        f"media_kind = ?, size = ?, mtime_ns = ?, partial_hash = ?, {sha_clause}"
+                        "shot_ts = ?, "
                         "date_source = ?, width = COALESCE(?, width), height = COALESCE(?, height), "
                         "duration_sec = COALESCE(?, duration_sec), "
                         "thumb_rel_path = CASE WHEN ? != '' THEN ? ELSE thumb_rel_path END, "
@@ -349,10 +393,10 @@ class SorterState:
                             scan_status,
                             error,
                             now,
-                            int(existing["id"]),
+                            media_id,
                         ),
                     )
-                return int(existing["id"]), True
+                return media_id, True
 
             with sqlite_tx(conn):
                 cur = conn.execute(
@@ -678,6 +722,48 @@ class SorterState:
             ).fetchone()
             return _row_to_dict(row)
 
+    @staticmethod
+    def _format_person_stats_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        if d.get("cover_face_id") is None:
+            d["cover_face_id"] = d.get("best_face_id")
+        d["min_year"] = (
+            int(time.gmtime(d["min_shot_ts"]).tm_year)
+            if d.get("min_shot_ts") is not None
+            else None
+        )
+        d["max_year"] = (
+            int(time.gmtime(d["max_shot_ts"]).tm_year)
+            if d.get("max_shot_ts") is not None
+            else None
+        )
+        return d
+
+    def get_person_with_stats(self, person_id: int) -> dict[str, Any] | None:
+        """Возвращает профиль одного человека со счётчиками лиц/медиа, диапазоном годов и best_face_id."""
+        sql = """
+        SELECT
+            p.*,
+            COUNT(CASE WHEN f.is_rejected = 0 THEN f.id END) AS face_count,
+            COUNT(DISTINCT CASE WHEN f.is_rejected = 0 THEN f.media_id END) AS media_count,
+            MIN(CASE WHEN f.is_rejected = 0 THEN m.shot_ts END) AS min_shot_ts,
+            MAX(CASE WHEN f.is_rejected = 0 THEN m.shot_ts END) AS max_shot_ts,
+            (
+                SELECT f2.id FROM faces f2
+                WHERE f2.person_id = p.id AND f2.is_rejected = 0
+                ORDER BY f2.quality_score DESC, f2.det_score DESC, f2.id ASC
+                LIMIT 1
+            ) AS best_face_id
+        FROM persons p
+        LEFT JOIN faces f ON f.person_id = p.id
+        LEFT JOIN media_files m ON m.id = f.media_id
+        WHERE p.id = ?
+        GROUP BY p.id
+        """
+        with self._lock:
+            row = self._get_conn().execute(sql, (int(person_id),)).fetchone()
+            return self._format_person_stats_row(row) if row is not None else None
+
     def list_persons(self, *, include_ignored: bool = True) -> list[dict[str, Any]]:
         """Список людей со счётчиками лиц/медиа, диапазоном годов и лучшим cover_face_id."""
         where = "" if include_ignored else "WHERE p.is_ignored = 0"
@@ -703,23 +789,7 @@ class SorterState:
         """
         with self._lock:
             rows = self._get_conn().execute(sql).fetchall()
-            result: list[dict[str, Any]] = []
-            for r in rows:
-                d = dict(r)
-                if d.get("cover_face_id") is None:
-                    d["cover_face_id"] = d.get("best_face_id")
-                d["min_year"] = (
-                    int(time.gmtime(d["min_shot_ts"]).tm_year)
-                    if d.get("min_shot_ts") is not None
-                    else None
-                )
-                d["max_year"] = (
-                    int(time.gmtime(d["max_shot_ts"]).tm_year)
-                    if d.get("max_shot_ts") is not None
-                    else None
-                )
-                result.append(d)
-            return result
+            return [self._format_person_stats_row(r) for r in rows]
 
     def update_person(
         self,
@@ -779,7 +849,14 @@ class SorterState:
                 )
                 conn.execute("DELETE FROM persons WHERE id = ?", (pid,))
 
-    def merge_persons(self, target_person_id: int, source_person_id: int) -> dict[str, Any]:
+    def merge_persons(
+        self,
+        target_person_id: int,
+        source_person_id: int,
+        *,
+        merged_name: Any = _UNSET,
+        merged_birth_year: Any = _UNSET,
+    ) -> dict[str, Any]:
         """Объединяет source_person_id в target_person_id и возвращает снимок для отката Undo."""
         tid, sid = int(target_person_id), int(source_person_id)
         if tid == sid:
@@ -839,12 +916,19 @@ class SorterState:
                     "AND (entity_a = ? OR entity_b = ?)",
                     (sid, sid),
                 )
-                new_birth = (
-                    target["birth_year"]
-                    if target["birth_year"] is not None
-                    else source["birth_year"]
-                )
-                new_name = target["name"] or source["name"]
+                if merged_birth_year is not _UNSET:
+                    new_birth = int(merged_birth_year) if merged_birth_year is not None else None
+                else:
+                    new_birth = (
+                        target["birth_year"]
+                        if target["birth_year"] is not None
+                        else source["birth_year"]
+                    )
+                if merged_name is not _UNSET and merged_name is not None:
+                    clean_merged = str(merged_name).strip()
+                    new_name = clean_merged if clean_merged else (target["name"] or source["name"])
+                else:
+                    new_name = target["name"] or source["name"]
                 new_named = 1 if (target["is_named"] or source["is_named"] or new_name) else 0
                 conn.execute(
                     "UPDATE persons SET name = ?, birth_year = ?, is_named = ?, updated_at = ? "

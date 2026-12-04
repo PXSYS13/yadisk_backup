@@ -9,11 +9,9 @@ from sorter.clustering.prototypes import (
     assign_unassigned_faces,
     rebuild_person_prototypes,
 )
-from sorter.state import SorterState
+from sorter.state import _UNSET, SorterState
 
 log = logging.getLogger("photo_sorter.clustering.studio")
-
-_UNSET: Any = object()
 
 
 def _persons_have_cannot_link(
@@ -81,7 +79,8 @@ def rename_person_action(
             kwargs["birth_year"] = by
 
     updated = state.update_person(pid, **kwargs)
-    assert updated is not None
+    if updated is None:
+        raise RuntimeError(f"Не удалось обновить профиль #{pid}")
 
     snapshot = {
         "person_id": pid,
@@ -110,11 +109,29 @@ def merge_persons_action(
     source_person_id: int,
     *,
     force: bool = False,
+    merged_name: Any = _UNSET,
+    merged_birth_year: Any = _UNSET,
 ) -> dict[str, Any]:
     """Объединяет source_person_id в target_person_id, перестраивает прототипы и доназначает лица."""
     tid, sid = int(target_person_id), int(source_person_id)
     if tid == sid:
         raise ValueError("Нельзя объединить профиль с самим собой")
+
+    validated_birth_year: Any = _UNSET
+    if merged_birth_year is not _UNSET:
+        if merged_birth_year is None:
+            validated_birth_year = None
+        else:
+            by = int(merged_birth_year)
+            if by < 1850 or by > 2100:
+                raise ValueError(f"Некорректный год рождения: {by}")
+            validated_birth_year = by
+
+    validated_name: Any = _UNSET
+    if merged_name is not _UNSET and merged_name is not None:
+        clean_merged = str(merged_name).strip()
+        if clean_merged:
+            validated_name = clean_merged
 
     target = state.get_person(tid)
     source = state.get_person(sid)
@@ -143,7 +160,12 @@ def merge_persons_action(
         if f.get("person_id") is None
     }
 
-    merge_snap = state.merge_persons(tid, sid)
+    merge_kwargs: dict[str, Any] = {}
+    if validated_name is not _UNSET:
+        merge_kwargs["merged_name"] = validated_name
+    if validated_birth_year is not _UNSET:
+        merge_kwargs["merged_birth_year"] = validated_birth_year
+    merge_snap = state.merge_persons(tid, sid, **merge_kwargs)
     rebuild_person_prototypes(state, tid)
     reassigned_count = assign_unassigned_faces(state)
 
@@ -163,7 +185,8 @@ def merge_persons_action(
         "auto_assigned_faces": auto_assigned_faces,
     }
 
-    t_label = str(target.get("name") or f"Человек #{tid}")
+    merged_person = state.get_person(tid)
+    t_label = str((merged_person or target).get("name") or f"Человек #{tid}")
     s_label = str(source.get("name") or f"Человек #{sid}")
     history_id = state.push_history(
         "merge", f"Объединение «{s_label}» в «{t_label}»", snapshot
@@ -171,7 +194,7 @@ def merge_persons_action(
     return {
         "action": "merge",
         "history_id": history_id,
-        "person": state.get_person(tid),
+        "person": merged_person,
         "merged_faces": len(merge_snap["moved_faces"]),
         "reassigned_faces": reassigned_count,
     }

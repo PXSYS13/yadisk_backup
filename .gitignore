@@ -36,6 +36,7 @@ update_backup/
 CLAUDE.md
 AGENTS.md
 .claude/
+docs/superpowers/
 .cursor*
 PLAN*.md
 NOTES*

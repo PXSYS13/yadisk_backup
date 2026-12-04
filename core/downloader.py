@@ -28,6 +28,8 @@ import yadisk
 from urllib.parse import urlsplit
 from tqdm import tqdm
 
+import fs_helpers
+
 from disk_api import (  # noqa: F401 — реэкспорт для обратной совместимости
     BROWSE_CAP,
     BROWSE_TIMEOUT,
@@ -817,15 +819,19 @@ def restore_folder_dates(state: State, download_dir: str) -> int:
         return 0
 
 
-def _free_beside(local_path: str, remote_path: str) -> str:
+def _free_beside(
+    local_path: str,
+    remote_path: str,
+    dir_cache: dict[str, set[str]] | None = None,
+) -> str:
     """Свободный путь рядом, не затирающий уже существующие посторонние файлы или папки."""
     folder, name = os.path.split(local_path)
     h = short_hash(remote_path)
-    cand = avoid_case_collision(os.path.join(folder, name_with_tag(name, f"_{h}")))
+    cand = avoid_case_collision(os.path.join(folder, name_with_tag(name, f"_{h}")), dir_cache=dir_cache)
     n = 1
     while os.path.lexists(to_long_path(cand)):
         n += 1
-        cand = avoid_case_collision(os.path.join(folder, name_with_tag(name, f"_{h}_{n}")))
+        cand = avoid_case_collision(os.path.join(folder, name_with_tag(name, f"_{h}_{n}")), dir_cache=dir_cache)
     return cand
 
 
@@ -919,6 +925,8 @@ def _download_one(
     job: DownloadJob,
     client: yadisk.Client,
     download_dir: str,
+    *,
+    dir_cache: dict[str, set[str]] | None = None,
 ) -> DownloadResult:
     start = time.monotonic()
 
@@ -930,7 +938,7 @@ def _download_one(
     part_path: str | None = None
     try:
         local_path = job.local_path or resolve_local_path(download_dir, job.remote_path)
-        local_path = avoid_case_collision(local_path)
+        local_path = avoid_case_collision(local_path, dir_cache=dir_cache)
         _ensure_local_dirs(local_path)
         _drop_legacy_part(job)
 
@@ -954,8 +962,8 @@ def _download_one(
         remove_quiet(part_path)
         _download_with_retry(client, job.remote_path, part_path, job)
         if beside and not _is_leftover(local_path, part_path):
-            local_path = _free_beside(local_path, job.remote_path)
-        os.replace(part_path, to_long_path(local_path))
+            local_path = _free_beside(local_path, job.remote_path, dir_cache=dir_cache)
+        fs_helpers.replace_with_retry(part_path, to_long_path(local_path))
         # Копии — дата изменения (и создания) файла на Диске, а не время скачивания: так его видят
         # проводник, Finder и сортировка по датам. Не получилось — не беда, файл на месте
         dated = set_file_time(local_path, job.modified, created=job.created)
@@ -982,6 +990,7 @@ def _download_one(
 
 # Каждому потоку — свой клиент. Шарить yadisk.Client между потоками небезопасно.
 _thread_local = threading.local()
+_REAL_DOWNLOAD_ONE = _download_one
 # Реестр всех созданных клиентов — чтобы закрыть сокеты после остановки пула
 _all_clients: list = []
 _all_clients_lock = threading.Lock()
@@ -1006,6 +1015,8 @@ def _close_all_clients() -> None:
         _all_clients.clear()
     _thread_local.client = None
     _thread_local.http = None
+    _thread_local.dir_cache = None
+    _thread_local.dir_cache_run = None
     for cli in clients:
         try:
             cli.close()
@@ -1141,7 +1152,17 @@ def download_all(
             flush=True,
         )
 
+    run_token = object()
+
     def worker(job: DownloadJob) -> DownloadResult:
+        if getattr(_thread_local, "dir_cache_run", None) is not run_token:
+            _thread_local.dir_cache_run = run_token
+            _thread_local.dir_cache = {}
+        if _download_one is _REAL_DOWNLOAD_ONE:
+            return _download_one(
+                job, _get_thread_client(token), download_dir,
+                dir_cache=_thread_local.dir_cache,
+            )
         return _download_one(job, _get_thread_client(token), download_dir)
 
     _close_all_clients()
@@ -1189,17 +1210,17 @@ def download_all(
                 return "auth"
         return None
 
-    pool_joined = True
+    interrupted = False
     try:
-        while len(futures) < max_in_flight and submit_next():
-            pass
-
-        if not futures:
-            log.info("Нет файлов для скачивания.")
-            pool.shutdown(wait=False)
-            return counters
-
         try:
+            while len(futures) < max_in_flight and submit_next():
+                pass
+
+            if not futures:
+                log.info("Нет файлов для скачивания.")
+                pool.shutdown(wait=False)
+                return counters
+
             while futures:
                 # timeout обязателен: на Windows ожидание без таймаута не прерывается Ctrl+C,
                 # пока не завершится очередной файл (хоть 4 ГБ)
@@ -1234,19 +1255,18 @@ def download_all(
                 plain_report()
             plain_report(force=True)
         except KeyboardInterrupt:
+            interrupted = True
             print("\nCtrl+C — отменяю очередь, дожидаюсь только текущих файлов...", file=sys.stderr)
             log.warning("Ctrl+C — отменяю оставшиеся задачи и закрываю пул...")
-            pool_joined = False
             pool.shutdown(wait=False, cancel_futures=True)
             raise
         except BaseException:
-            pool_joined = False
-            pool.shutdown(wait=False, cancel_futures=True)
+            pool.shutdown(wait=True, cancel_futures=True)
             raise
         else:
             pool.shutdown(wait=True)
     finally:
-        if pool_joined:
+        if not interrupted:
             _close_all_clients()
         file_bar.close()
         byte_bar.close()
@@ -1366,6 +1386,7 @@ def token_state(token: str) -> tuple[str, str]:
         log.info("Токен OK. %s", describe_account(acc))
         return "ok", f"Токен OK. {describe_account(acc)}."
     except (yadisk.exceptions.UnauthorizedError, yadisk.exceptions.ForbiddenError) as e:
+        log.debug("token_state: ошибка авторизации (%s: %s)", type(e).__name__, e)
         if is_overdraft(e):
             return "overdraft", overdraft_message(overdraft_account(cli))
         return "invalid", (
@@ -1373,6 +1394,7 @@ def token_state(token: str) -> tuple[str, str]:
             f"https://yandex.ru/dev/disk/poligon/{api_error_details(e)}"
         )
     except Exception as e:
+        log.debug("token_state: недоступен (%s: %s)", type(e).__name__, scrub_urls(e))
         return "unreachable", (
             f"server_50x | Яндекс не ответил на проверку токена: {type(e).__name__}: {e}"
             f"{api_error_details(e)}. Токен, скорее всего, в порядке — повторите позже."
@@ -1381,5 +1403,5 @@ def token_state(token: str) -> tuple[str, str]:
         if cli is not None:
             try:
                 cli.close()
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001
+                log.debug("token_state: ошибка закрытия клиента: %s", e)

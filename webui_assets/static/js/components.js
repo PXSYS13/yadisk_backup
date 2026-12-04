@@ -5,6 +5,7 @@
   const App = window.App;
   const { esc, fmt } = App;
   const icon = App.icon;
+  const safeHref = (url, fb = '#') => (App.safeHref ? App.safeHref(url, fb) : (url || fb));
 
   const SOURCE_TITLE = { disk: 'Обычный Диск', unlim: 'Безлимит' };
   const SOURCE_SUB = { disk: 'ваши папки и файлы', unlim: 'фото и видео, загруженные с телефона' };
@@ -47,6 +48,17 @@
       `<span class="chip-value">${esc(field === 'folder' ? fmt.shortPath(value, 30) : value)}</span></button>`;
     App.html(chips, chip(disk, 'Диск', 'token') + chip(unlim, 'Безлимит', 'cookies') + chip(folder, 'Папка', 'folder'));
     App.text(App.byId('brand-version'), `версия ${s.app_version || ''}${s.demo ? ` · демо: ${s.demo}` : ''}`);
+    App.text(App.byId('footer-text'), s.app_version ? `Бэкап Яндекс.Диска ${s.app_version}` : 'Бэкап Яндекс.Диска');
+    const tgUrl = App.safeHref ? App.safeHref(s.telegram_url, '') : '';
+    // Адрес пишем только при смене: одинаковая запись на каждом опросе — лишняя правка страницы
+    if (tgUrl && /^https?:\/\//i.test(tgUrl) && tgUrl !== App._footerTg) {
+      App._footerTg = tgUrl;
+      const ftTg = App.byId('footer-telegram');
+      if (ftTg) ftTg.href = tgUrl;
+      if (typeof document.querySelectorAll === 'function') {
+        for (const a of document.querySelectorAll('.main-foot a[href*="t.me"]')) a.href = tgUrl;
+      }
+    }
   };
 
   // ── Кнопки для «нужно ваше действие» ──
@@ -54,16 +66,16 @@
     if (!action) return '';
     const p = big ? 'primary big' : 'primary';
     return {
-      token: `<button class="${p}" data-action="go-access" data-field="token">${icon('key')}Получить новый ключ</button>`,
-      cookies: `<button class="${p}" data-action="go-access" data-field="cookies">${icon('refresh')}Обновить доступ</button>`,
-      free_space: `<button class="${p}" data-action="rescue-start">${icon('play')}${
+      token: `<button type="button" class="${p}" data-action="go-access" data-field="token">${icon('key')}Получить новый ключ</button>`,
+      cookies: `<button type="button" class="${p}" data-action="go-access" data-field="cookies">${icon('refresh')}Обновить доступ</button>`,
+      free_space: `<button type="button" class="${p}" data-action="rescue-start">${icon('play')}${
         action.variant === 'folder' ? 'Попробовать снова' : 'Я освободил место — продолжить'}</button>` +
-        `<button data-action="go-access" data-field="folder">${icon('folder')}Выбрать другую папку</button>`,
+        `<button type="button" data-action="go-access" data-field="folder">${icon('folder')}Выбрать другую папку</button>`,
       send_logs: `<a class="btn ${p}" href="/api/logs/bundle">${icon('download')}Скачать отчёт для поддержки</a>` +
-        `<a class="btn" href="${esc((s && s.telegram_url) || 'https://t.me/davronsv')}" target="_blank" rel="noopener">${icon('send')}Написать в Telegram</a>`,
-      folders: `<button class="${p}" data-action="go-folders">${icon('folder')}Выбрать папки</button>`,
+        `<a class="btn" href="${esc(safeHref(s && s.telegram_url, 'https://t.me/davronsv'))}" target="_blank" rel="noopener">${icon('send')}Написать в Telegram</a>`,
+      folders: `<button type="button" class="${p}" data-action="go-folders">${icon('folder')}Выбрать папки</button>`,
       // Диск переполнен: помогает только место — кнопка продолжает, когда подписку продлили
-      overdraft: `<button class="${p}" data-action="rescue-start">${icon('play')}Я продлил подписку — продолжить</button>` +
+      overdraft: `<button type="button" class="${p}" data-action="rescue-start">${icon('play')}Я продлил подписку — продолжить</button>` +
         `<a class="btn" href="https://disk.yandex.ru/client/disk" target="_blank" rel="noopener">${icon('external')}Открыть Яндекс Диск</a>`,
     }[action.id] || '';
   };
@@ -91,20 +103,20 @@
   App.ring = ({ done = 0, wait = 0, fail = 0, total = 0, label = '', caption = '', spin = false }) => {
     const R = 54, C = 2 * Math.PI * R, MIN = 3;
     const circle = (cls, len, start) =>
-      `<circle class="${cls}" cx="64" cy="64" r="${R}" stroke-dasharray="${len.toFixed(1)} ${C.toFixed(1)}" stroke-dashoffset="${(-start).toFixed(1)}"/>`;
+      `<circle class="${cls}" cx="64" cy="64" r="${R}" stroke-linecap="round" stroke-dasharray="${len.toFixed(1)} ${C.toFixed(1)}" stroke-dashoffset="${(-start).toFixed(1)}"/>`;
     let arcs = '';
     if (spin) {
       arcs = circle('arc-spin', C * 0.22, 0);
     } else if (total > 0) {
-      // Маленькая доля всё равно видна (3 единицы), между частями — тонкий зазор
+      // Маленькая доля всё равно видна (3 единицы), между скруглёнными концами — чистый зазор
       const parts = [['arc-done', done], ['arc-wait', wait], ['arc-fail', fail]].filter(([, n]) => n > 0);
       const lens = parts.map(([, n]) => Math.max(MIN, Math.min(1, n / total) * C));
       const sum = lens.reduce((a, b) => a + b, 0);
       if (sum > C) lens[lens.indexOf(Math.max(...lens))] -= sum - C;
-      const gap = parts.length > 1 ? 1.5 : 0;
+      const gap = parts.length > 1 ? 3.5 : 0;
       let start = 0;
       arcs = parts.map(([cls], i) => {
-        const out = circle(cls, Math.max(0, lens[i] - gap), start);
+        const out = circle(cls, Math.max(1, lens[i] - gap), start);
         start += lens[i];
         return out;
       }).join('');
@@ -114,7 +126,17 @@
     const big = m ? `${esc(m[1])}<span class="pct-sign">%</span>` : esc(label);
     const long = String(m ? m[1] : label).length > 4 ? ' long' : '';
     return `<div class="ring" role="img" aria-label="${esc(`${label} ${caption}`)}">
-      <svg viewBox="0 0 128 128"><circle class="track" cx="64" cy="64" r="${R}"/>${arcs}</svg>
+      <svg viewBox="0 0 128 128">
+        <defs>
+          <linearGradient id="ring-done-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" style="stop-color:var(--ring-grad-a, #34d399)"/>
+            <stop offset="55%" style="stop-color:var(--ring-grad-b, #10b981)"/>
+            <stop offset="100%" style="stop-color:var(--ring-grad-c, #38bdf8)"/>
+          </linearGradient>
+        </defs>
+        <circle class="dial-ticks" cx="64" cy="64" r="44"/>
+        <circle class="track" cx="64" cy="64" r="${R}"/>${arcs}
+      </svg>
       <div class="center"><div class="pct${long}">${big}</div><div class="cap">${esc(caption)}</div></div></div>`;
   };
 
@@ -191,7 +213,7 @@
     const hint = 'Программа сама собирает список заново раз в 6 часов. Нажмите, если ' +
       (name === 'unlim' ? 'с телефона только что загрузились новые фото' : 'только что добавили файлы на Диск');
     const btn = RELIST_STATES.has(src.state)
-      ? `<span aria-hidden="true">·</span><button class="link" data-action="relist" data-source="${name}" title="${esc(hint)}">Обновить список</button>` : '';
+      ? `<span aria-hidden="true">·</span><button type="button" class="link" data-action="relist" data-source="${name}" title="${esc(hint)}">Обновить список</button>` : '';
     return `<div class="listed"><span>Список собран ${whenText(src.listed_at)}</span>${btn}</div>`;
   }
 
@@ -206,7 +228,7 @@
       return `<div class="card source">${head}
         <p class="muted">${name === 'disk' ? 'Чтобы скачать обычные файлы, нужен ключ доступа к Диску.'
           : 'Чтобы скачать фото, загруженные с телефона в безлимит, нужен доступ к Безлимиту.'}</p>
-        <div class="row"><button data-action="go-access" data-field="${name === 'disk' ? 'token' : 'cookies'}">${icon('key')}${
+        <div class="row"><button type="button" data-action="go-access" data-field="${name === 'disk' ? 'token' : 'cookies'}">${icon('key')}${
           name === 'disk' ? 'Подключить Диск' : 'Подключить Безлимит'}</button></div></div>`;
     }
     const steps = r && r.started_at ? App.steps(src) : '';
@@ -255,7 +277,7 @@
     const act = r && r.action && r.action.id;
     if (!sp || !sp.short || act === 'free_space' || act === 'setup') return '';
     const btn = r.running ? ''
-      : `<div class="row actions"><button data-action="go-access" data-field="folder">${icon('folder')}Выбрать другую папку</button></div>`;
+      : `<div class="row actions"><button type="button" data-action="go-access" data-field="folder">${icon('folder')}Выбрать другую папку</button></div>`;
     return `<div class="banner safety"><span class="b-icon">${icon('hdd')}</span><div>
       <h3>Места на диске может не хватить</h3>
       <p>Осталось скачать ${fmt.bytes(sp.need)}, а на диске с папкой свободно ${fmt.bytes(sp.free)}. Когда место
@@ -273,6 +295,11 @@
     let memory = '';
     return {
       get() {
+        if (App.storage) {
+          const v = App.storage.get(key, null);
+          if (typeof v === 'string') memory = v;
+          return memory;
+        }
         try {
           const v = localStorage.getItem(key);
           if (typeof v === 'string') memory = v;
@@ -281,6 +308,7 @@
       },
       save(version) {
         memory = String(version || '');
+        if (App.storage) { App.storage.set(key, memory); return; }
         try { localStorage.setItem(key, memory); } catch (e) { /* то же */ }
       },
     };
@@ -291,8 +319,8 @@
   const updBanner = (cls, ic, title, body, actions = '') =>
     `<section class="banner update${cls ? ` ${cls}` : ''}" aria-label="Обновление программы"><span class="b-icon">${ic}</span>
       <div><h3>${title}</h3>${body}${actions ? `<div class="row actions">${actions}</div>` : ''}</div></section>`;
-  const whatsNew = (url) => `<a class="btn" href="${esc(url || RELEASES_URL)}" target="_blank" rel="noopener">${icon('external')}Что нового</a>`;
-  const zipButton = (label) => `<a class="btn" href="${esc(App.UPDATE_ZIP_URL)}" target="_blank" rel="noopener">${icon('download')}${label}</a>`;
+  const whatsNew = (url) => `<a class="btn" href="${esc(safeHref(url, RELEASES_URL))}" target="_blank" rel="noopener">${icon('external')}Что нового</a>`;
+  const zipButton = (label) => `<a class="btn" href="${esc(safeHref(App.UPDATE_ZIP_URL, '#'))}" target="_blank" rel="noopener">${icon('download')}${label}</a>`;
   const spinner = (cls = '') => `<span class="upd-spin${cls ? ` ${cls}` : ''}" aria-hidden="true"></span>`;
   const note = (text) => `<p class="upd-note">${icon('info')}<span>${esc(text)}</span></p>`;
 
@@ -301,7 +329,7 @@
     if (!u || !u.latest) return '';
     const inst = u.install || {};
     const hide = hideable
-      ? `<button class="link" data-action="update-hide" data-version="${esc(u.latest)}">Скрыть до следующей версии</button>` : '';
+      ? `<button type="button" class="link" data-action="update-hide" data-version="${esc(u.latest)}">Скрыть до следующей версии</button>` : '';
     const title = `Вышла версия ${esc(u.latest)}`;
     if (!inst.ok) {
       return updBanner('', icon('sparkles'), title,
@@ -317,7 +345,7 @@
     return updBanner('', icon('sparkles'), title,
       `<p>У вас версия ${esc(u.current)}. ${after} Скачанные файлы, ключ, данные входа и настройки останутся
         на месте.</p>${inst.busy ? note(inst.busy) : ''}`,
-      `<button class="primary" data-action="update-install"${inst.busy ? ' disabled' : ''}>${icon('download')}Обновить программу</button>` +
+      `<button type="button" class="primary" data-action="update-install"${inst.busy ? ' disabled' : ''}>${icon('download')}Обновить программу</button>` +
       whatsNew(u.url) + hide);
   };
 
@@ -351,10 +379,10 @@
             ${esc(job.launcher || 'webui.bat')}. До перезапуска работает прежняя версия, и скачивание не запустится.</p>`);
       case 'failed': {
         const retry = job.rolled_back && u && (u.install || {}).ok
-          ? `<button class="primary" data-action="update-install">${icon('refresh')}Попробовать ещё раз</button>` : '';
+          ? `<button type="button" class="primary" data-action="update-install">${icon('refresh')}Попробовать ещё раз</button>` : '';
         return updBanner('err', icon('alert'), 'Обновить не получилось', `<p>${esc(job.error || '')}</p>`,
           retry + (job.rolled_back ? zipButton('Скачать архив вручную') : '') +
-          `<a class="btn" href="${esc(App.telegramUrl())}" target="_blank" rel="noopener">${icon('send')}Написать в Telegram</a>`);
+          `<a class="btn" href="${esc(safeHref(App.telegramUrl(), 'https://t.me/davronsv'))}" target="_blank" rel="noopener">${icon('send')}Написать в Telegram</a>`);
       }
       default:
         return '';
@@ -365,7 +393,7 @@
   App.updatedBanner = (upd) => !upd ? '' : updBanner('ok', icon('check'), `Программа обновлена до версии ${esc(upd.to)}`,
     `<p>Скачанные файлы, ключ и настройки на месте.${upd.backup
       ? ` Копия прежней версии${upd.from ? ` ${esc(upd.from)}` : ''} — в папке программы: ${esc(upd.backup)}.` : ''}</p>`,
-    whatsNew('') + `<button class="link" data-action="updated-ok" data-version="${esc(upd.to)}">Понятно</button>`);
+    whatsNew('') + `<button type="button" class="link" data-action="updated-ok" data-version="${esc(upd.to)}">Понятно</button>`);
 
   // Что показать про обновление. Идущее обновление — всегда; остальное на Главной молчит,
   // пока нужно ваше действие или плашку скрыли до следующей версии
@@ -454,9 +482,9 @@
       <p class="tiny" style="margin-top:10px">Обычный Диск — с сохранением ваших папок, фото из Безлимита — в подпапке «_unlim»${
         previews ? ', превью — в подпапке «_превью»' : ''}${links ? ', скачанное по ссылкам — в подпапке «_ссылки»' : ''}.</p>
       <div class="row" style="margin-top:14px;gap:6px">
-        <button class="small" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>
-        <button class="small ghost" data-action="copy-path" data-path="${esc(dir)}">${icon('copy')}Скопировать путь</button>
-        ${previews ? `<button class="small ghost" data-action="open-folder" data-which="previews">${icon('image')}Открыть превью</button>` : ''}
+        <button type="button" class="small" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>
+        <button type="button" class="small ghost" data-action="copy-path" data-path="${esc(dir)}">${icon('copy')}Скопировать путь</button>
+        ${previews ? `<button type="button" class="small ghost" data-action="open-folder" data-which="previews">${icon('image')}Открыть превью</button>` : ''}
       </div></div>`;
   };
 
@@ -541,16 +569,16 @@
   let donateMemory = { donated: false, closed: [], season: [] };
   App.donateSeen = {
     get() {
-      try {
-        const v = JSON.parse(localStorage.getItem(DONATE_KEY) || 'null');
-        if (v && Array.isArray(v.closed)) {
-          donateMemory = {
-            donated: !!v.donated,
-            closed: v.closed.slice(-50),
-            season: Array.isArray(v.season) ? v.season.slice(-12) : [],
-          };
-        }
-      } catch (e) { /* без хранилища помним до перезагрузки страницы */ }
+      const v = App.storage ? App.storage.getJson(DONATE_KEY, null) : (() => {
+        try { return JSON.parse(localStorage.getItem(DONATE_KEY) || 'null'); } catch (e) { return null; }
+      })();
+      if (v && Array.isArray(v.closed)) {
+        donateMemory = {
+          donated: !!v.donated,
+          closed: v.closed.slice(-50),
+          season: Array.isArray(v.season) ? v.season.slice(-12) : [],
+        };
+      }
       return donateMemory;
     },
     save(next) {
@@ -559,6 +587,7 @@
         closed: Array.isArray(next && next.closed) ? next.closed.slice(-50) : [],
         season: Array.isArray(next && next.season) ? next.season.slice(-12) : [],
       };
+      if (App.storage) { App.storage.setJson(DONATE_KEY, donateMemory); return; }
       try { localStorage.setItem(DONATE_KEY, JSON.stringify(donateMemory)); } catch (e) { /* то же */ }
     },
   };
@@ -605,20 +634,31 @@
       : 'Программа бесплатная, её делает один человек в свободное время. Любая сумма помогает её развивать, а ваше имя появится в «Нас поддерживают».';
     const doneLabel = m.kind === 'season' ? 'Уже поддержал в этом сезоне' : 'Уже поддерживаю';
     const openLabel = festive ? 'Поддержать к Новому году' : 'Поддержать проект';
-    // В сезон вместо значка — ёлка с огоньками (festive.js); без неё остаётся подарок
+    // В сезон в значке баннера — ёлка с огоньками (festive.js), в кнопке — контурная иконка
     const art = festive && App.festive && App.festive.art;
-    const ico = art ? art.miniTreeSvg() : icon(festive ? 'gift' : 'heart');
+    const badgeIco = art ? art.miniTreeSvg() : icon(festive ? 'gift' : 'heart');
+    const btnIco = icon(festive ? 'gift' : 'heart');
     const kind = esc(m.kind || '');
     const key = esc(m.key || '');
-    return `<section class="banner donate${festive ? ' festive' : ''}" aria-label="Поддержать проект"><span class="b-icon">${ico}</span>
+    return `<section class="banner donate${festive ? ' festive' : ''}" aria-label="Поддержать проект"><span class="b-icon">${badgeIco}</span>
       <div><h3>${esc(title)}</h3>
         <p>${body}</p>
         <div class="row actions">
-          <a class="btn primary" href="${esc(url || 'https://dalink.to/davronsvv')}" target="_blank" rel="noopener"
-            data-action="donate-open" data-key="${key}" data-kind="${kind}">${ico}${openLabel}</a>
-          <button data-action="donate-later" data-key="${key}" data-kind="${kind}">Не сейчас</button>
-          <button class="link" data-action="donate-done" data-key="${key}" data-kind="${kind}">${doneLabel}</button>
+          <a class="btn primary" href="${esc(safeHref(url, 'https://dalink.to/davronsvv'))}" target="_blank" rel="noopener"
+            data-action="donate-open" data-key="${key}" data-kind="${kind}">${btnIco}${openLabel}</a>
+          <button type="button" data-action="donate-later" data-key="${key}" data-kind="${kind}">Не сейчас</button>
+          <button type="button" class="link" data-action="donate-done" data-key="${key}" data-kind="${kind}">${doneLabel}</button>
+          <a class="link" href="#/support">Как это работает и QR</a>
         </div></div></section>`;
+  };
+
+  App.quietWhisper = (text, { iconName = 'heart', actionHtml = '' } = {}) => {
+    if (!text) return '';
+    if (App.donateSeen && App.donateSeen.get && App.donateSeen.get().donated) return '';
+    const festive = !!(App.festive && App.festive.season && App.festive.season());
+    const ico = icon(festive && iconName === 'heart' ? 'gift' : iconName);
+    return `<div class="quiet-whisper"><span class="quiet-whisper-msg">${ico}<span>${esc(text)}</span></span>` +
+      `<span class="row" style="gap:10px">${actionHtml}<a href="#/support">Поддержать проект</a></span></div>`;
   };
 
   // ── Уведомления браузера: «Готово», «Нужно ваше действие», «Всё доступное скачано» ──
@@ -628,14 +668,15 @@
   let notifyMemory = { on: false, fired: [] };
   App.notifyPrefs = {
     get() {
-      try {
-        const v = JSON.parse(localStorage.getItem(NOTIFY_KEY) || 'null');
-        if (v && Array.isArray(v.fired)) notifyMemory = { on: !!v.on, fired: v.fired.slice(-20) };
-      } catch (e) { /* без хранилища помним до перезагрузки страницы */ }
+      const v = App.storage ? App.storage.getJson(NOTIFY_KEY, null) : (() => {
+        try { return JSON.parse(localStorage.getItem(NOTIFY_KEY) || 'null'); } catch (e) { return null; }
+      })();
+      if (v && Array.isArray(v.fired)) notifyMemory = { on: !!v.on, fired: v.fired.slice(-20) };
       return notifyMemory;
     },
     save(next) {
       notifyMemory = next;
+      if (App.storage) { App.storage.setJson(NOTIFY_KEY, next); return; }
       try { localStorage.setItem(NOTIFY_KEY, JSON.stringify(next)); } catch (e) { /* то же */ }
     },
   };
@@ -767,7 +808,7 @@
         <div class="row" style="margin-top:12px"><a class="btn" href="${POLYGON_URL}" target="_blank" rel="noopener">${icon('external')}Открыть страницу Яндекса</a></div>
         <label class="field"><span>Ключ доступа (токен)</span>
           <input type="password" data-field="token-input" autocomplete="off" spellcheck="false" placeholder="y0_…"></label>
-        <div class="row"><button class="primary" data-action="token-save">${icon('check')}Проверить и сохранить</button>
+        <div class="row"><button type="button" class="primary" data-action="token-save">${icon('check')}Проверить и сохранить</button>
           <span class="small muted" data-field="token-result"></span></div></div>`,
     folder: `<div class="access-form" data-form="folder">
         <label class="field"><span>Куда сохранять файлы — полный путь к папке</span>
@@ -775,7 +816,7 @@
         <p class="tiny">Лучше отдельная папка на диске, где хватит места, — подойдёт и внешний диск, например
           E:\\Яндекс Диск. Корень диска (C:\\ или E:\\) выбрать нельзя. Если сменить папку посреди скачивания,
           скачанное останется в старой папке, а остальное докачается в новую — второй раз ничего не качается.</p>
-        <div class="row" style="margin-top:10px"><button class="primary" data-action="folder-save">${icon('check')}Сохранить папку</button>
+        <div class="row" style="margin-top:10px"><button type="button" class="primary" data-action="folder-save">${icon('check')}Сохранить папку</button>
           <span class="small muted" data-field="folder-result"></span></div></div>`,
     cookies: `<div class="access-form" data-form="cookies">
         <ol class="small muted" style="padding-left:18px">
@@ -789,7 +830,7 @@
         <label class="field"><span>Данные входа (cookies)</span>
           <textarea data-field="cookies-input" spellcheck="false" placeholder='[{"name":"Session_id", …}]'></textarea></label>
         <input type="file" accept=".json,.txt,application/json,text/plain" class="hidden" data-field="cookies-file">
-        <div class="row"><button class="primary" data-action="cookies-save">${icon('check')}Сохранить доступ</button>
+        <div class="row"><button type="button" class="primary" data-action="cookies-save">${icon('check')}Сохранить доступ</button>
           <button type="button" class="small" data-action="cookies-pick-file">${icon('upload')}Загрузить из файла</button>
           <span class="small muted" data-field="cookies-result"></span></div></div>`,
   };
@@ -852,9 +893,9 @@
             : 'Не задан — без него обычный Диск не скачать');
         tone('token', tok.ok ? 'ok' : tok.overdraft ? 'err' : tok.unreachable ? 'wait' : actionId === 'token' ? 'err' : '');
         App.html(q('[data-field="token-buttons"]'), !withButtons ? '' : tok.ok || tok.unreachable || tok.overdraft
-          ? '<button class="small" data-action="toggle-form" data-form-kind="token">Заменить ключ</button>' +
-            '<button class="small danger" data-action="token-clear">Удалить ключ</button>'
-          : `<button class="small primary" data-action="toggle-form" data-form-kind="token">${icon('key')}Ввести ключ</button>`);
+          ? '<button type="button" class="small" data-action="toggle-form" data-form-kind="token">Заменить ключ</button>' +
+            '<button type="button" class="small danger" data-action="token-clear">Удалить ключ</button>'
+          : `<button type="button" class="small primary" data-action="toggle-form" data-form-kind="token">${icon('key')}Ввести ключ</button>`);
       }
       if (q('[data-row="folder"]')) {
         const cfg = s.config || {};
@@ -869,7 +910,7 @@
         const linksRunning = !!(s.links && s.links.running);
         App.html(q('[data-field="folder-buttons"]'), !withButtons ? '' : running || linksRunning
           ? `<span class="tiny">Сменить папку можно после остановки скачивания${running ? '' : ' по ссылкам'}</span>`
-          : '<button class="small" data-action="toggle-form" data-form-kind="folder">Сменить папку</button>');
+          : '<button type="button" class="small" data-action="toggle-form" data-form-kind="folder">Сменить папку</button>');
         const input = q('[data-field="folder-input"]');
         if (input && !input.value && document.activeElement !== input) input.value = cfg.download_dir || '';
       }
@@ -881,9 +922,9 @@
         const unlimAction = ((((s.rescue || {}).sources || {}).unlim) || {}).action;
         tone('cookies', unlimAction === 'cookies' ? 'err' : coo.ok ? 'ok' : '');
         App.html(q('[data-field="cookies-buttons"]'), !withButtons ? '' : coo.ok
-          ? '<button class="small" data-action="toggle-form" data-form-kind="cookies">Обновить доступ</button>' +
-            '<button class="small danger" data-action="cookies-clear">Удалить доступ</button>'
-          : `<button class="small primary" data-action="toggle-form" data-form-kind="cookies">${icon('image')}Подключить Безлимит</button>`);
+          ? '<button type="button" class="small" data-action="toggle-form" data-form-kind="cookies">Обновить доступ</button>' +
+            '<button type="button" class="small danger" data-action="cookies-clear">Удалить доступ</button>'
+          : `<button type="button" class="small primary" data-action="toggle-form" data-form-kind="cookies">${icon('image')}Подключить Безлимит</button>`);
       }
     },
     open(el, kind) {
@@ -925,7 +966,7 @@
     App.text(out, c.ok ? `Сохранено: ${c.login}`
       : c.overdraft ? 'Сохранено. Ключ рабочий, но Диск переполнен: Яндекс пустит к нему программу, когда продлите подписку.'
         : 'Сохранено. Яндекс сейчас не ответил на проверку — проверю позже.');
-    root.dispatchEvent(new CustomEvent('access-saved', { bubbles: true, detail: { kind: 'token' } }));
+    root.dispatchEvent(new CustomEvent('access-saved', { bubbles: true, detail: { kind: 'token', warn: !!(c.overdraft || c.unreachable) } }));
     return { ok: true, data: { msg: 'Ключ сохранён' } };
   }));
 
@@ -944,7 +985,7 @@
       const fsp = (res.data || {}).free_space || {};
       const fat = fsp.fat ? ` Диск в формате ${fsp.fs || 'FAT32'}: файлы больше 4 ГБ на него не запишутся — лучше диск в NTFS или exFAT.` : '';
       App.text(field(root, 'folder-result'), `Сохранено.${fat}`);
-      root.dispatchEvent(new CustomEvent('access-saved', { bubbles: true, detail: { kind: 'folder' } }));
+      root.dispatchEvent(new CustomEvent('access-saved', { bubbles: true, detail: { kind: 'folder', warn: !!fat } }));
       return { ok: true, data: { msg: `Папка сохранена.${fat}` } };
     }
     return res;

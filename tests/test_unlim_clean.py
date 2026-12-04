@@ -1,5 +1,6 @@
 """Тесты чистки Безлимита (unlim_clean.py): какие файлы уходят в Корзину и как идут запросы."""
 
+import contextlib
 import json
 import sqlite3
 
@@ -202,7 +203,7 @@ def _run_main(monkeypatch, argv, api, capsys):
     monkeypatch.setattr(ucl, "LOG_DIR", str(webapp.paths.LOG_DIR))  # не создавать logs/ в проекте
     monkeypatch.setattr(ucl, "api_call", api)
     monkeypatch.setattr(ucl, "load_cookies", lambda: {})
-    monkeypatch.setattr(ucl, "make_session", lambda cookies: None)
+    monkeypatch.setattr(ucl, "make_session", lambda cookies: contextlib.nullcontext())
     monkeypatch.setattr(ucl, "get_sk_uid", lambda s: ("sk", "uid"))
     monkeypatch.setattr(ucl.time, "sleep", lambda s: None)
     code = ucl.main(argv)
@@ -433,3 +434,71 @@ def test_requeue_leaves_files_whose_original_is_in_trash(tmp_path):
     c.close()
     assert rows == {"/photounlim/a.jpg": "downloaded", "/photounlim/b.jpg": "pending"}
     assert left == {"/photounlim/a.jpg"}
+
+
+def test_run_closes_session_even_on_error(tmp_path, monkeypatch):
+    ok = _file(tmp_path, "a.jpg")
+    db = _db(tmp_path, [("/photounlim/0.jpg", "downloaded", ok, 5)])
+    monkeypatch.setattr(ucl, "DB_FILE", db)
+    exited = []
+
+    class TrackedSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            exited.append(1)
+            return False
+
+    monkeypatch.setattr(ucl, "load_cookies", lambda: {})
+    monkeypatch.setattr(ucl, "make_session", lambda cookies: TrackedSession())
+    monkeypatch.setattr(ucl, "get_sk_uid", lambda s: ("sk", "uid"))
+    monkeypatch.setattr(ucl, "trash", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        ucl._run(None, ucl.Result(), ucl.Counter())
+    assert exited == [1]
+
+
+def test_trash_refreshes_sk_once_on_auth_expired_and_reuses_it(tmp_path, monkeypatch):
+    db = _db(tmp_path, _many(tmp_path, 2))
+    seen_sks = []
+
+    def flaky_api(s, sk, uid, method, params=None, retries=3):
+        seen_sks.append((method, sk))
+        if method == "mpfs/bulk-async-delete":
+            if sk == "old_sk":
+                raise uc.AuthExpiredError("bad_sk")
+            return [{"oid": "o1"}, {"oid": "o2"}]
+        if method == "mpfs/bulk-operation-status":
+            if sk == "fresh_sk":
+                raise uc.AuthExpiredError("bad_sk_2")
+            return {"o1": {"status": "DONE"}, "o2": {"status": "DONE"}}
+        raise AssertionError(method)
+
+    refreshes = iter([("fresh_sk", "uid"), ("fresh_sk_2", "uid")])
+    monkeypatch.setattr(ucl, "api_call", flaky_api)
+    monkeypatch.setattr(ucl, "get_sk_uid", lambda s: next(refreshes))
+    monkeypatch.setattr(ucl.time, "sleep", lambda _: None)
+    ready, _ = ucl.pick(db, None)
+
+    res = ucl.trash(object(), "old_sk", "uid", ready, db, say=lambda _: None)
+    assert res.trashed == 2
+    assert seen_sks == [
+        ("mpfs/bulk-async-delete", "old_sk"),
+        ("mpfs/bulk-async-delete", "fresh_sk"),
+        ("mpfs/bulk-operation-status", "fresh_sk"),
+        ("mpfs/bulk-operation-status", "fresh_sk_2"),
+    ]
+
+
+def test_wait_raises_clean_error_on_top_level_error_dict(tmp_path, monkeypatch):
+    db = _db(tmp_path, _many(tmp_path, 1))
+    api = FakeApi(delete_answer=lambda ops: [{"oid": "o1"}], statuses=[{"error": {"code": 500, "title": "fail"}}])
+    monkeypatch.setattr(ucl, "api_call", api)
+    monkeypatch.setattr(ucl.time, "sleep", lambda _: None)
+    ready, _ = ucl.pick(db, None)
+
+    with pytest.raises(ucl.CleanError, match="fail"):
+        ucl.trash(None, "sk", "uid", ready, db, say=lambda _: None)
+    polls = [p for m, p in api.calls if m == "mpfs/bulk-operation-status"]
+    assert len(polls) == 1  # остановился сразу, не крутился до таймаута

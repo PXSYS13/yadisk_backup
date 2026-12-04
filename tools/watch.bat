@@ -2,7 +2,7 @@
 chcp 65001 >nul
 set PYTHONIOENCODING=utf-8
 set PYTHONUTF8=1
-cd /d "%~dp0"
+cd /d "%~dp0.."
 REM The same uv as webui.bat: installed on this computer, or the one it put into .uv
 set "UV=uv"
 where uv >nul 2>&1
@@ -16,6 +16,6 @@ pause
 exit /b 1
 
 :run
-"%UV%" run --no-dev watch.py
+"%UV%" run --no-dev core\watch.py
 echo.
 pause

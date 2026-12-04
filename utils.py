@@ -2,30 +2,53 @@
 
 from __future__ import annotations
 
-import calendar
 import errno
 import hashlib
 import json
-import math
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
-from error_classify import (  # noqa: F401 — реэкспорт для обратной совместимости
+_CORE_DIR = str(Path(__file__).resolve().parent / "core")
+if _CORE_DIR not in sys.path:
+    sys.path.insert(0, _CORE_DIR)
+
+from error_classify import (  # noqa: E402, F401 — реэкспорт для обратной совместимости
     DONATION_URL,
     TELEGRAM_CHANNEL,
     TELEGRAM_HANDLE,
     YOUTUBE_VIDEO_URL,
     classify_yandex_error,
     scrub_urls,
+)
+from fs_helpers import (  # noqa: E402, F401 — общие ОС-примитивы для всех подсистем
+    WindowsSafeRotatingFileHandler,
+    atomic_write_bytes,
+    atomic_write_json,
+    atomic_write_text,
+    close_logger_handlers,
+    is_symlink_or_junction,
+    pick_folder_dialog,
+    replace_with_retry,
+)
+from text_fmt import (  # noqa: E402, F401 — реэкспорт чистых форматтеров
+    csv_safe,
+    deferred_round_text,
+    files_text,
+    hhmm,
+    human_bytes,
+    human_duration,
+    human_duration_ru,
+    plural,
+    utc_ts,
 )
 
 # Символы, запрещённые в именах файлов на Windows.
@@ -47,7 +70,7 @@ CASE_INSENSITIVE_PATHS = IS_WINDOWS or sys.platform == "darwin"
 # Порог, после которого включаем префикс \\?\ для длинных путей
 WIN_LONG_PATH_THRESHOLD = 240
 
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 
 # ── Общие лимиты (единое место для CLI, Web UI и pipeline) ──────────────────
 
@@ -224,10 +247,16 @@ def keep_awake() -> Iterator[None]:
             except Exception:  # noqa: BLE001
                 pass
         if caffeinate is not None:
-            caffeinate.terminate()
             try:
+                caffeinate.terminate()
                 caffeinate.wait(timeout=2)
-            except (subprocess.TimeoutExpired, OSError):
+            except subprocess.TimeoutExpired:
+                try:
+                    caffeinate.kill()
+                    caffeinate.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
                 pass
 
 
@@ -438,8 +467,8 @@ def classify_dir(path: str) -> str:
 # ── Санитизация путей ────────────────────────────────────────────────────────
 
 
-def sanitize_component(name: str) -> str:
-    """Чистит ОДИН компонент пути (имя файла или папки) от запрещённых символов."""
+@lru_cache(maxsize=4096)
+def _sanitize_component_cached(name: str, is_windows: bool, max_name_len: int) -> str:
     if not name:
         return "_"
     cleaned = []
@@ -455,11 +484,16 @@ def sanitize_component(name: str) -> str:
     stem = out.split(".", 1)[0].rstrip(" ").upper()
     if stem in _WIN_RESERVED:
         out = "_" + out
-    if name_len(out) > MAX_NAME_LEN:
+    if name_len(out) > max_name_len:
         # Такое имя не создать ни на одной системе — укорачиваем. Хеш полного имени: два длинных
         # имени с общим началом не сольются в одно. Запас — под хвосты, которые допишет программа
-        out = name_with_tag(out, "_" + _short_hash(name), MAX_NAME_LEN - 16)
+        out = name_with_tag(out, "_" + _short_hash(name), max_name_len - 16)
     return out
+
+
+def sanitize_component(name: str) -> str:
+    """Чистит ОДИН компонент пути (имя файла или папки) от запрещённых символов."""
+    return _sanitize_component_cached(name, IS_WINDOWS, MAX_NAME_LEN)
 
 
 def name_len(name: str) -> int:
@@ -634,11 +668,15 @@ _WIN_SYSTEM_DIR_RE = re.compile(
     r"^[a-z]:\\(windows|program files|program files \(x86\)|programdata"
     r"|\$recycle\.bin|users\\all users)(\\|$)"
 )
+_WIN_USERS_ROOT_RE = re.compile(r"^[a-z]:\\users\\?$")
+_WIN_DEVICE_PREFIX_RE = re.compile(r"^(?:\\\\\.\\|\\+\?\?\\|//\./|/+\?\?/)", re.IGNORECASE)
+_WIN_UNC_PREFIX_RE = re.compile(r"^(?:\\\\\?\\unc\\|\\\\|//)", re.IGNORECASE)
 _WIN_SYSTEM_ENV_VARS = ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")
 _POSIX_SYSTEM_DIRS = (
     "/etc", "/private/etc", "/usr", "/bin", "/sbin", "/var", "/lib",
     "/system", "/library", "/applications", "/boot", "/dev", "/proc", "/sys", "/root",
 )
+_POSIX_USERS_ROOTS = frozenset({"/home", "/users"})
 _UNC_ROOT_RE = re.compile(r"^\\\\[^\\]+\\[^\\]+\\?$")
 
 
@@ -651,6 +689,8 @@ def _check_forbidden_path(cand: str, original: str) -> str | None:
     norm = cand.lower().replace("/", "\\")
     if _is_drive_root(cand) or norm in ("\\", "/"):
         return "Нельзя использовать корень диска целиком (укажите конкретную папку)"
+    if _WIN_USERS_ROOT_RE.match(norm):
+        return "Нельзя использовать общую папку профилей целиком (укажите конкретную папку бэкапа)"
     home_dir = os.path.expanduser("~")
     if home_dir and home_dir != "~":
         home_norm = os.path.abspath(home_dir).lower().replace("/", "\\")
@@ -667,21 +707,24 @@ def _check_forbidden_path(cand: str, original: str) -> str | None:
                 return f"Системная папка запрещена: {val}"
     if _WIN_SYSTEM_DIR_RE.match(norm):
         return f"Системная папка запрещена: {original}"
-    norm_posix = cand.replace("\\", "/").lower()
+    norm_posix = cand.replace("\\", "/").lower().rstrip("/") or "/"
+    if norm_posix in _POSIX_USERS_ROOTS:
+        return "Нельзя использовать общую папку профилей целиком (укажите конкретную папку бэкапа)"
     for bad in _POSIX_SYSTEM_DIRS:
         if norm_posix == bad or norm_posix.startswith(bad + "/"):
             return f"Системная папка запрещена: {bad}"
     return None
 
 
-def is_safe_dir(path: str, *, must_exist: bool = False) -> tuple[bool, str]:
+def is_safe_dir(path: str, *, must_exist: bool = False, allow_unc: bool = False) -> tuple[bool, str]:
     r"""Проверяет, можно ли использовать папку как цель скачивания или сортировки.
 
     Запрещены:
     - пустые или относительные пути
     - корни дисков (C:\, D:\, /, \\server\share)
-    - домашняя папка пользователя целиком (C:\Users\username или /home/user)
+    - домашняя папка пользователя целиком (C:\Users\username или /home/user) и корни профилей (C:\Users, /home, /Users)
     - системные папки (Windows, Program Files, ProgramData, Recycle Bin, /etc, /usr, ...)
+    - Windows device paths (\\.\, \??\, \\??\) и сетевые UNC-пути (по умолчанию)
     - симлинки и junction, ведущие в запрещённые папки
 
     must_exist=False — папку можно создать: достаточно, чтобы существовал
@@ -694,14 +737,25 @@ def is_safe_dir(path: str, *, must_exist: bool = False) -> tuple[bool, str]:
     # при чтении — программа писала бы в другую папку, не в проверенную
     if any(ord(ch) < 32 for ch in path) or "${" in path:
         return False, "Недопустимые символы в пути"
+    raw_stripped = path.strip()
+    if _WIN_DEVICE_PREFIX_RE.match(raw_stripped):
+        return False, "Недопустимый системный путь устройства"
+    raw_lower = raw_stripped.lower()
+    is_unc = raw_lower.startswith("\\\\?\\unc\\") or (
+        bool(_WIN_UNC_PREFIX_RE.match(raw_stripped)) and not raw_lower.startswith("\\\\?\\")
+    )
+    if not allow_unc and is_unc:
+        return False, "Сетевые UNC-пути (\\\\server\\share) не поддерживаются — подключите диск как букву (например Z:\\)"
     # Префикс длинных путей Windows не должен обходить проверки: \\?\C:\Windows — это C:\Windows
-    p_str = _strip_long_prefix(path.strip())
+    p_str = _strip_long_prefix(raw_stripped)
     raw_norm = p_str.lower().replace("/", "\\")
 
     # Текстовые проверки Windows-путей — до is_absolute(), чтобы 'C:\' и 'C:\Windows'
     # отклонялись одинаково на любой платформе (CI гоняет тесты и на Linux)
     if _is_drive_root(raw_norm):
         return False, "Нельзя использовать корень диска целиком (укажите конкретную папку)"
+    if _WIN_USERS_ROOT_RE.match(raw_norm):
+        return False, "Нельзя использовать общую папку профилей целиком (укажите конкретную папку бэкапа)"
     if _WIN_SYSTEM_DIR_RE.match(raw_norm):
         return False, f"Системная папка запрещена: {p_str}"
 
@@ -748,7 +802,10 @@ def is_safe_download_dir(path: str) -> tuple[bool, str]:
 # ── Коллизии регистра на Windows ────────────────────────────────────────────
 
 
-def avoid_case_collision(local_path: str) -> str:
+def avoid_case_collision(
+    local_path: str,
+    dir_cache: dict[str, set[str]] | None = None,
+) -> str:
     """На Windows и macOS два файла foo.txt и FOO.txt — одно и то же.
     Если файл с таким именем (без учёта регистра) уже занят другим регистром — добавляем суффикс _1, _2 и т.д.
     Учитываем только реально существующие файлы.
@@ -762,15 +819,38 @@ def avoid_case_collision(local_path: str) -> str:
     long_parent = to_long_path(parent) if parent else ""
     if not parent or not os.path.isdir(long_parent):
         return local_path
-    try:
-        existing = os.listdir(long_parent)
-    except OSError:
-        return local_path
+    cache_key = path_key(parent) if dir_cache is not None else ""
+    existing = dir_cache.get(cache_key) if dir_cache is not None else None
+    if existing is None:
+        try:
+            existing = set(os.listdir(long_parent))
+        except OSError:
+            return local_path
+        if dir_cache is not None:
+            dir_cache[cache_key] = existing
     if name in existing:
         return local_path
     existing_lower = {e.lower(): e for e in existing}
+    if name.lower() not in existing_lower and dir_cache is not None:
+        try:
+            existing = set(os.listdir(long_parent))
+        except OSError:
+            return local_path
+        dir_cache[cache_key] = existing
+        if name in existing:
+            return local_path
+        existing_lower = {e.lower(): e for e in existing}
     if name.lower() in existing_lower:
-        return _suffix_path(local_path, existing_lower)
+        cand = _suffix_path(local_path, existing_lower)
+        if dir_cache is not None and os.path.lexists(to_long_path(cand)) and os.path.basename(cand) not in existing:
+            try:
+                existing = set(os.listdir(long_parent))
+            except OSError:
+                return cand
+            dir_cache[cache_key] = existing
+            existing_lower = {e.lower(): e for e in existing}
+            cand = _suffix_path(local_path, existing_lower)
+        return cand
     return local_path
 
 
@@ -798,7 +878,7 @@ def sqlite_ro_uri(db_path: str | os.PathLike) -> str:
 
 @contextmanager
 def sqlite_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Явная транзакция: BEGIN IMMEDIATE → COMMIT, при любой ошибке — ROLLBACK.
+    """Явная транзакция: BEGIN IMMEDIATE → COMMIT, при любой ошибке (вкл. COMMIT) — ROLLBACK.
 
     BEGIN IMMEDIATE сразу берёт блокировку на запись — в WAL-режиме это
     спасает от `database is locked` при нескольких писателях.
@@ -806,14 +886,13 @@ def sqlite_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
+        conn.execute("COMMIT")
     except BaseException:
         try:
             conn.execute("ROLLBACK")
         except sqlite3.Error:
             pass
         raise
-    else:
-        conn.execute("COMMIT")
 
 
 # ── Файлы и форматирование ──────────────────────────────────────────────────
@@ -988,105 +1067,40 @@ def filesystem_type(path: str) -> str | None:
     return None
 
 
-def _windows_fs_type(path: str) -> str | None:
-    import ctypes
+_WIN_KERNEL32 = None
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+def _windows_fs_type(path: str) -> str | None:
+    global _WIN_KERNEL32
+    import ctypes
+    from ctypes import wintypes
+
+    if _WIN_KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        k32.GetVolumePathNameW.restype = wintypes.BOOL
+        k32.GetVolumeInformationW.argtypes = [
+            wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPWSTR, wintypes.DWORD,
+        ]
+        k32.GetVolumeInformationW.restype = wintypes.BOOL
+        _WIN_KERNEL32 = k32
     volume = ctypes.create_unicode_buffer(1024)
-    if not kernel32.GetVolumePathNameW(path, volume, len(volume)):
+    if not _WIN_KERNEL32.GetVolumePathNameW(path, volume, len(volume)):
         return None
     name = ctypes.create_unicode_buffer(64)
-    if not kernel32.GetVolumeInformationW(volume.value, None, 0, None, None, None, name, len(name)):
+    if not _WIN_KERNEL32.GetVolumeInformationW(volume.value, None, 0, None, None, None, name, len(name)):
         return None
     return name.value or None
 
 
-def human_bytes(n: float) -> str:
-    n = float(n)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
-            return f"{n:.2f} {unit}"
-        n /= 1024
-    return f"{n:.2f} PB"
-
-
-def human_duration(seconds: float | None) -> str:
-    """Форматирует длительность в формат HH:MM:SS."""
-    if seconds is None or seconds < 0 or math.isnan(seconds):
-        return "00:00:00"
-    seconds = int(seconds)
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    s = seconds % 60
-    return f"{h:02d}:{m:02d}:{s:02d}"
-
-
-def human_duration_ru(seconds: float | None) -> str:
-    """Форматирует длительность в читаемый русский вид (1ч 02м 03с)."""
-    if seconds is None or seconds < 0 or math.isnan(seconds):
-        return "—"
-    seconds = int(seconds)
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    s = seconds % 60
-    if h > 0:
-        return f"{h}ч {m:02d}м {s:02d}с"
-    if m > 0:
-        return f"{m}м {s:02d}с"
-    return f"{s}с"
-
-
-def plural(n: int, one: str, few: str, many: str) -> str:
-    """Форма слова для числа: plural(3, "файл", "файла", "файлов") → «файла»."""
-    n = abs(int(n))
-    if n % 10 == 1 and n % 100 != 11:
-        return one
-    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
-        return few
-    return many
-
-
-def files_text(n: int) -> str:
-    """«1 234 файла»: тысячи разделены пробелом, слово — в нужной форме."""
-    return f"{int(n):,}".replace(",", " ") + " " + plural(n, "файл", "файла", "файлов")
-
-
-def hhmm(ts: float | None) -> str:
-    """Местное время «14:05»; пустая строка, если времени нет."""
-    return time.strftime("%H:%M", time.localtime(ts)) if ts else ""
-
-
-def deferred_round_text(waited: int, downloaded: int) -> str:
-    """Итог повтора отложенных файлов — по нему видно, оживают ли серверы Яндекса.
-
-    waited — сколько файлов ждали Яндекса перед попыткой, downloaded — сколько скачалось за неё.
-    Доля успешных попыток падает, когда живые файлы уже скачаны: остаются те, чьи серверы
-    молчат. Эта строка показывает именно повторы, а не общую долю.
-    """
-    of = f"{int(waited):,}".replace(",", " ") + " " + plural(waited, "файла", "файлов", "файлов")
-    if not downloaded:
-        return f"Яндекс пока не отдал ни одного из {of}, ждавших его: их серверы хранения ещё молчат"
-    got = f"{int(downloaded):,}".replace(",", " ")
-    share = f" ({downloaded * 100 // waited}%)" if 0 < downloaded <= waited else ""
-    return f"Из {of}, ждавших Яндекса, скачано {got}{share}"
-
-
-def utc_ts(value) -> float | None:
-    """downloaded_at из баз ('YYYY-MM-DD HH:MM:SS' или с 'T', время UTC) → секунды эпохи."""
-    if not value:
-        return None
-    try:
-        return float(calendar.timegm(time.strptime(str(value)[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")))
-    except ValueError:
-        return None
-
-
 def ensure_utf8_stdio() -> None:
-    """Переключает stdout/stderr в UTF-8 — кириллица в консоли Windows без крякозябр."""
+    """Переключает stdout/stderr в UTF-8 с errors='replace' — без падений на суррогатах и крякозябр."""
     for stream in (sys.stdout, sys.stderr):
         try:
             if hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8")
+                stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
 

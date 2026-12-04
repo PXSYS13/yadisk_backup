@@ -227,3 +227,12 @@ def test_cli_export_commands_work_without_token_or_cookies(tmp_path, monkeypatch
     monkeypatch.setattr(ud, "LOG_FILE", str(tmp_path / "logs" / "unlim.log"))
     assert ud.cmd_export(str(out_txt), status="downloaded", fmt="txt") == 0
     assert "Море_2025.jpg" in out_txt.read_text(encoding="utf-8")
+
+
+def test_demo_rows_include_trashed_and_csv_safe_handles_leading_spaces():
+    import webapp.file_list
+
+    rows = webapp.file_list._demo_rows("disk")
+    assert rows and all("trashed" in r and r["trashed"] is False for r in rows)
+    assert webapp.file_list._csv_safe("  =SUM(A1)").startswith("'")
+    assert webapp.file_list._csv_safe("+cmd").startswith("'")

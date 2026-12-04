@@ -25,12 +25,13 @@ from pathlib import Path
 import requests
 import urllib3
 
-PROJECT = Path(__file__).resolve().parent
+PROJECT = Path(__file__).resolve().parent.parent
 LOCAL_FILE = PROJECT / "supporters.json"
 REMOTE_URL = "https://raw.githubusercontent.com/PXSYS13/yadisk_backup/main/supporters.json"
 # Свежий список берём раз в 15 минут; если GitHub не ответил — пробуем снова через 5 минут
 CACHE_SEC = 900
 RETRY_SEC = 300
+FORCE_COOLDOWN_SEC = 30
 FETCH_TIMEOUT = (3, 5)
 MAX_BYTES = 256 * 1024
 MAX_ITEMS = 500
@@ -48,7 +49,7 @@ _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 
 _lock = threading.Lock()
-_cache: dict | None = None  # {"at": monotonic, "until": monotonic, "result": {...}}
+_cache: dict | None = None  # {"fetched_at": monotonic, "until": monotonic, "result": {...}}
 
 
 def _clean_text(value, limit: int) -> str:
@@ -217,15 +218,19 @@ def fetch_remote(url: str | None = None) -> dict | None:
         return None
 
 
-def get_supporters(now: float | None = None) -> dict:
+def get_supporters(now: float | None = None, *, force: bool = False) -> dict:
     """Список для «Нас поддерживают»: с GitHub, иначе последний полученный, иначе копия из программы.
 
     source: github | local — откуда список (для журнала и тестов).
+    force=True позволяет обновить с GitHub вручную (не чаще раза в FORCE_COOLDOWN_SEC).
     """
     global _cache
     now = time.monotonic() if now is None else now
     with _lock:
-        if _cache and now < _cache["until"]:
+        if _cache and (
+            (not force and now < _cache["until"])
+            or (force and now - _cache.get("fetched_at", 0.0) < FORCE_COOLDOWN_SEC)
+        ):
             return _cache["result"]
         stale = _cache["result"] if _cache and _cache["result"]["source"] == "github" else None
     remote = fetch_remote()
@@ -235,7 +240,7 @@ def get_supporters(now: float | None = None) -> dict:
         local = load_local() or {"updated": None, "supporters": []}
         result, until = stale or {**local, "source": "local"}, now + RETRY_SEC
     with _lock:
-        _cache = {"until": until, "result": result}
+        _cache = {"fetched_at": now, "until": until, "result": result}
     return result
 
 

@@ -183,23 +183,35 @@ def api_links_add(p: LinkAddPayload):
         public_url, sub = normalize_public_url(p.url)
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
+    existing = None
+    if paths.LINKS_DB_FILE.exists():
+        ro = None
+        try:
+            ro = connect_ro(paths.LINKS_DB_FILE, timeout=5)
+            existing = ro.execute(
+                "SELECT id, state FROM links WHERE url=?", (link_key(public_url, sub),)
+            ).fetchone()
+        except sqlite3.Error as e:
+            log.warning("ошибка чтения базы ссылок: %s", e)
+        finally:
+            if ro is not None:
+                ro.close()
+    meta, note = None, ""
+    if not existing or existing["state"] == "removed":
+        api = PublicApi(timeout=(5, 10))
+        try:
+            meta = api.meta(public_url, sub, limit=1)
+        except LinkError as e:
+            if e.link_level:
+                raise HTTPException(400, e.text) from None
+            note = "Яндекс сейчас не ответил — программа попробует сама"
+        finally:
+            close = getattr(getattr(api, "session", None), "close", None)
+            if callable(close):
+                close()
     conn = None
     try:
         conn = links_connect(paths.LINKS_DB_FILE)
-        existing = conn.execute("SELECT id, state FROM links WHERE url=?", (link_key(public_url, sub),)).fetchone()
-        meta, note = None, ""
-        if not existing or existing["state"] == "removed":
-            api = PublicApi(timeout=(5, 10))
-            try:
-                meta = api.meta(public_url, sub, limit=1)
-            except LinkError as e:
-                if e.link_level:
-                    raise HTTPException(400, e.text) from None
-                note = "Яндекс сейчас не ответил — программа попробует сама"
-            finally:
-                close = getattr(getattr(api, "session", None), "close", None)
-                if callable(close):
-                    close()
         link_id, new = add_link(conn, public_url, sub, meta)
         poke(conn)
     except sqlite3.Error as e:

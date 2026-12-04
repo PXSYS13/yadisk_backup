@@ -6,7 +6,6 @@ import ctypes
 import errno
 import hashlib
 import logging
-from logging.handlers import RotatingFileHandler
 import math
 import os
 import re
@@ -20,6 +19,13 @@ import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+
+from utils import (
+    _WIN_RESERVED as _ROOT_WIN_RESERVED,
+    WindowsSafeRotatingFileHandler,  # noqa: F401 — реэкспорт общего хендлера
+    is_safe_dir as _root_is_safe_dir,
+    is_symlink_or_junction as _root_is_symlink_or_junction,
+)
 
 log = logging.getLogger("photo_sorter")
 
@@ -49,24 +55,7 @@ RUSSIAN_MONTHS: dict[int, str] = {
 _FORBIDDEN_NAME_CHARS = re.compile(r'[\x00-\x1f<>:"|?*\\/]+')
 _URL_REDACT_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _WIN_LONG_DRIVE_RE = re.compile(r"^\\\\\?\\[A-Za-z]:\\")
-_REPARSE_SYMLINK_TAGS: tuple[int, ...] = tuple(
-    tag
-    for tag in (
-        getattr(stat, "IO_REPARSE_TAG_SYMLINK", None),
-        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None),
-    )
-    if tag is not None
-)
-_WIN_RESERVED_NAMES = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
+_WIN_RESERVED_NAMES = frozenset(_ROOT_WIN_RESERVED)
 
 
 class CancelledError(Exception):
@@ -100,10 +89,75 @@ def redact_urls(text: str) -> str:
     return _URL_REDACT_RE.sub(_mask, text)
 
 
+def _project_root_dir() -> Path:
+    try:
+        from webapp import paths as _app_paths
+
+        return Path(_app_paths.PROJECT)
+    except Exception:  # noqa: BLE001
+        return Path(__file__).resolve().parent.parent
+
+
+def _key_is_strictly_inside(child_key: str, root_key: str) -> bool:
+    if child_key == root_key:
+        return False
+    try:
+        return os.path.commonpath([child_key, root_key]) == root_key
+    except ValueError:
+        return False
+
+
+def _reject_project_dirs(abs_path: str, *, reject_ancestors: bool = True) -> None:
+    proj = _project_root_dir()
+    proj_abs = path_key(os.path.abspath(str(proj)))
+    try:
+        proj_real = path_key(os.path.realpath(to_long_path(str(proj))))
+    except OSError:
+        proj_real = proj_abs
+    dl_abs = path_key(os.path.abspath(str(proj / "downloads")))
+    try:
+        dl_real = path_key(os.path.realpath(to_long_path(str(proj / "downloads"))))
+    except OSError:
+        dl_real = dl_abs
+
+    candidates: list[str] = [path_key(abs_path)]
+    try:
+        rp = path_key(os.path.realpath(to_long_path(abs_path)))
+        if rp not in candidates:
+            candidates.append(rp)
+    except OSError:
+        pass
+
+    roots = [(proj_abs, dl_abs)]
+    if (proj_real, dl_real) != (proj_abs, dl_abs):
+        roots.append((proj_real, dl_real))
+
+    for cand in candidates:
+        for p_root, dl_root in roots:
+            if cand == p_root:
+                raise ValueError("Нельзя использовать папку самой программы")
+            if _key_is_strictly_inside(cand, p_root):
+                if cand == dl_root or _key_is_strictly_inside(cand, dl_root):
+                    continue
+                raise ValueError(
+                    "Нельзя использовать служебную папку программы — "
+                    "выберите папку вне каталога программы или подпапку downloads"
+                )
+            if reject_ancestors and _key_is_strictly_inside(p_root, cand):
+                raise ValueError(
+                    "Нельзя использовать родительскую папку каталога программы — "
+                    "выберите отдельную папку"
+                )
+
+
 def validate_dir_safe(
-    raw_path: str, *, label: str = "папка", allow_unc: bool = False
+    raw_path: str,
+    *,
+    label: str = "папка",
+    allow_unc: bool = False,
+    must_exist: bool = False,
 ) -> str:
-    """Проверяет, что путь папки безопасен (без управляющих символов, UNC/device путей)."""
+    """Проверяет, что путь папки безопасен (is_safe_dir, без UNC/device и каталога программы)."""
     if not isinstance(raw_path, str):
         raise ValueError(f"Некорректный путь ({label})")
     cleaned = raw_path.strip()
@@ -117,6 +171,7 @@ def validate_dir_safe(
         if (
             upper.startswith("\\\\.\\")
             or upper.startswith("\\\\??\\")
+            or upper.startswith("\\??\\")
             or upper.startswith("\\\\?\\UNC\\")
         ):
             raise ValueError(
@@ -136,7 +191,11 @@ def validate_dir_safe(
                 "Сетевые UNC-пути (\\\\сервер\\папка) отключены; подключите папку как локальный диск"
             )
 
-    abs_path = os.path.abspath(cleaned)
+    ok, reason = _root_is_safe_dir(cleaned, must_exist=must_exist, allow_unc=allow_unc)
+    if not ok:
+        raise ValueError(reason)
+
+    abs_path = os.path.abspath(strip_long_prefix(cleaned))
     if not allow_unc:
         # Проверяем ближайшего существующего предка на разрешение в UNC/device (например, через symlink)
         cur = strip_long_prefix(abs_path)
@@ -164,6 +223,8 @@ def validate_dir_safe(
             if not parent or parent == cur:
                 break
             cur = parent
+
+    _reject_project_dirs(abs_path, reject_ancestors=True)
     return abs_path
 
 
@@ -180,25 +241,7 @@ def is_symlink_or_junction(
     path: str | os.PathLike[str], st: os.stat_result | None = None
 ) -> bool:
     """Возвращает True для симлинков и Windows NTFS junction / mount points."""
-    lp = to_long_path(os.fspath(path))
-    if st is None:
-        try:
-            st = os.lstat(lp)
-        except OSError:
-            return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    reparse_tag = getattr(st, "st_reparse_tag", 0)
-    if reparse_tag and reparse_tag in _REPARSE_SYMLINK_TAGS:
-        return True
-    isjunction = getattr(os.path, "isjunction", None)
-    if callable(isjunction):
-        try:
-            if isjunction(lp):
-                return True
-        except OSError:
-            pass
-    return False
+    return _root_is_symlink_or_junction(path, st=st)
 
 
 def to_long_path(path: str) -> str:
@@ -360,7 +403,7 @@ _FATAL_STORAGE_WINERRORS: frozenset[int] = frozenset({112, 39, 19, 21})
 
 
 def is_sqlite_disk_error(exc: BaseException) -> bool:
-    """Фатальные ошибки SQLite (переполнение диска, I/O, повреждение БД, блокировка)."""
+    """Фатальные ошибки SQLite (переполнение диска, I/O, повреждение БД)."""
     if not isinstance(exc, sqlite3.DatabaseError):
         return False
     low = str(exc).lower()
@@ -372,7 +415,6 @@ def is_sqlite_disk_error(exc: BaseException) -> bool:
             "readonly database",
             "unable to open database",
             "database disk image is malformed",
-            "database is locked",
             "not a database",
         )
     )
@@ -684,54 +726,3 @@ def keep_awake() -> Iterator[None]:
                     caffeinate.wait(timeout=2)
             except OSError as e:
                 log.debug("keep_awake caffeinate stop error: %s", e)
-
-
-class WindowsSafeRotatingFileHandler(RotatingFileHandler):
-    """RotatingFileHandler, не теряющий записи и бэкапы при WinError 32 (файл открыт на чтение)."""
-
-    def __init__(
-        self,
-        filename: str | os.PathLike[str],
-        maxBytes: int = 5 * 1024 * 1024,
-        backupCount: int = 3,
-        encoding: str = "utf-8",
-        delay: bool = True,
-    ) -> None:
-        super().__init__(
-            os.fspath(filename),
-            mode="a",
-            maxBytes=maxBytes,
-            backupCount=backupCount,
-            encoding=encoding,
-            delay=delay,
-        )
-
-    def doRollover(self) -> None:
-        if getattr(self, "_in_rollover", False):
-            return
-        self._in_rollover = True
-        try:
-            if self.stream:
-                self.stream.close()
-                self.stream = None
-            if self.backupCount > 0:
-                try:
-                    for i in range(self.backupCount - 1, 0, -1):
-                        sfn = self.rotation_filename(f"{self.baseFilename}.{i}")
-                        dfn = self.rotation_filename(f"{self.baseFilename}.{i + 1}")
-                        if os.path.exists(sfn):
-                            os.replace(sfn, dfn)
-                    dfn = self.rotation_filename(f"{self.baseFilename}.1")
-                    if os.path.exists(self.baseFilename):
-                        os.replace(self.baseFilename, dfn)
-                except OSError as exc:
-                    if getattr(exc, "winerror", None) != 32:
-                        log.warning(
-                            "Не удалось выполнить ротацию файла лога %s: %s",
-                            self.baseFilename,
-                            exc,
-                        )
-            if not self.delay and self.stream is None:
-                self.stream = self._open()
-        finally:
-            self._in_rollover = False

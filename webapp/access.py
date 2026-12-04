@@ -40,8 +40,9 @@ router = APIRouter()
 # Так не накапливаются старые токены в памяти.
 _token_cache_lock = threading.Lock()
 _token_check_cache: dict = {"token": None, "at": 0.0, "data": None}
+_token_cache_gen: int = 0
 _TOKEN_TTL = 30  # секунд
-_token_refreshing = threading.Event()
+_token_refreshing: bool = False
 _cookies_cache_lock = threading.Lock()
 _cookies_cache: dict = {"key": None, "at": 0.0, "data": None}
 _COOKIES_TTL = 5.0
@@ -49,7 +50,9 @@ _COOKIES_TTL = 5.0
 
 def invalidate_token_cache() -> None:
     """Сбрасывает кэш проверки ключа — например, после удаления ключа или продления подписки."""
+    global _token_cache_gen
     with _token_cache_lock:
+        _token_cache_gen += 1
         _token_check_cache.update({"token": None, "at": 0.0, "data": None})
 
 
@@ -85,8 +88,8 @@ def _overdraft_status(cli) -> dict:
             "msg": "Диск переполнен — Яндекс закрыл программам доступ к нему, пока не продлена подписка",
             "used": acc.get("used"), "total": acc.get("total"), "login": acc.get("login"),
             "account": acc or None}
-    log.warning("Диск переполнен, Яндекс закрыл доступ по ключу: %s, занято %s из %s",
-                data["login"], data["used"], data["total"])
+    log.warning("Диск переполнен, Яндекс закрыл доступ по ключу: занято %s из %s",
+                data["used"], data["total"])
     return data
 
 
@@ -102,10 +105,34 @@ def _token_data(cli) -> dict:
         return {"ok": False, "msg": "Токен невалиден: Яндекс ответил, что он не действует. "
                                    "Скопируйте токен заново целиком."}
     acc = account_info(cli)
-    log.info("токен проверен: %s, занято %s из %s, безлимит %s", acc["login"],
+    log.info("токен проверен: занято %s из %s, безлимит %s",
              acc["used"], acc["total"], acc["photo_unlim"])
     return {"ok": True, "msg": "OK", "used": acc["used"], "total": acc["total"],
             "photo_unlim": acc["photo_unlim"], "login": acc["login"], "account": acc}
+
+
+def _probe_token(token: str) -> dict:
+    """Проверяет токен у Яндекса напрямую, не читая и не меняя глобальный кэш."""
+    if not token or token.startswith("AQAAA_paste"):
+        return {"ok": False, "msg": "Токен не задан"}
+    try:
+        # Человек ждёт ответа (первый экран, «Сохранить мои файлы», отчёт): короткие таймауты.
+        # С таймаутами скачивания проверка во время сбоя Яндекса висела бы до получаса
+        cli = make_browse_client(token)
+        try:
+            return _token_data(cli)
+        finally:
+            cli.close()
+    except (yadisk.exceptions.UnauthorizedError, yadisk.exceptions.ForbiddenError) as e:
+        data = {"ok": False, "msg": f"Токен не принят Яндексом: {type(e).__name__}{api_error_details(e)}"}
+        log.warning("токен отклонён: %s", data["msg"])
+        return data
+    except Exception as e:
+        # Сеть, 50x, таймаут: Яндекс не ответил — это не значит, что токен плохой
+        data = {"ok": False, "unreachable": True,
+                "msg": f"Яндекс не ответил на проверку токена ({type(e).__name__}). Повторю позже."}
+        log.warning("проверка токена не удалась: %s: %s%s", type(e).__name__, e, api_error_details(e))
+        return data
 
 
 def check_token(token: str) -> dict:
@@ -118,25 +145,15 @@ def check_token(token: str) -> dict:
                 and now - _token_check_cache["at"] < _TOKEN_TTL
                 and _token_check_cache["data"] is not None):
             return _token_check_cache["data"]
-    try:
-        # Человек ждёт ответа (первый экран, «Сохранить мои файлы», отчёт): короткие таймауты.
-        # С таймаутами скачивания проверка во время сбоя Яндекса висела бы до получаса
-        cli = make_browse_client(token)
-        try:
-            data = _token_data(cli)
-        finally:
-            cli.close()
-    except (yadisk.exceptions.UnauthorizedError, yadisk.exceptions.ForbiddenError) as e:
-        data = {"ok": False, "msg": f"Токен не принят Яндексом: {type(e).__name__}{api_error_details(e)}"}
-        log.warning("токен отклонён: %s", data["msg"])
-    except Exception as e:
-        # Сеть, 50x, таймаут: Яндекс не ответил — это не значит, что токен плохой
-        data = {"ok": False, "unreachable": True,
-                "msg": f"Яндекс не ответил на проверку токена ({type(e).__name__}). Повторю позже."}
-        log.warning("проверка токена не удалась: %s: %s%s", type(e).__name__, e, api_error_details(e))
+        gen = _token_cache_gen
+    data = _probe_token(token)
     with _token_cache_lock:
-        _token_check_cache.update({"token": token, "at": time.time(), "data": data})
+        if _token_cache_gen == gen:
+            _token_check_cache.update({"token": token, "at": time.time(), "data": data})
     return data
+
+
+_default_check_token = check_token
 
 
 def token_snapshot(token: str) -> dict:
@@ -145,28 +162,35 @@ def token_snapshot(token: str) -> dict:
     /api/status опрашивается раз в 1,5 с: ждать ответа Яндекса там нельзя — во время
     сбоев проверка висит минутами, и весь интерфейс замирает.
     """
+    global _token_refreshing
+    start_refresh = False
+    gen = 0
     with _token_cache_lock:
         hit = _token_check_cache["token"] == token and _token_check_cache["data"] is not None
         cached_at = _token_check_cache["at"]
         cached_data = _token_check_cache["data"]
+        if hit and time.time() - cached_at >= _TOKEN_TTL and not _token_refreshing:
+            _token_refreshing = True
+            start_refresh = True
+            gen = _token_cache_gen
     if hit:
-        if time.time() - cached_at >= _TOKEN_TTL and not _token_refreshing.is_set():
-            _token_refreshing.set()
-
-            def refresh():
+        if start_refresh:
+            def refresh() -> None:
+                global _token_refreshing
                 try:
-                    # Если пока шёл сетевой запрос, человек сохранил другой токен — старый кэш не возвращаем
-                    with _token_cache_lock:
-                        if _token_check_cache["token"] not in (None, token):
-                            return
                     fresh = check_token(token)
                     with _token_cache_lock:
-                        if _token_check_cache["token"] == token:
-                            _token_check_cache["data"] = fresh
+                        if _token_cache_gen == gen and _token_check_cache["token"] in (None, token):
+                            _token_check_cache.update({"token": token, "at": time.time(), "data": fresh})
                 finally:
-                    _token_refreshing.clear()
+                    with _token_cache_lock:
+                        _token_refreshing = False
 
-            threading.Thread(target=refresh, daemon=True).start()
+            try:
+                threading.Thread(target=refresh, daemon=True).start()
+            except RuntimeError:
+                with _token_cache_lock:
+                    _token_refreshing = False
         return cached_data
     return check_token(token)  # первый раз — синхронно
 
@@ -367,14 +391,9 @@ class CookiesPayload(BaseModel):
 def api_check_token(payload: TokenPayload):
     """Проверка без сохранения (не перезаписывает кэш сохранённого ключа)."""
     tok = normalize_token(payload.token)
-    with _token_cache_lock:
-        prev = dict(_token_check_cache)
-    res = check_token(tok)
-    if prev["token"] and prev["token"] != tok:
-        with _token_cache_lock:
-            if _token_check_cache["token"] == tok:
-                _token_check_cache.update(prev)
-    return res
+    if check_token is not _default_check_token:
+        return check_token(tok)
+    return _probe_token(tok)
 
 
 @router.post("/api/config/token")
@@ -382,10 +401,13 @@ def api_set_token(payload: TokenPayload):
     token = normalize_token(payload.token)
     if not token:
         raise HTTPException(400, "Пустой токен")
-    config.env_set("YA_DISK_TOKEN", token)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in token) or "${" in token:
+        raise HTTPException(400, "Токен содержит недопустимые символы")
+    config.env_set_verified("YA_DISK_TOKEN", token)
+    invalidate_token_cache()
     check = check_token(token)
     log.info("токен сохранён (%s): %s", config.mask_token(token),
-             check.get("login") if check.get("ok") else check.get("msg"))
+             "OK" if check.get("ok") else check.get("msg"))
     if check.get("ok") or check.get("unreachable"):
         _resume_branch("disk")
     return {"ok": True, "check": check}
@@ -393,15 +415,18 @@ def api_set_token(payload: TokenPayload):
 
 def _resume_branch(source: str) -> None:
     """Ветка спасения ждала нового ключа или доступа — пусть качает дальше."""
-    from webapp.rescue import rescue  # rescue импортирует access: импорт здесь, а не наверху
+    from webapp import rescue as rescue_mod  # rescue импортирует access: импорт здесь, а не наверху
 
-    rescue.resume_access(source)
+    rescue_mod.rescue.resume_access(source)
 
 
 @router.post("/api/config/token/clear")
 def api_clear_token():
-    if paths.ENV_FILE.exists():
-        config.env_set("YA_DISK_TOKEN", "", quote_mode="never")
+    with config.ENV_LOCK:
+        if paths.ENV_FILE.exists():
+            config.env_set("YA_DISK_TOKEN", "", quote_mode="never")
+        os.environ["YA_DISK_TOKEN"] = ""
+        config._env_cache["key"] = None
     invalidate_token_cache()
     log.info("токен удалён пользователем")
     return {"ok": True}

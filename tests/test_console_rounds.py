@@ -309,3 +309,57 @@ def test_unlim_worker_wait_stops_when_a_person_is_needed(monkeypatch):
     monkeypatch.setattr(uw.Worker, "authorize", need_cookies)
     monkeypatch.setattr(uw, "count_deferred", lambda db: 0)
     assert uw._run_rounds(uw.Worker(1)) == utils.EXIT_AUTH
+
+
+def test_scan_if_empty_returns_outage_when_unreadable_and_zero_pending(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "state.db"
+    monkeypatch.setattr(main, "make_client", lambda token: _Client({}))
+
+    def scan_unreadable_empty(client, state, root, on_note):
+        on_note("unreadable_folders", ["disk:/Фото"])
+        return 0, 0
+
+    monkeypatch.setattr(main, "scan_tree", scan_unreadable_empty)
+    with State(str(db)) as st:
+        args = argparse.Namespace(no_scan=False, root="/")
+        assert main._scan_if_empty({"token": "t"}, st, args) == utils.EXIT_OUTAGE
+    assert "server_50x |" in capsys.readouterr().out
+
+    def scan_unreadable_partial(client, state, root, on_note):
+        state.mark_pending("disk:/ok.jpg", 10, None)
+        on_note("unreadable_folders", ["disk:/Фото"])
+        return 1, 10
+
+    monkeypatch.setattr(main, "scan_tree", scan_unreadable_partial)
+    with State(str(db)) as st:
+        assert main._scan_if_empty({"token": "t"}, st, argparse.Namespace(no_scan=False, root="/")) is None
+
+
+def test_setup_logging_uses_windows_safe_handler_and_closes_previous(tmp_path, monkeypatch):
+    import logging
+
+    monkeypatch.setattr(main, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(main, "LOG_FILE", tmp_path / "logs" / "backup.log")
+    root = logging.getLogger("yadisk_backup")
+    try:
+        main.setup_logging("INFO")
+        first_file_handlers = [h for h in root.handlers if isinstance(h, utils.WindowsSafeRotatingFileHandler)]
+        assert len(first_file_handlers) == 1
+        first_h = first_file_handlers[0]
+        main.setup_logging("DEBUG")
+        assert first_h.stream is None or first_h.stream.closed
+        assert len([h for h in root.handlers if isinstance(h, utils.WindowsSafeRotatingFileHandler)]) == 1
+    finally:
+        utils.close_logger_handlers(root)
+
+
+def test_cmd_stats_and_cmd_verify_do_not_create_empty_db(tmp_path, monkeypatch, capsys):
+    missing_db = tmp_path / "state.db"
+    monkeypatch.setattr(main, "DB_FILE", missing_db)
+    assert main.cmd_stats({}, argparse.Namespace()) == 0
+    assert not missing_db.exists()
+    assert "ещё не создана" in capsys.readouterr().out
+
+    assert main.cmd_verify({}, argparse.Namespace(full=False)) == 0
+    assert not missing_db.exists()
+    assert "проверять нечего" in capsys.readouterr().out

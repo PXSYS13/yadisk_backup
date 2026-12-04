@@ -562,3 +562,148 @@ def test_collect_via_list_refreshes_expired_sk_midway(unlim_db, monkeypatch):
     monkeypatch.setattr(ud, "get_sk_uid", lambda s: ("fresh_sk", "uid"))
     assert ud.collect_via_list(object(), "old_sk", "uid") == 3
     assert sk_seen == [(0, "old_sk"), (2, "old_sk"), (2, "fresh_sk")]
+
+
+def test_api_call_does_not_sleep_after_final_attempt_and_scrubs_urls(monkeypatch, caplog):
+    import logging
+
+    sleeps = []
+    monkeypatch.setattr(uc.time, "sleep", sleeps.append)
+
+    class Fail500:
+        def post(self, url, params=None, json=None, timeout=120):
+            return type(
+                "R", (),
+                {"status_code": 502, "text": "err https://s1.storage.yandex.net/secret?sig=TOPSECRET", "headers": {}},
+            )()
+
+    with caplog.at_level(logging.WARNING, logger="unlim"):
+        with pytest.raises(RuntimeError) as exc:
+            uc.api_call(Fail500(), "sk", "1", "mpfs/list", retries=3)
+    assert len(sleeps) == 2  # спали только между попытками (после 1-й и 2-й), не после 3-й
+    assert "TOPSECRET" not in str(exc.value)
+
+    sleeps.clear()
+
+    class BoomSess:
+        def post(self, url, params=None, json=None, timeout=120):
+            raise RuntimeError("broken https://s1.storage.yandex.net/p?token=SECRET2")
+
+    with caplog.at_level(logging.WARNING, logger="unlim"):
+        with pytest.raises(RuntimeError) as exc2:
+            uc.api_call(BoomSess(), "sk", "1", "mpfs/list", retries=2)
+    assert len(sleeps) == 1
+    assert "SECRET2" not in str(exc2.value)
+    assert any("mpfs/list ошибка" in r.getMessage() and "SECRET2" not in r.getMessage() for r in caplog.records)
+
+
+def test_connect_unlim_db_isolation_none_and_closes_on_error(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "u.db")
+    c = uc.connect_unlim_db(db_path)
+    try:
+        assert c.isolation_level is None
+    finally:
+        c.close()
+
+    closed = []
+
+    class BadConn:
+        row_factory = None
+
+        def execute(self, sql):
+            raise sqlite3.OperationalError("pragma failed")
+
+        def close(self):
+            closed.append(1)
+
+    monkeypatch.setattr(uc.sqlite3, "connect", lambda *a, **kw: BadConn())
+    with pytest.raises(sqlite3.OperationalError, match="pragma failed"):
+        uc.connect_unlim_db(db_path)
+    assert closed == [1]
+
+
+def test_make_session_sets_secure_cookies_and_missing_required_cookies_domain_alignment():
+    s = uc.make_session({"Session_id": "s1", "yandexuid": "u1", "sessionid2": "s2"})
+    cookies = list(s.cookies)
+    assert cookies and all(c.secure for c in cookies)
+    s.close()
+
+    split_domains = [
+        {"name": "Session_id", "value": "s1", "domain": ".yandex.ru"},
+        {"name": "sessionid2", "value": "s2", "domain": ".yandex.ru"},
+        {"name": "yandexuid", "value": "u1", "domain": ".yandex.com"},
+    ]
+    assert uc.missing_required_cookies(split_domains) == ["yandexuid"]
+
+    mixed_foreign = [
+        {"name": "Session_id", "value": "s1", "domain": ".yandex.ru"},
+        {"name": "sessionid2", "value": "s2", "domain": ".yandex.ru"},
+        {"name": "yandexuid", "value": "u1", "domain": "passport.yandex.ru"},
+    ]
+    assert uc.missing_required_cookies(mixed_foreign) == ["yandexuid"]
+
+    all_single_domain = [
+        {"name": "Session_id", "value": "s1", "domain": ".yandex.kz"},
+        {"name": "sessionid2", "value": "s2", "domain": ".yandex.kz"},
+        {"name": "yandexuid", "value": "u1", "domain": ".yandex.kz"},
+    ]
+    assert uc.missing_required_cookies(all_single_domain) == []
+
+
+def test_unlim_verify_cache_logs_read_error_and_normalizes_writes(tmp_path, caplog):
+    import logging
+    from utils import path_key
+
+    bad_db = tmp_path / "corrupt.db"
+    bad_db.write_bytes(b"not a sqlite file")
+    with caplog.at_level(logging.WARNING, logger="unlim"):
+        assert uc.get_unlim_verify_cache(str(bad_db)) == {}
+    assert any("unlim_verify_cache" in r.getMessage() for r in caplog.records)
+
+    good_db = str(tmp_path / "good.db")
+    p1 = str(tmp_path / "Sub" / "A.JPG")
+    p2 = str(tmp_path / "Sub" / "." / "A.JPG")
+    uc.save_unlim_verify_cache([(p1, 10, 100, "a" * 32), (p2, 10, 200, "b" * 32)], good_db)
+    con = sqlite3.connect(good_db)
+    rows = con.execute("SELECT local_path, mtime_ns, md5 FROM unlim_verify_cache").fetchall()
+    con.close()
+    assert rows == [(path_key(p1), 200, "b" * 32)]
+
+
+def test_unlim_download_close_db_photoslice_partial_and_non_disk_sqlite_error(unlim_db, monkeypatch, capsys):
+    from utils import EXIT_PARTIAL
+
+    ud = unlim_db
+    # 1. close_db() закрывает соединение и сбрасывает _tls.c
+    assert ud.db() is not None
+    ud.close_db()
+    assert getattr(ud._tls, "c", None) is None
+
+    # 2. collect_via_photoslice возвращает EXIT_OUTAGE при failed_batches > 0, даже если added_total > 0
+    monkeypatch.setattr(ud, "CLUSTER_BATCH", 1)
+    monkeypatch.setattr(ud, "init_snapshot", lambda s, sk, uid: "ps1")
+    monkeypatch.setattr(ud, "get_all_clusters", lambda s, sk, uid, psid: [{"id": "c1", "size": 1}, {"id": "c2", "size": 1}])
+    monkeypatch.setattr(ud.time, "sleep", lambda _: None)
+
+    def flaky_clusters(s, sk, uid, psid, batch):
+        if batch[0]["cluster_id"] == "c1":
+            return 1
+        raise RuntimeError("HTTP 502")
+
+    monkeypatch.setattr(ud, "fetch_cluster_resources", flaky_clusters)
+    assert ud.collect_via_photoslice(None, "sk", "uid") == EXIT_OUTAGE
+
+    # 3. Не-дисковая sqlite3.Error не маскируется под server_50x
+    monkeypatch.setattr(ud, "load_cookies", lambda: {})
+    monkeypatch.setattr(ud, "make_session", lambda cookies: type("S", (), {"close": lambda self: None})())
+    monkeypatch.setattr(ud, "get_sk_uid", lambda s: ("sk", "uid"))
+    monkeypatch.setattr(ud, "api_call", lambda *a, **k: [{"type": "dir", "path": "/photounlim"}, _unlim_item("a.jpg", 10)])
+
+    def malformed(_items):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(ud, "save_listed_files", malformed)
+    assert ud.cmd_collect() == EXIT_PARTIAL
+    out = capsys.readouterr().out
+    assert "server_50x" not in out and "Ошибка локальной базы" in out
+    assert getattr(ud._tls, "c", None) is None  # close_db() вызвался в finally

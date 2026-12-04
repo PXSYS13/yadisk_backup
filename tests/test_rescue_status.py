@@ -291,3 +291,27 @@ def test_status_endpoint_carries_rescue(monkeypatch):
     client = TestClient(webui.app, headers={"Host": "localhost:8000"})
     r = client.get("/api/status").json()["rescue"]
     assert r["schema"] == 1 and set(r["sources"]) == {"disk", "unlim"}
+
+
+def test_build_rescue_status_preserves_zero_timestamp():
+    """now=0.0 не должен подменяться текущим time.time()."""
+    r = build(
+        rescue_st(running=True, disk={"state": "downloading", "state_since": -100.0}),
+        disk_db=db(total=5, pending=5),
+        live={"disk": {"recent": {"window_sec": 300, "checked": 2, "done": 2}}},
+        now=0.0,
+    )
+    # При now=0.0 span = min(300, 0 - (-100)) = 100; при баге `now or time.time()` было бы 300
+    assert r["sources"]["disk"]["recent"]["window_sec"] == 100
+
+
+def test_rescue_view_helpers_exist_and_agree_with_build():
+    """Декомпозиция build_rescue_status на 4 чистых помощника сохраняет контракт."""
+    for name in ("_resolve_screen_state", "_resolve_action", "_resolve_headline", "_build_summary"):
+        assert callable(getattr(webapp.rescue_view, name))
+    r = build(
+        rescue_st(running=True, disk={"state": "downloading"}),
+        disk_db=db(total=10, downloaded=4, pending=6, bytes_total=1000, bytes_done=400),
+    )
+    assert r["state"] == "running" and r["sources"]["disk"]["state"] == "downloading"
+    assert r["summary"]["downloaded_files"] == 4 and r["summary"]["selected_files"] == 10

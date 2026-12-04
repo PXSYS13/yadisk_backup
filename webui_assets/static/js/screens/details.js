@@ -8,12 +8,13 @@
   let problems = null;
   let problemsAt = 0;
   let problemsSeq = 0;
+  let lastDetSnap = null;
 
   async function loadProblems() {
     problemsAt = Date.now();
     const want = source;
     const seq = ++problemsSeq;
-    const res = await App.api.get(`/api/${want}/failed?limit=300`);
+    const res = await App.api.get(`/api/${want}/failed?limit=300${App.demo ? `&demo=${encodeURIComponent(App.demo)}` : ''}`);
     if (want !== source || seq !== problemsSeq) return; // пока ждали ответа, открыли другой источник или пошёл новый запрос
     const data = res.ok && res.data ? res.data : null;
     const error = data ? data.error : res.error || 'Не получилось';
@@ -41,7 +42,7 @@
         <td><span class="badge ${x.state === 'deferred' ? 'wait' : 'err'}">${x.state === 'deferred' ? 'ждёт Яндекса' : 'не скачался'}</span></td>
         <td class="small muted">${esc(x.state === 'deferred' ? 'сервер Яндекса не отвечает' : x.reason)}</td></tr>`).join('');
     App.html(box, `<ul class="reasons">${reasons}</ul>
-      ${failed ? `<div class="row" style="margin-bottom:14px"><button class="primary" data-action="retry-failed" data-source="${source}">${App.icon('refresh')}Повторить не скачавшиеся</button>
+      ${failed ? `<div class="row" style="margin-bottom:14px"><button type="button" class="primary" data-action="retry-failed" data-source="${source}">${App.icon('refresh')}Повторить не скачавшиеся</button>
         <span class="tiny">Файлы, которые ждут Яндекса, программа повторяет сама.</span></div>` : ''}
       <div class="scroll"><table class="list"><thead><tr><th>Файл</th><th>Размер</th><th>Состояние</th><th>Почему</th></tr></thead>
       <tbody>${rows}</tbody></table></div>
@@ -72,9 +73,9 @@
     const items = parts.map((p, i) => {
       acc += `/${p}`;
       return i === parts.length - 1 ? `<b>${esc(p)}</b>`
-        : `<button class="link" data-action="fp-open" data-path="${esc(acc)}">${esc(p)}</button>`;
+        : `<button type="button" class="link" data-action="fp-open" data-path="${esc(acc)}">${esc(p)}</button>`;
     });
-    return `<nav class="crumbs" aria-label="Папка"><button class="link" data-action="fp-open" data-path="disk:/">Весь Диск</button>` +
+    return `<nav class="crumbs" aria-label="Папка"><button type="button" class="link" data-action="fp-open" data-path="disk:/">Весь Диск</button>` +
       items.map((x) => `<span aria-hidden="true">›</span>${x}`).join('') + '</nav>';
   }
 
@@ -97,18 +98,18 @@
       seg('done', f.done)}${seg('work', f.waiting)}${seg('wait', f.deferred)}${seg('fail', f.failed)}</div>` : '';
     const label = `${App.icon(title ? 'file' : 'folder')}<span class="fp-label">${esc(title || f.name)}</span>`;
     const name = f.has_sub
-      ? `<button class="link fp-name" data-action="fp-open" data-path="${esc(f.path)}" title="Показать папки внутри">${label}${App.icon('chevron')}</button>`
+      ? `<button type="button" class="link fp-name" data-action="fp-open" data-path="${esc(f.path)}" title="Показать папки внутри">${label}${App.icon('chevron')}</button>`
       : `<span class="fp-name">${label}</span>`;
     const meta = f.files ? `${fmt.num(f.done)} из ${fmt.filesOf(f.files)} · ${fmt.bytes(f.bytes_done)} из ${fmt.bytes(f.bytes)}`
       : `${fmt.files(f.excluded)} — ${fmt.plural(f.excluded, 'не выбран', 'не выбраны', 'не выбраны')} в «Настройках»`;
     let tail = '';
     if (f.complete && f.on_disk) {
-      tail = `<button class="small ghost" data-action="open-disk-folder" data-path="${esc(f.path)}">${App.icon('folder')}Открыть папку</button>`;
+      tail = `<button type="button" class="small ghost" data-action="open-disk-folder" data-path="${esc(f.path)}">${App.icon('folder')}Открыть папку</button>`;
     } else if (f.complete && f.on_disk === false) {
       tail = '<span class="tiny">в папке скачивания её уже нет</span>';
     }
     if (f.path && (f.files || f.excluded)) {
-      tail = `<span class="row" style="gap:6px"><button class="small ghost" data-action="fp-files" data-path="${esc(f.path)}">${App.icon('list')}Файлы</button>${tail}</span>`;
+      tail = `<span class="row" style="gap:6px"><button type="button" class="small ghost" data-action="fp-files" data-path="${esc(f.path)}">${App.icon('list')}Файлы</button>${tail}</span>`;
     }
     return `<li class="fp-row"><div class="fp-top">${name}<span class="fp-badges">${badges}</span></div>${bar}
       <div class="fp-meta"><span>${meta}</span>${tail}</div></li>`;
@@ -191,9 +192,12 @@
     const bad = (sum.size || 0) + (sum.md5 || 0);
     const noMd5 = sum.no_md5 ? ` У ${filesGen(sum.no_md5)} Яндекс не сообщил контрольную сумму — у них проверены только наличие и размер.` : '';
     if (!sum.missing && !bad && !sum.unreadable) {
+      const whisper = App.quietWhisper
+        ? App.quietWhisper('Все файлы проверены и совпадают с Яндексом.')
+        : '';
       return `<p class="verify-head ok">${App.icon('check')}<span>Проверено ${fmt.files(sum.checked)} — всё в порядке</span></p>
         <p class="small muted">Все файлы на месте, размер и содержимое совпадают с Яндексом.${esc(noMd5 + unchecked)}</p>
-        ${when ? `<p class="tiny verify-when">${esc(when)}</p>` : ''}`;
+        ${when ? `<p class="tiny verify-when">${esc(when)}</p>` : ''}${whisper}`;
     }
     const parts = [sum.missing ? `не хватает ${filesGen(sum.missing)}` : '', bad ? `повреждено ${fmt.num(bad)}` : '',
       sum.unreadable ? `не удалось прочитать ${fmt.num(sum.unreadable)}` : ''].filter(Boolean).join(', ');
@@ -242,7 +246,7 @@
       : t && !task && t.running ? 'Сейчас собирается список файлов — проверить можно после' : '';
     const off = why ? ' disabled' : '';
     const button = (action, cls, icon, label, extra = '') =>
-      `<button${cls ? ` class="${cls}"` : ''} data-action="${action}" data-source="${name}"${extra}${off}>${App.icon(icon)}${label}</button>`;
+      `<button type="button"${cls ? ` class="${cls}"` : ''} data-action="${action}" data-source="${name}"${extra}${off}>${App.icon(icon)}${label}</button>`;
     const done = (((((s.rescue || {}).sources || {})[name] || {}).files) || {}).done || 0;
     const sum = task && !task.running ? lastJson(lines, 'verify_summary | ') : null;
     let main;
@@ -250,7 +254,7 @@
     let list = '';
     if (task && task.running) {
       main = verifyRunning(lastJson(lines, 'verify_progress | '));
-      actions = `<button data-action="verify-stop" data-source="${name}">${App.icon('stop')}Остановить проверку</button>`;
+      actions = `<button type="button" data-action="verify-stop" data-source="${name}">${App.icon('stop')}Остановить проверку</button>`;
     } else if (sum) {
       main = verifyResult(sum, task);
       list = verifyList(sum);
@@ -259,8 +263,12 @@
       // Ни одного файла на месте — диск отключён или файлы разложены «Сортировкой»: качать всё заново не предлагаем
       const left = { missing: sum.all_missing ? 0 : sum.missing || 0, damaged: (sum.size || 0) + (sum.md5 || 0),
         ...(back ? back.left : {}) };
-      const fix = (what, cls, icon, label) => button('verify-requeue', cls, icon, `${label} (${fmt.num(left[what])})`,
-        ` data-what="${what}" data-count="${left[what]}" data-bytes="${back && what in back.left ? 0 : sum[`${what}_bytes`] || 0}" data-at="${esc(at)}"`);
+      const fix = (what, cls, icon, label) => {
+        const cnt = Number(left[what]) || 0;
+        const bytes = back && what in back.left ? 0 : (Number(sum[`${what}_bytes`]) || 0);
+        return button('verify-requeue', cls, icon, `${label} (${fmt.num(cnt)})`,
+          ` data-what="${esc(what)}" data-count="${esc(cnt)}" data-bytes="${esc(bytes)}" data-at="${esc(at)}"`);
+      };
       const fixes = (left.damaged ? fix('damaged', back ? '' : 'primary', 'refresh', 'Заменить повреждённые') : '') +
         (left.missing ? fix('missing', back || left.damaged ? '' : 'primary', 'download', 'Скачать недостающие') : '');
       if (back) {
@@ -271,7 +279,7 @@
           ? 'Скачивание уже идёт — программа скачает ' + them + ' вместе с остальными.'
           : 'Нажмите «Скачать сейчас», и программа скачает ' + them + ' заново.'}${back.moved
           ? ' Старые копии повреждённых файлов лежат в папке «_заменённые» внутри папки скачивания.' : ''}</span></p>`;
-        actions = (running ? '' : `<button class="primary" data-action="rescue-start">${App.icon('download')}Скачать сейчас</button>`) +
+        actions = (running ? '' : `<button type="button" class="primary" data-action="rescue-start">${App.icon('download')}Скачать сейчас</button>`) +
           fixes + `<a class="btn" href="#/home">${App.icon('home')}На главную</a>`;
       } else {
         actions = fixes + (sum.checked ? button('verify-start', '', 'shield-check', 'Проверить ещё раз') : '');
@@ -298,14 +306,6 @@
   }
 
   // ── «Список файлов»: скачанные и нескачанные, поиск, пагинация, выгрузка CSV/TXT ──
-  const FILE_BADGE = {
-    downloaded: ['ok', 'скачан'],
-    queued: ['', 'в очереди'],
-    deferred: ['wait', 'ждёт Яндекса'],
-    failed: ['err', 'не скачался'],
-    excluded: ['', 'не выбран'],
-    limited: ['wait', 'лимит Яндекса'],
-  };
   const NOT_DONE_SUBS = ['not_downloaded', 'queued', 'deferred', 'failed'];
   const files = { status: 'not_downloaded', q: '', folder: '', sort: 'default', page: 1, limit: 100, data: null, at: 0, seq: 0 };
   // Чистка Безлимита: отмеченные файлы (path из списка) живут, пока открыт этот экран, и не
@@ -315,12 +315,15 @@
   const canPick = () => source === 'unlim' && files.status === 'downloaded';
   // Скачанное Безлимита по умолчанию плитками: человек смотрит фото, прежде чем убрать их в Корзину
   const VIEW_KEY = 'yadisk-clean-view';
-  let view = 'grid';
-  try { view = localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'grid'; } catch (e) { /* без хранилища — плитки */ }
+  let view = (App.storage ? App.storage.get(VIEW_KEY, 'grid') : (() => {
+    try { return localStorage.getItem(VIEW_KEY); } catch (e) { return 'grid'; }
+  })()) === 'list' ? 'list' : 'grid';
   let viewerAt = -1;
+  let viewerTrap = null;
   const VIDEO_RE = /\.(mp4|mov|m4v|avi|mkv|3gp|webm|mts|m2ts|wmv)$/i;
-  const thumbUrl = (x, size) => `/api/unlim/thumb?id=${encodeURIComponent(x.path)}${size ? `&size=${size}` : ''}`;
-  let searchTimer = null;
+  const thumbUrl = (x, size) =>
+    `/api/unlim/thumb?id=${encodeURIComponent(x.path)}${size ? `&size=${size}` : ''}${App.demo ? `&demo=${encodeURIComponent(App.demo)}` : ''}`;
+  let cancelSearch = () => {};
 
   function filesParams(extra = {}) {
     const p = new URLSearchParams();
@@ -338,6 +341,15 @@
   }
 
   function syncExportLinks() {
+    if (App.FileTable) {
+      App.FileTable.syncExports({
+        csvEl: byId('det-export-csv'),
+        txtEl: byId('det-export-txt'),
+        baseUrl: `/api/${source}/files/export`,
+        buildParams: filesParams,
+      });
+      return;
+    }
     const csv = byId('det-export-csv');
     const txt = byId('det-export-txt');
     if (csv) csv.href = `/api/${source}/files/export?${filesParams({ format: 'csv' })}`;
@@ -368,6 +380,7 @@
     if (!bodyBox) return;
     syncExportLinks();
 
+    const FT = App.FileTable;
     const cnt = (d && d.counts) || {};
     const mainActive = NOT_DONE_SUBS.includes(files.status) ? 'not_downloaded' : files.status;
     const mainTabs = [
@@ -376,9 +389,7 @@
       ['all', 'Все', cnt.all],
     ];
     if (cnt.excluded || files.status === 'excluded') mainTabs.push(['excluded', 'Не выбраны', cnt.excluded]);
-    App.html(tabsBox, mainTabs.map(([st, label, n]) =>
-      `<button type="button" class="seg-tab${mainActive === st ? ' active' : ''}" data-action="files-filter" data-status="${st}">` +
-      `${esc(label)}${n != null ? ` <span class="cnt">${fmt.num(n)}</span>` : ''}</button>`).join(''));
+    App.html(tabsBox, FT.tabsHtml(mainTabs, mainActive, 'files-filter'));
 
     if (mainActive === 'not_downloaded') {
       const subs = [
@@ -387,9 +398,7 @@
         ['deferred', 'Ждут Яндекса', cnt.deferred],
         ['failed', 'Не скачались', cnt.failed],
       ];
-      App.html(subBox, subs.map(([st, label, n]) =>
-        `<button type="button" class="sub-tab${files.status === st ? ' active' : ''}" data-action="files-filter" data-status="${st}">` +
-        `${esc(label)}${n != null ? ` (${fmt.num(n)})` : ''}</button>`).join(''));
+      App.html(subBox, FT.subtabsHtml(subs, files.status, 'files-filter'));
       if (subBox && subBox.classList) subBox.classList.remove('hidden');
     } else {
       App.html(subBox, '');
@@ -418,27 +427,7 @@
       return;
     }
 
-    const fmtWhen = (ts) => {
-      if (!ts) return '';
-      try {
-        return new Date(ts * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-      } catch (e) { return fmt.hhmm(ts); }
-    };
     const pick = canPick();
-    const rows = items.map((x) => {
-      const [cls, label] = x.trashed ? ['', 'в Корзине Яндекса'] : FILE_BADGE[x.state] || ['', x.state_label || x.state];
-      const detail = x.trashed ? 'копия на компьютере, оригинал в Корзине Яндекса'
-        : x.state === 'downloaded'
-          ? (x.downloaded_at ? fmtWhen(x.downloaded_at) : 'уже в папке')
-          : (x.reason || (x.state === 'queued' ? 'ждёт своей очереди' : ''));
-      const dirLine = x.dir && x.dir !== '/' ? `<div class="file-path">${esc(x.dir)}</div>` : '';
-      const box = !pick ? '' : `<td class="pick">${x.trashed ? '' : `<input type="checkbox" data-action="clean-pick" ` +
-        `data-path="${esc(x.path)}" aria-label="Выбрать ${esc(x.name)}"${picked.has(x.path) ? ' checked' : ''}>`}</td>`;
-      return `<tr>${box}<td class="name">${esc(x.name)}${x.preview ? ' <span class="badge">есть превью</span>' : ''}${dirLine}</td>` +
-        `<td>${x.size ? fmt.bytes(x.size) : '—'}</td>` +
-        `<td><span class="badge ${cls}">${esc(label)}</span></td>` +
-        `<td class="small muted">${esc(detail)}</td></tr>`;
-    }).join('');
     const free = items.filter((x) => !x.trashed);
     if (pick && view === 'grid') {
       App.html(bodyBox, `<div class="gallery">${items.map((x, i) => {
@@ -452,28 +441,20 @@
           `<span class="tiny">${x.size ? fmt.bytes(x.size) : ''}</span></div></div>`;
       }).join('')}</div>`);
     } else {
-    const prevScroll = bodyBox.querySelector ? bodyBox.querySelector('.scroll') : null;
-    const savedScrollTop = prevScroll ? prevScroll.scrollTop : 0;
-    const pageBox = !pick ? '' : `<th class="pick">${free.length ? `<input type="checkbox" data-action="clean-pick-page" ` +
-      `aria-label="Выбрать все на этой странице"${free.every((x) => picked.has(x.path)) ? ' checked' : ''}>` : ''}</th>`;
-    App.html(bodyBox, `<div class="scroll"><table class="list"><thead><tr>${pageBox}<th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th></tr></thead>` +
-      `<tbody>${rows}</tbody></table></div>`);
-    if (savedScrollTop) {
-      const nextScroll = bodyBox.querySelector ? bodyBox.querySelector('.scroll') : null;
-      if (nextScroll) nextScroll.scrollTop = savedScrollTop;
-    }
+      const rows = items.map((x) => {
+        const pickHtml = !pick ? '' : `<td class="pick">${x.trashed ? '' : `<input type="checkbox" data-action="clean-pick" ` +
+          `data-path="${esc(x.path)}" aria-label="Выбрать ${esc(x.name)}"${picked.has(x.path) ? ' checked' : ''}>`}</td>`;
+        return FT.rowHtml(x, { pickHtml });
+      }).join('');
+      const pageBox = !pick ? '' : `<th class="pick">${free.length ? `<input type="checkbox" data-action="clean-pick-page" ` +
+        `aria-label="Выбрать все на этой странице"${free.every((x) => picked.has(x.path)) ? ' checked' : ''}>` : ''}</th>`;
+      FT.renderTable(bodyBox, {
+        headHtml: `${pageBox}<th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th>`,
+        rowsHtml: rows,
+      });
     }
 
-    const total = d.total || 0;
-    const from = (d.page - 1) * d.limit + 1;
-    const to = Math.min(total, from + items.length - 1);
-    const pager = total > d.limit
-      ? `<span class="tiny">Показаны ${fmt.num(from)}–${fmt.num(to)} из ${fmt.num(total)}</span>` +
-        `<div class="row" style="gap:6px"><button type="button" class="small" data-action="files-page" data-page="${d.page - 1}"${d.page <= 1 ? ' disabled' : ''}>Назад</button>` +
-        `<span class="tiny">Стр. ${fmt.num(d.page)} из ${fmt.num(d.pages)}</span>` +
-        `<button type="button" class="small" data-action="files-page" data-page="${d.page + 1}"${d.page >= d.pages ? ' disabled' : ''}>Далее</button></div>`
-      : `<span class="tiny">Всего: ${fmt.files(total)}</span>`;
-    App.html(pagerBox, pager);
+    App.html(pagerBox, FT.pagerHtml(d, items.length, 'files-page'));
     paintCleanBar();
   }
 
@@ -491,7 +472,7 @@
   async function loadClean() {
     if (source !== 'unlim') return;
     clean.at = Date.now();
-    const res = await App.api.get('/api/unlim/clean');
+    const res = await App.api.get(`/api/unlim/clean${App.demo ? `?demo=${encodeURIComponent(App.demo)}` : ''}`);
     if (source !== 'unlim') return;
     clean.data = res && res.ok && res.data && res.data.ok !== false ? res.data : null;
     App.render();
@@ -506,13 +487,13 @@
     const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
     const allHere = free.length && free.every((x) => picked.has(x.path));
     const views = `<span class="seg-tabs view-switch">` +
-      `<button type="button" class="seg-tab${view === 'grid' ? ' active' : ''}" data-action="files-view" data-view="grid">${App.icon('grid')}Плитки</button>` +
-      `<button type="button" class="seg-tab${view === 'list' ? ' active' : ''}" data-action="files-view" data-view="list">${App.icon('list')}Список</button></span>` +
+      `<button type="button" class="seg-tab${view === 'grid' ? ' active' : ''}" aria-pressed="${view === 'grid' ? 'true' : 'false'}" data-action="files-view" data-view="grid">${App.icon('grid')}Плитки</button>` +
+      `<button type="button" class="seg-tab${view === 'list' ? ' active' : ''}" aria-pressed="${view === 'list' ? 'true' : 'false'}" data-action="files-view" data-view="list">${App.icon('list')}Список</button></span>` +
       (free.length ? `<button type="button" class="small ghost" data-action="clean-pick-shown">${allHere ? 'Снять отметки на странице' : 'Отметить все на странице'}</button>` : '');
     App.html(box, views + (picked.size
       ? `<span class="small"><b>Выбрано: ${fmt.files(picked.size)}</b></span>
-        <button class="danger" data-action="clean-start" data-mode="picked"${off}>${App.icon('trash')}Убрать выбранные в Корзину</button>
-        <button class="small ghost" data-action="clean-pick-none">Снять выбор</button>${clean.why ? `<span class="tiny">${esc(clean.why)}</span>` : ''}`
+        <button type="button" class="danger" data-action="clean-start" data-mode="picked"${off}>${App.icon('trash')}Убрать выбранные в Корзину</button>
+        <button type="button" class="small ghost" data-action="clean-pick-none">Снять выбор</button>${clean.why ? `<span class="tiny">${esc(clean.why)}</span>` : ''}`
       : '<span class="tiny">Отметьте файлы, оригиналы которых больше не нужны на Безлимите, — их можно убрать в Корзину Яндекса.</span>'));
   }
 
@@ -528,6 +509,9 @@
         (ex ? `<details class="verify-list"><summary>Какие это файлы</summary><div class="body"><div class="scroll"><table class="list"><tbody>${ex}</tbody></table></div></div></details>` : ''));
     }
     if (task.finished_at) parts.push(`<p class="tiny verify-when">Чистка закончилась в ${esc(fmt.hhmm(task.finished_at))}.</p>`);
+    if (!sum.failed && sum.trashed > 0 && App.quietWhisper) {
+      parts.push(App.quietWhisper(`Чистка завершена: освобождено ${fmt.bytes(sum.trashed_bytes || 0)}, копии на месте.`));
+    }
     return parts.join('');
   }
 
@@ -562,7 +546,7 @@
       const pct = p ? fmt.pct(p.done, p.total) : 0;
       main = `<div class="activity live">${App.icon('activity')}<span>${esc(text)}</span></div>
         <div class="bar verify-bar" role="img" aria-label="${esc(text)}"><span class="done" style="width:${pct.toFixed(2)}%"></span></div>`;
-      actions = `<button data-action="clean-stop">${App.icon('stop')}Остановить</button>`;
+      actions = `<button type="button" data-action="clean-stop">${App.icon('stop')}Остановить</button>`;
     } else {
       const sum = task ? lastJson(lines, 'clean_summary | ') : null;
       // Код 1 — часть файлов Яндекс не убрал, это скажет итог; остальное — чистка прервалась
@@ -581,9 +565,9 @@
         main += `<p class="tiny">Уже в Корзине: ${esc(fmt.files(d.trashed))} (${fmt.bytes(d.trashed_bytes)}). Вернуть их можно
           в <a href="https://disk.yandex.ru/client/trash" target="_blank" rel="noopener">Корзине Диска</a>.</p>`;
       }
-      actions = (d.ready ? `<button class="danger" data-action="clean-start" data-mode="all" data-count="${d.ready}" data-bytes="${d.ready_bytes}"${off}>` +
+      actions = (d.ready ? `<button type="button" class="danger" data-action="clean-start" data-mode="all" data-count="${d.ready}" data-bytes="${d.ready_bytes}"${off}>` +
         `${App.icon('trash')}Убрать в Корзину всё скачанное (${fmt.num(d.ready)} · ${fmt.bytes(d.ready_bytes)})</button>` : '') +
-        `<button data-action="clean-choose">${App.icon('list')}Выбрать файлы</button>`;
+        `<button type="button" data-action="clean-choose">${App.icon('list')}Выбрать файлы</button>`;
       if (clean.why && d.ready) actions += `<span class="tiny">${esc(clean.why)}</span>`;
     }
     App.html(byId('det-clean'), main);
@@ -625,7 +609,7 @@
             <div class="sub-tabs hidden" id="det-files-subtabs"></div>
             <div class="folder-filter-bar hidden" id="det-files-folder"></div>
             <div class="files-toolbar">
-              <div class="search-wrap">${App.icon('search')}<input type="search" id="det-files-q" placeholder="Поиск по имени или пути…" autocomplete="off" spellcheck="false"></div>
+              <div class="search-wrap">${App.icon('search')}<input type="search" id="det-files-q" aria-label="Поиск по имени или пути" placeholder="Поиск по имени или пути…" autocomplete="off" spellcheck="false"></div>
               <select id="det-files-sort" aria-label="Сортировка">
                 <option value="default">По умолчанию</option>
                 <option value="name">По имени</option>
@@ -656,7 +640,7 @@
             <div id="det-verify"></div><div class="row verify-actions" id="det-verify-actions"></div><div id="det-verify-list"></div></div>
           <div class="card"><details><summary>Для опытных: журнал и пересбор списка</summary><div class="body">
             <div class="row" style="margin-bottom:12px">
-              <button data-action="details-relist" id="det-relist">${App.icon('refresh')}Собрать список файлов заново</button>
+              <button type="button" data-action="details-relist" id="det-relist">${App.icon('refresh')}Собрать список файлов заново</button>
               <a class="btn" href="/api/logs/bundle">${App.icon('download')}Скачать отчёт для поддержки</a></div>
             <div class="console" id="det-log"></div></div></details></div>
         </div>`;
@@ -676,22 +660,18 @@
         document.addEventListener('keydown', (ev) => {
           // Ушли с экрана с открытым просмотром — стрелки и Esc больше не его
           if (viewerAt < 0 || App.state.route !== 'details') return;
-          if (ev.key === 'Escape') closeViewer();
+          if (typeof document.querySelector === 'function' && document.querySelector('#dialog-root .dialog-backdrop')) return;
+          if (ev.key === 'Escape' && !viewerTrap) closeViewer();
           else if (ev.key === 'ArrowLeft') stepViewer(-1);
           else if (ev.key === 'ArrowRight') stepViewer(1);
         });
       }
-      const qEl = byId('det-files-q');
-      if (qEl && qEl.addEventListener) {
-        qEl.addEventListener('input', () => {
-          clearTimeout(searchTimer);
-          searchTimer = setTimeout(() => {
-            files.q = (qEl.value || '').trim();
-            files.page = 1;
-            loadFiles();
-          }, 280);
-        });
-      }
+      const bound = App.FileTable.bindSearch(byId('det-files-q'), (q) => {
+        files.q = q;
+        files.page = 1;
+        loadFiles();
+      });
+      cancelSearch = bound.cancel;
       const sortEl = byId('det-files-sort');
       if (sortEl && sortEl.addEventListener) {
         sortEl.addEventListener('change', () => {
@@ -702,9 +682,9 @@
       }
     },
     show(params) {
-      clearTimeout(searchTimer);
-      searchTimer = null;
+      cancelSearch();
       source = params.source === 'unlim' ? 'unlim' : 'disk';
+      lastDetSnap = null;
       problems = null;
       closeViewer();
       picked.clear();
@@ -733,6 +713,10 @@
         paintFolders();
         loadFolders('disk:/');
       }
+    },
+    hide() {
+      cancelSearch();
+      closeViewer();
     },
     update(s) {
       const r = s.rescue || {};
@@ -764,10 +748,43 @@
       paintVerify(s);
       paintClean(s);
       App.text(byId('det-log'), taskLog(s));
-      if (Date.now() - problemsAt > 20000) loadProblems();
-      if (Date.now() - files.at > 30000) loadFiles();
-      if (source === 'unlim' && Date.now() - clean.at > 30000) loadClean();
-      if (source === 'disk' && Date.now() - foldersAt > 30000) loadFolders();
+      const offline = !!App.state.offline;
+      const root = byId('screen-details');
+      if (root && typeof root.querySelectorAll === 'function') {
+        const mutSel = '[data-action="verify-start"],[data-action="verify-stop"],[data-action="verify-requeue"],' +
+          '[data-action="clean-start"],[data-action="clean-stop"],[data-action="details-relist"],' +
+          '[data-action="retry-failed"],[data-action="rescue-start"]';
+        for (const b of root.querySelectorAll(mutSel)) {
+          if (offline) {
+            if (!b.disabled) {
+              b.disabled = true;
+              if (b.dataset) b.dataset.offDis = '1';
+            }
+          } else if (b.dataset && b.dataset.offDis === '1') {
+            delete b.dataset.offDis;
+            b.disabled = false;
+          }
+        }
+      }
+      if (offline) return;
+      const detSnap = [
+        source,
+        src.state || '',
+        f.done || 0,
+        f.failed || 0,
+        f.deferred || 0,
+        f.selected || 0,
+        f.total || 0,
+        slot ? (slot.running ? '1' : String(slot.finished_at || '')) : '',
+        r.running ? '1' : '0',
+      ].join('|');
+      const changed = lastDetSnap !== null && detSnap !== lastDetSnap;
+      lastDetSnap = detSnap;
+      const active = src.state === 'downloading' || src.state === 'listing' || src.state === 'checking' || !!(slot && slot.running);
+      if (changed || (active && Date.now() - problemsAt > 20000)) loadProblems();
+      if (changed || (active && Date.now() - files.at > 30000)) loadFiles();
+      if (source === 'unlim' && (changed || (active && Date.now() - clean.at > 30000))) loadClean();
+      if (source === 'disk' && (changed || (active && Date.now() - foldersAt > 30000))) loadFolders();
     },
   };
 
@@ -864,7 +881,8 @@
   });
   App.action('files-view', (btn) => {
     view = btn.dataset.view === 'list' ? 'list' : 'grid';
-    try { localStorage.setItem(VIEW_KEY, view); } catch (e) { /* не запомнится — не страшно */ }
+    if (App.storage) App.storage.set(VIEW_KEY, view);
+    else { try { localStorage.setItem(VIEW_KEY, view); } catch (e) { /* не запомнится — не страшно */ } }
     paintFiles();
   });
 
@@ -875,6 +893,7 @@
     const box = byId('det-viewer');
     if (!box) return;
     if (!x) { closeViewer(); return; }
+    const wasHidden = box.classList && box.classList.contains ? box.classList.contains('hidden') : !viewerTrap;
     box.classList.remove('hidden');
     App.text(byId('det-viewer-cap'), `${x.name} · ${x.size ? fmt.bytes(x.size) : ''} · ${viewerAt + 1} из ${items.length}`);
     App.html(byId('det-viewer-pic'), VIDEO_RE.test(x.name)
@@ -884,9 +903,17 @@
       ? '<span class="small">Оригинал уже в Корзине Яндекса</span>'
       : `<button type="button" class="${picked.has(x.path) ? 'primary' : ''}" data-action="gallery-pick">${App.icon('trash')}${
         picked.has(x.path) ? 'Отмечено для Корзины' : 'Отметить для Корзины'}</button>`);
+    if (wasHidden && !viewerTrap && App.trapFocus) {
+      viewerTrap = App.trapFocus(box, closeViewer);
+    }
   }
   function closeViewer() {
     viewerAt = -1;
+    if (viewerTrap) {
+      const release = viewerTrap;
+      viewerTrap = null;
+      release();
+    }
     const box = byId('det-viewer');
     if (box) box.classList.add('hidden');
   }
@@ -905,6 +932,11 @@
     if (picked.has(x.path)) picked.delete(x.path); else picked.add(x.path);
     paintFiles();
     paintViewer();
+    const box = byId('det-viewer-actions');
+    const pickBtn = box && typeof box.querySelector === 'function'
+      ? box.querySelector('[data-action="gallery-pick"]')
+      : null;
+    if (pickBtn && typeof pickBtn.focus === 'function') pickBtn.focus();
   });
   App.action('clean-pick-page', (box) => {
     const free = ((files.data || {}).items || []).filter((x) => !x.trashed);

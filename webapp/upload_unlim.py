@@ -27,16 +27,21 @@ from uploader.state import UploadState
 from uploader.utils import validate_source_dir_safe
 from uploader.webapp import config as up_cfg
 from uploader.webapp import manager as up_mgr
-from webapp.tasks import tm
+from utils import csv_safe
+from webapp.tasks import check_not_frozen
 
 log = logging.getLogger("webui.upload_unlim")
 router = APIRouter(prefix="/api/upload", tags=["upload_unlim"])
 
-
-def _check_not_frozen() -> None:
-    frozen = tm.frozen()
-    if frozen:
-        raise HTTPException(status_code=409, detail=frozen)
+def _csv_safe_cell(val: object) -> str:
+    """Нейтрализует формулы Excel, включая ведущие пробелы перед =/+/-/@ (поверх utils.csv_safe)."""
+    raw = "" if val is None else str(val)
+    out = csv_safe(raw)
+    if out == raw and raw:
+        stripped = raw.lstrip(" \t\r\n")
+        if stripped and stripped[0] in ("=", "+", "-", "@"):
+            return "'" + raw
+    return out
 
 FileStatusFilter = Literal[
     "all",
@@ -76,15 +81,6 @@ class UploadStartPayload(BaseModel):
     allow_quota_count: bool = False
     refresh_index: bool = False
     watch_mode: bool | None = None
-
-
-def _csv_safe_cell(val: object) -> str:
-    """Нейтрализует формулы Excel (DDE/CSV Injection) в текстовых ячейках."""
-    s = "" if val is None else str(val)
-    stripped = s.lstrip(" \t\r\n")
-    if stripped.startswith(("=", "+", "-", "@")) or s.startswith(("\t", "\r")):
-        return "'" + s
-    return s
 
 
 @router.get("/status")
@@ -154,7 +150,7 @@ def api_upload_pick_folder():
 
 @router.post("/scan")
 def api_upload_scan(payload: UploadScanPayload):
-    _check_not_frozen()
+    check_not_frozen()
     src = (payload.source_dir or "").strip() or up_cfg.get_config().get("source_dir", "")
     try:
         clean = up_mgr.manager.start_scan(src)
@@ -168,7 +164,7 @@ def api_upload_scan(payload: UploadScanPayload):
 
 @router.post("/start")
 def api_upload_start(payload: UploadStartPayload):
-    _check_not_frozen()
+    check_not_frozen()
     src = (payload.source_dir or "").strip() or up_cfg.get_config().get("source_dir", "")
     try:
         clean = up_mgr.manager.start_upload(
@@ -193,24 +189,56 @@ def api_upload_stop():
 
 @router.post("/retry-failed")
 def api_upload_retry_failed():
-    if up_mgr.manager.is_running():
+    mgr = up_mgr.manager
+    if mgr.is_running():
         raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
-    state = UploadState(up_paths.DB_FILE)
-    count = state.retry_failed()
-    up_mgr.manager.add_event("info", f"Возвращено в очередь для повтора: {count}")
+    if hasattr(mgr, "retry_failed"):
+        try:
+            raw = mgr.retry_failed()
+        except RuntimeError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        if isinstance(raw, tuple):
+            ok, res = raw
+            if not ok:
+                raise HTTPException(status_code=409, detail=str(res))
+            count = int(res)
+        else:
+            count = int(raw)
+    else:
+        with mgr._lock:
+            if mgr._running:
+                raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
+            count = UploadState(up_paths.DB_FILE).retry_failed() if up_paths.DB_FILE.exists() else 0
+        mgr.add_event("info", f"Возвращено в очередь для повтора: {count}")
     return {"ok": True, "requeued": count}
 
 
 @router.post("/reset")
 def api_upload_reset():
-    if up_mgr.manager.is_running():
+    mgr = up_mgr.manager
+    if mgr.is_running():
         raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
-    state = UploadState(up_paths.DB_FILE)
-    state.clear_queue()
-    up_mgr.manager.add_event(
-        "info", "Локальная очередь загрузки очищена (оригиналы на диске и облако не затронуты)"
-    )
-    return {"ok": True}
+    if hasattr(mgr, "clear_queue"):
+        try:
+            raw = mgr.clear_queue()
+        except RuntimeError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        if isinstance(raw, tuple):
+            ok, res = raw
+            if not ok:
+                raise HTTPException(status_code=409, detail=str(res))
+            msg = str(res)
+        else:
+            msg = str(raw) if raw is not None else ""
+    else:
+        with mgr._lock:
+            if mgr._running:
+                raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
+            if up_paths.DB_FILE.exists():
+                UploadState(up_paths.DB_FILE).clear_queue()
+        msg = "Локальная очередь загрузки очищена (оригиналы на диске и облако не затронуты)"
+        mgr.add_event("info", msg)
+    return {"ok": True, "msg": msg}
 
 
 @router.get("/files")
@@ -220,6 +248,8 @@ def api_upload_files(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ):
+    if not up_paths.DB_FILE.exists():
+        return {"items": [], "total": 0, "offset": offset, "limit": limit}
     state = UploadState(up_paths.DB_FILE)
     items, total = state.list_files(
         status=status, search=search.strip() or None, offset=offset, limit=limit
@@ -229,14 +259,16 @@ def api_upload_files(
 
 @router.get("/export.csv")
 def api_upload_export_csv(status: Annotated[FileStatusFilter, Query()] = "all"):
-    try:
-        state = UploadState(up_paths.DB_FILE)
-        state.stats()
-    except sqlite3.Error as e:
-        log.exception("Не удалось открыть базу очереди загрузки для экспорта CSV")
-        raise HTTPException(
-            status_code=500, detail=f"Не удалось прочитать базу очереди: {e}"
-        ) from e
+    state: UploadState | None = None
+    if up_paths.DB_FILE.exists():
+        try:
+            state = UploadState(up_paths.DB_FILE)
+            state.stats()
+        except sqlite3.Error as e:
+            log.exception("Не удалось открыть базу очереди загрузки для экспорта CSV")
+            raise HTTPException(
+                status_code=500, detail=f"Не удалось прочитать базу очереди: {e}"
+            ) from e
 
     def _gen():
         buf = io.StringIO()
@@ -255,6 +287,8 @@ def api_upload_export_csv(status: Annotated[FileStatusFilter, Query()] = "all"):
         yield buf.getvalue()
         buf.seek(0)
         buf.truncate(0)
+        if state is None:
+            return
         try:
             for row in state.iter_files_for_csv(status=status, batch_size=1000):
                 writer.writerow(

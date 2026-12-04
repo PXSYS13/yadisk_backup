@@ -263,3 +263,83 @@ def test_token_endpoints_use_the_normalized_key(client, monkeypatch):
     client.post("/api/config/token/check", json={"token": "OAuth y0_K\n"})
     client.post("/api/config/token", json={"token": "#access_token=y0_K&token_type=bearer"})
     assert seen == ["y0_K", "y0_K"]
+
+
+def test_api_check_token_uses_probe_without_polluting_global_cache(client, monkeypatch):
+    """/api/config/token/check вызывает _probe_token и не перезаписывает глобальный кэш активного ключа."""
+    webapp.access.invalidate_token_cache()
+    with webapp.access._token_cache_lock:
+        webapp.access._token_check_cache["token"] = "y0_saved"
+        webapp.access._token_check_cache["ts"] = 9999999999.0
+        webapp.access._token_check_cache["data"] = {"ok": True, "login": "owner"}
+
+    monkeypatch.setattr(webapp.access, "_probe_token", lambda tok: {"ok": True, "login": "other", "probed": tok})
+    r = client.post("/api/config/token/check", json={"token": "y0_foreign"})
+    assert r.status_code == 200 and r.json()["probed"] == "y0_foreign"
+    with webapp.access._token_cache_lock:
+        assert webapp.access._token_check_cache["token"] == "y0_saved"
+        assert webapp.access._token_check_cache["data"]["login"] == "owner"
+
+
+def test_token_snapshot_discards_stale_refresh_when_invalidated_in_flight(monkeypatch):
+    """Если кэш сбросили во время фоновой проверки токена, устаревший результат не записывается."""
+    import threading
+    import time
+
+    webapp.access.invalidate_token_cache()
+    with webapp.access._token_cache_lock:
+        webapp.access._token_check_cache.update({
+            "token": "y0_old",
+            "at": 0.0,
+            "data": {"ok": True, "login": "initial"},
+        })
+    started = threading.Event()
+    finish = threading.Event()
+
+    def slow_check(tok):
+        started.set()
+        finish.wait(2)
+        return {"ok": True, "login": "stale_user"}
+
+    monkeypatch.setattr(webapp.access, "check_token", slow_check)
+    snap = webapp.access.token_snapshot("y0_old")
+    assert snap["login"] == "initial"
+    assert started.wait(2)
+    webapp.access.invalidate_token_cache()
+    finish.set()
+    for _ in range(100):
+        with webapp.access._token_cache_lock:
+            if not webapp.access._token_refreshing:
+                break
+        time.sleep(0.01)
+    with webapp.access._token_cache_lock:
+        assert webapp.access._token_check_cache["data"] is None
+
+
+@pytest.mark.parametrize("bad_token", ["y0_abc${HOME}", "y0_abc\x00def", "y0_abc\x1bdef", "y0_abc\x7fdef"])
+def test_api_set_token_rejects_control_chars_and_dollar_brace(client, bad_token):
+    r = client.post("/api/config/token", json={"token": bad_token})
+    assert r.status_code == 400
+
+
+def test_api_set_token_does_not_log_plaintext_login(client, monkeypatch, caplog):
+    """Сохранение ключа не должно писать логин пользователя открытым текстом в webui.log."""
+    monkeypatch.setattr(
+        webapp.access, "check_token",
+        lambda t: {"ok": True, "account": {"login": "secret_user_42", "used": 1, "total": 10}},
+    )
+    monkeypatch.setattr(webapp.access, "_resume_branch", lambda source: None)
+    with caplog.at_level("INFO", logger="webui"):
+        r = client.post("/api/config/token", json={"token": "y0_valid_token"})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert "secret_user_42" not in caplog.text
+
+
+def test_api_clear_token_always_clears_os_environ_even_without_env_file(client, monkeypatch):
+    """Удаление ключа сбрасывает YA_DISK_TOKEN в os.environ, даже если .env отсутствует."""
+    if webapp.paths.ENV_FILE.exists():
+        webapp.paths.ENV_FILE.unlink()
+    monkeypatch.setenv("YA_DISK_TOKEN", "y0_in_env_only")
+    r = client.post("/api/config/token/clear")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert webapp.access.os.environ.get("YA_DISK_TOKEN") == ""

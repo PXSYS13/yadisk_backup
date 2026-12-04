@@ -5,11 +5,27 @@
   'use strict';
   const App = window.App;
   const { esc, fmt, byId } = App;
+  const safeHref = (url, fb = '#') => (App.safeHref ? App.safeHref(url, fb) : (url || fb));
 
   const PAGE = 9;
   const SEASON_PAGE = 6;
+  const WISH_PRESETS = [
+    [300, '300 ₽ · Кружка какао'],
+    [500, '500 ₽ · В топ помощников'],
+    [1000, '1 000 ₽ · Игрушка на ёлке'],
+    [2500, '2 500 ₽ · Меценат архива'],
+  ];
+  const WISH_DEFAULT_MSG = 'С наступающим! Спасибо, что спасли семейный архив фото!';
   let visible = PAGE;
   let seasonVisible = SEASON_PAGE;
+  let lastSupportersRef;
+  let lastListSig = '';
+  let lastAuthorSig = '';
+  let wishPreviewBuilt = false;
+  let wishDraft = { name: '', message: '', amount: 500 };
+  let listFilter = 'all';
+  let searchQuery = '';
+  let isRefreshing = false;
 
   const DEFAULT_HERO = {
     title: 'Поддержать проект',
@@ -74,6 +90,7 @@
     const inSeason = isInSeason(sp);
     const goalEl = byId('support-season-goal');
     const previewEl = byId('support-wish-preview');
+    const gameCtaEl = byId('support-game-cta');
     const treeEl = byId('support-tree');
     hero.classList.toggle('festive', inSeason);
 
@@ -90,6 +107,11 @@
       if (previewEl) {
         previewEl.classList.add('hidden');
         App.html(previewEl, '');
+        wishPreviewBuilt = false;
+      }
+      if (gameCtaEl) {
+        gameCtaEl.classList.add('hidden');
+        App.html(gameCtaEl, '');
       }
       return;
     }
@@ -130,8 +152,10 @@
             <p class="season-progress-sub">${sub}</p>
           </div>`);
         } else {
+          const verbDid = fmt.plural(people, 'поддержал', 'поддержали', 'поддержали');
+          const verbLeft = fmt.plural(people, 'оставил', 'оставили', 'оставили');
           const txt = donations > 0
-            ? `В этом сезоне поддержали ${fmt.num(people)} ${fmt.plural(people, 'человек', 'человека', 'человек')} и оставили ${fmt.num(wishes)} ${fmt.plural(wishes, 'поздравление', 'поздравления', 'поздравлений')}`
+            ? `В этом сезоне ${verbDid} ${fmt.num(people)} ${fmt.plural(people, 'человек', 'человека', 'человек')} и ${verbLeft} ${fmt.num(wishes)} ${fmt.plural(wishes, 'поздравление', 'поздравления', 'поздравлений')}`
             : 'Новогодняя доска поздравлений открыта — оставьте пожелание в сообщении к донату';
           App.html(goalEl, `<div class="season-counter">${App.icon('tree')}<span>${txt}</span></div>`);
         }
@@ -143,11 +167,99 @@
     }
 
     if (previewEl) {
-      App.html(previewEl, `<div class="season-wish-preview">
-        <span class="preview-label">Как будет выглядеть ваше поздравление</span>
-        <p>«С наступающим! Спасибо, что спасли семейный архив фото!» — подпишите имя и тёплые слова в сообщении на DonationAlerts.</p>
-      </div>`);
+      if (!wishPreviewBuilt) {
+        const chips = WISH_PRESETS.map(([amt, label]) =>
+          `<button type="button" class="wish-chip" data-action="support-wish-preset" data-amount="${amt}" aria-pressed="${wishDraft.amount === amt ? 'true' : 'false'}">${esc(label)}</button>`
+        ).join('');
+        App.html(previewEl, `<div class="season-wish-preview">
+          <span class="preview-label">Примерить поздравление — как оно будет выглядеть на доске</span>
+          <p>«${esc(WISH_DEFAULT_MSG)}» — подпишите имя и тёплые слова в сообщении на DonationAlerts.</p>
+          <div class="wish-builder">
+            <div class="wish-chips" id="support-wish-presets" role="group" aria-label="Примеры суммы">${chips}</div>
+            <div class="wish-builder-fields">
+              <input type="text" id="support-wish-name" maxlength="40" placeholder="Имя (можно без)" aria-label="Имя для подписи" value="${esc(wishDraft.name)}">
+              <input type="text" id="support-wish-msg" maxlength="140" placeholder="Тёплые слова или пожелание..." aria-label="Текст поздравления" value="${esc(wishDraft.message)}">
+            </div>
+            <div class="wish-preview-card" id="support-wish-card"></div>
+            <div class="wish-preview-actions">
+              <button type="button" class="small" data-action="support-wish-copy">${App.icon('copy')}Скопировать подпись</button>
+              <span class="tiny">Потом нажмите «Поддержать на DonationAlerts» или наведите телефон на QR-код</span>
+            </div>
+          </div>
+        </div>`);
+        const nameInp = byId('support-wish-name');
+        const msgInp = byId('support-wish-msg');
+        if (nameInp && typeof nameInp.addEventListener === 'function') {
+          nameInp.addEventListener('input', () => { wishDraft.name = nameInp.value; paintWishBuilderState(); });
+        }
+        if (msgInp && typeof msgInp.addEventListener === 'function') {
+          msgInp.addEventListener('input', () => { wishDraft.message = msgInp.value; paintWishBuilderState(); });
+        }
+        wishPreviewBuilt = true;
+      }
       previewEl.classList.remove('hidden');
+      paintWishBuilderState();
+    }
+
+    if (gameCtaEl) {
+      const best = App.nyGame && typeof App.nyGame.bestScore === 'function' ? App.nyGame.bestScore() : 0;
+      const meta = best > 0
+        ? `Ваш рекорд: ${fmt.num(best)} очков — можно вписать в поздравление`
+        : '25 секунд аркады: ловите файлы, уклоняйтесь от 503 и впишите счёт в донат';
+      App.html(gameCtaEl, `<div class="support-game-info">${App.icon('gamepad')}<div><b>Новогодняя мини-игра «Спаси архив в метель»</b><span class="tiny">${esc(meta)}</span></div></div>
+        <button type="button" class="small" data-action="ny-game-open">${App.icon('play')}${best > 0 ? 'Побить рекорд' : 'Играть'}</button>`);
+      gameCtaEl.classList.remove('hidden');
+    }
+  }
+
+  function paintWishBuilderState() {
+    const presetsEl = byId('support-wish-presets');
+    if (presetsEl && typeof presetsEl.querySelectorAll === 'function') {
+      for (const btn of presetsEl.querySelectorAll('[data-action="support-wish-preset"]')) {
+        btn.setAttribute('aria-pressed', Number(btn.dataset.amount) === wishDraft.amount ? 'true' : 'false');
+      }
+    }
+    const cardEl = byId('support-wish-card');
+    if (cardEl) {
+      const displayName = wishDraft.name.trim() || 'Ваше имя';
+      const displayMsg = wishDraft.message.trim() || WISH_DEFAULT_MSG;
+      App.html(cardEl, `<div class="supporter-top">${App.avatar(displayName, 0)}
+          <div class="grow"><div class="supporter-name"><span class="supporter-name-text">${esc(displayName)}</span>${seasonBadge()}</div>
+            <div class="supporter-when">сегодня</div></div>
+          <div class="supporter-sum">${esc(App.money(wishDraft.amount, 'RUB'))}</div></div>
+        <blockquote>«${esc(displayMsg)}»</blockquote>`);
+    }
+    const treeEl = byId('support-tree');
+    if (treeEl && typeof treeEl.querySelector === 'function') {
+      const slot = treeEl.querySelector('.tree-ornament[data-idx="-1"]');
+      if (slot) {
+        const cleanName = wishDraft.name.trim();
+        if (cleanName) {
+          slot.textContent = App.initials(cleanName);
+          if (slot.classList) slot.classList.add('previewing');
+          slot.title = `Ваше место на ёлке: ${cleanName}`;
+        } else {
+          slot.textContent = '+';
+          if (slot.classList) slot.classList.remove('previewing');
+          slot.title = 'Ваше место на ёлке';
+        }
+      }
+    }
+  }
+
+  function paintValueAnchor(s) {
+    const anchor = byId('support-value-anchor');
+    if (!anchor) return;
+    const srcStatus = s || App.state.status || {};
+    const sm = (srcStatus.rescue || {}).summary || {};
+    const files = Number(sm.downloaded_files) || 0;
+    const bytes = Number(sm.downloaded_bytes) || 0;
+    if (files > 0) {
+      App.html(anchor, `${App.icon('shield-check')}<span>Уже сохранено локально: <b>${fmt.files(files)}</b>${bytes > 0 ? ` (${esc(fmt.bytes(bytes))})` : ''} — бесплатно и без подписок</span>`);
+      anchor.classList.remove('hidden');
+    } else {
+      App.html(anchor, '');
+      anchor.classList.add('hidden');
     }
   }
 
@@ -187,14 +299,43 @@
     App.html(byId('support-top'), top.map((x, i) => topCard(x, i, seasonNames)).join(''));
   }
 
-  function paintList() {
+  function paintList(force = false) {
+    const sp = App.supporters;
+    const inSeason = isInSeason(sp);
+    const list = (sp && sp.supporters) || [];
+    const hasSeasonItems = inSeason && list.some(isSeasonItem);
+    if (!hasSeasonItems && listFilter === 'season') listFilter = 'all';
+    const seasonKey = (App.festive && App.festive.seasonKey && App.festive.seasonKey()) || '';
+    const hasArt = !!(App.festive && App.festive.art);
+    const today = new Date();
+    const dayKey = `${today.getFullYear()}-${today.getMonth()}-${today.getDate()}`;
+    const listSig = `${inSeason}|${hasSeasonItems}|${seasonKey}|${hasArt}|${visible}|${seasonVisible}|${listFilter}|${searchQuery}|${isRefreshing}|${App.supportersError || ''}|${dayKey}`;
+    if (!force && sp === lastSupportersRef && listSig === lastListSig) return;
+    lastSupportersRef = sp;
+    lastListSig = listSig;
+
     paintHero();
     paintSeasonList();
     paintTop();
-    const sp = App.supporters;
+    const toolbar = byId('support-toolbar');
+    const seasonFilterBtn = byId('support-filter-season');
+    const refreshBtn = byId('support-refresh');
+    if (seasonFilterBtn && seasonFilterBtn.classList) {
+      seasonFilterBtn.classList.toggle('hidden', !hasSeasonItems);
+    }
+    if (toolbar && typeof toolbar.querySelectorAll === 'function') {
+      for (const b of toolbar.querySelectorAll('[data-action="supporters-filter"]')) {
+        const on = b.dataset && b.dataset.filter === listFilter;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    }
+    if (refreshBtn) refreshBtn.disabled = isRefreshing;
+
     const box = byId('support-list');
     if (!box) return;
     if (!sp) {
+      if (toolbar && toolbar.classList) toolbar.classList.add('hidden');
       if (App.supportersError) {
         App.html(box, `<div class="empty-box"><span class="icon-box">${App.icon('alert')}</span>
           <p>Не получилось загрузить список: ${esc(App.supportersError)}</p>
@@ -206,27 +347,49 @@
       App.text(byId('support-updated'), '');
       return;
     }
-    const list = sp.supporters || [];
     const people = sp.people || 0;
+    const whoHelped = fmt.plural(people, 'который помог', 'которые помогли', 'которые помогли');
     App.text(byId('support-count'), people
-      ? `Спасибо ${fmt.num(people)} ${fmt.plural(people, 'человеку', 'людям', 'людям')}, которые помогли проекту` : '');
-    App.text(byId('support-updated'), sp.updated ? `Последнее обновление списка: ${App.dayAgo(sp.updated)}` : '');
+      ? `Спасибо ${fmt.num(people)} ${fmt.plural(people, 'человеку', 'людям', 'людям')}, ${whoHelped} проекту` : '');
+    App.text(byId('support-updated'), sp.updated ? `Обновлено: ${App.dayAgo(sp.updated)}` : '');
+    if (toolbar && toolbar.classList) toolbar.classList.toggle('hidden', !list.length);
     if (!list.length) {
       App.html(box, `<div class="empty-box"><span class="icon-box">${App.icon('heart')}</span>
         <p>Здесь появятся имена тех, кто поддержал проект</p></div>`);
       return;
     }
-    App.html(box, `<ul class="supporters">${list.slice(0, visible).map((x, i) => card(x, i, false)).join('')}</ul>
-      ${visible < list.length ? `<div class="more-row"><button type="button" data-action="supporters-more">Показать ещё</button></div>` : ''}`);
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = list.filter((x) => {
+      if (listFilter === 'wishes' && !x.message) return false;
+      if (listFilter === 'season' && !isSeasonItem(x)) return false;
+      if (q) {
+        const nm = (x.name || '').toLowerCase();
+        const ms = (x.message || '').toLowerCase();
+        if (!nm.includes(q) && !ms.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!filtered.length) {
+      App.html(box, `<div class="empty-box"><span class="icon-box">${App.icon('search')}</span>
+        <p>Никого не нашлось по этому фильтру</p>
+        <button type="button" class="small" data-action="supporters-reset-filter">${App.icon('refresh')}Сбросить фильтр</button></div>`);
+      return;
+    }
+    App.html(box, `<ul class="supporters">${filtered.slice(0, visible).map((x, i) => card(x, i, false)).join('')}</ul>
+      ${visible < filtered.length ? `<div class="more-row"><button type="button" data-action="supporters-more">Показать ещё</button></div>` : ''}`);
   }
 
   // Другие программы автора и переключатель флажка «От автора» (flag.js). Все программы уже есть —
   // блока нет совсем
-  function paintAuthor() {
+  function paintAuthor(force = false) {
     const apps = App.flag.apps();
+    const note = App.flag.note();
+    const sig = `${apps}\0${note}`;
+    if (!force && sig === lastAuthorSig) return;
+    lastAuthorSig = sig;
     App.html(byId('support-apps'), apps);
     byId('support-apps').classList.toggle('hidden', !apps);
-    App.html(byId('support-flag'), App.flag.note());
+    App.html(byId('support-flag'), note);
   }
 
   App.screens.support = {
@@ -239,19 +402,24 @@
               <h1 id="support-hero-title">${esc(DEFAULT_HERO.title)}</h1>
               <p class="sub" id="support-hero-sub">${esc(DEFAULT_HERO.sub)}</p>
               <p class="support-note" id="support-hero-note">${esc(DEFAULT_HERO.note)}</p>
+              <p class="support-value-anchor hidden" id="support-value-anchor"></p>
               <div id="support-season-goal" class="hidden"></div>
               <div class="donate-row">
                 <div class="donate-main">
                   <div class="row actions">
                     <a class="btn primary big" id="support-donate" href="https://dalink.to/davronsvv" target="_blank" rel="noopener">${I('heart')}Поддержать на DonationAlerts</a>
-                    <a class="btn big" id="support-telegram" href="https://t.me/davronsv" target="_blank" rel="noopener">${I('send')}Канал в Telegram</a>
-                    <a class="btn big" href="https://github.com/PXSYS13/yadisk_backup" target="_blank" rel="noopener">${I('code')}Проект на GitHub</a>
+                    <a class="btn small" id="support-telegram" href="https://t.me/davronsv" target="_blank" rel="noopener">${I('send')}Канал в Telegram</a>
+                    <a class="btn small" href="https://github.com/PXSYS13/yadisk_backup" target="_blank" rel="noopener">${I('code')}Проект на GitHub</a>
                   </div>
                   <p class="tiny">Или наведите камеру телефона на QR-код — откроется та же страница DonationAlerts.</p>
                 </div>
-                <img class="donate-qr" id="support-qr" src="/static/donate-qr.png" width="132" height="132" alt="QR-код: поддержать проект через DonationAlerts">
+                <div class="support-qr-card">
+                  <img class="donate-qr" id="support-qr" src="/static/donate-qr.png" width="132" height="132" alt="QR-код: поддержать проект через DonationAlerts">
+                  <span class="support-qr-cap">С телефона за 5 сек</span>
+                </div>
               </div>
               <div id="support-wish-preview" class="hidden"></div>
+              <div id="support-game-cta" class="support-game-cta hidden"></div>
             </div>
             <div class="support-tree-col hidden" id="support-tree"></div>
           </div>
@@ -269,33 +437,137 @@
           <ol class="top-supporters" id="support-top"></ol>
         </section>
         <section aria-labelledby="support-title">
-          <div class="supporters-head"><div><h2 id="support-title">Нас поддерживают</h2>
-            <p id="support-count"></p></div><span class="tiny" id="support-updated"></span></div>
+          <div class="supporters-head">
+            <div><h2 id="support-title">Нас поддерживают</h2><p id="support-count"></p></div>
+            <div class="support-head-end">
+              <span class="tiny" id="support-updated"></span>
+              <button type="button" class="small" id="support-refresh" data-action="supporters-refresh">${I('refresh')}Обновить</button>
+            </div>
+          </div>
+          <div class="support-toolbar hidden" id="support-toolbar">
+            <div class="seg-tabs support-filters" role="group" aria-label="Фильтр списка">
+              <button type="button" class="seg-tab active" data-action="supporters-filter" data-filter="all" aria-pressed="true">Все</button>
+              <button type="button" class="seg-tab" data-action="supporters-filter" data-filter="wishes" aria-pressed="false">С комментариями</button>
+              <button type="button" class="seg-tab hidden" id="support-filter-season" data-action="supporters-filter" data-filter="season" aria-pressed="false">К Новому году</button>
+            </div>
+            <div class="search-wrap">
+              ${I('search')}
+              <input type="search" id="support-search" maxlength="60" placeholder="Найти имя или комментарий…" aria-label="Поиск в списке поддерживающих">
+            </div>
+          </div>
           <div id="support-list"></div>
           <p class="tiny" style="margin-top:24px">Спасибо и участникам сообщества, которые помогли с кодом и идеями.</p>
         </section>`;
+      lastSupportersRef = undefined;
+      lastListSig = '';
+      lastAuthorSig = '';
+      wishPreviewBuilt = false;
+      listFilter = 'all';
+      searchQuery = '';
+      const searchEl = byId('support-search');
+      if (searchEl && typeof searchEl.addEventListener === 'function') {
+        searchEl.addEventListener('input', () => {
+          searchQuery = searchEl.value || '';
+          visible = PAGE;
+          paintList(true);
+        });
+      }
     },
     show() {
       visible = PAGE;
       seasonVisible = SEASON_PAGE;
       App.loadSupporters();
-      paintAuthor();
-      paintList();
+      paintValueAnchor(App.state.status);
+      paintAuthor(true);
+      paintList(true);
     },
     update(s) {
-      if (s.donation_url) byId('support-donate').href = s.donation_url;
-      if (s.telegram_url) byId('support-telegram').href = s.telegram_url;
+      if (s.donation_url) byId('support-donate').href = safeHref(s.donation_url, 'https://dalink.to/davronsvv');
+      if (s.telegram_url) byId('support-telegram').href = safeHref(s.telegram_url, 'https://t.me/davronsv');
       const qr = byId('support-qr');
       if (qr && s.app_version && !qr.dataset.ver) {
         qr.dataset.ver = s.app_version;
         qr.src = `/static/donate-qr.png?v=${encodeURIComponent(s.app_version)}`;
       }
-      App.text(byId('footer-text'), `Бэкап Яндекс.Диска ${s.app_version || ''}`);
+      paintValueAnchor(s);
       paintAuthor();
       paintList();
     },
   };
 
+  App.action('support-wish-preset', (btn) => {
+    const amt = Number(btn && btn.dataset && btn.dataset.amount);
+    if (!amt) return;
+    wishDraft.amount = amt;
+    paintWishBuilderState();
+  });
+  App.action('support-wish-copy', async () => {
+    const name = wishDraft.name.trim();
+    const rawMsg = wishDraft.message.trim();
+    const msg = rawMsg || WISH_DEFAULT_MSG;
+    const text = name ? `${name}: ${msg}` : msg;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        App.toast('Подпись скопирована — вставьте её в форму на DonationAlerts', 'ok');
+        return;
+      }
+    } catch (e) { /* запасной путь */ }
+    try {
+      if (typeof document.createElement === 'function' && document.body && typeof document.body.appendChild === 'function') {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        App.toast('Подпись скопирована — вставьте её в форму на DonationAlerts', 'ok');
+        return;
+      }
+    } catch (e) { /* игнор */ }
+    App.toast(text, 'info', 8000);
+  });
+
+  App.supportDraftWish = (message) => {
+    wishDraft.message = String(message || '').slice(0, 140);
+    const msgInp = byId('support-wish-msg');
+    if (msgInp) msgInp.value = wishDraft.message;
+    paintWishBuilderState();
+    const preview = byId('support-wish-preview');
+    if (preview && typeof preview.scrollIntoView === 'function') {
+      try { preview.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { /* игнор */ }
+    }
+  };
+
+  App.action('supporters-filter', (btn) => {
+    const f = btn && btn.dataset && btn.dataset.filter;
+    if (f !== 'all' && f !== 'wishes' && f !== 'season') return;
+    listFilter = f;
+    visible = PAGE;
+    paintList(true);
+  });
+  App.action('supporters-reset-filter', () => {
+    listFilter = 'all';
+    searchQuery = '';
+    const searchEl = byId('support-search');
+    if (searchEl) searchEl.value = '';
+    visible = PAGE;
+    paintList(true);
+  });
+  App.action('supporters-refresh', async () => {
+    if (isRefreshing) return;
+    isRefreshing = true;
+    paintList(true);
+    try {
+      const ok = await App.loadSupporters(true);
+      App.toast(ok ? 'Список поддерживающих обновлён' : 'Не удалось обновить список', ok ? 'ok' : 'err');
+    } finally {
+      isRefreshing = false;
+      paintList(true);
+    }
+  });
   App.action('season-more', () => {
     seasonVisible += SEASON_PAGE;
     paintList();

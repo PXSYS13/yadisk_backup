@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import secrets
 import threading
 from collections.abc import Mapping
 from typing import Any
 
 from sorter import paths
-from sorter.utils import IS_WINDOWS
+from utils import atomic_write_json
 
 log = logging.getLogger("photo_sorter.config")
 
@@ -74,33 +72,6 @@ def _parse_bool(raw: Any, default: bool) -> bool:
     return default
 
 
-def _write_json_atomic(target: os.PathLike[str], data: dict[str, Any]) -> None:
-    target_path = os.fspath(target)
-    parent = os.path.dirname(os.path.abspath(target_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{target_path}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, payload)
-        finally:
-            os.close(fd)
-        if not IS_WINDOWS:
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-        os.replace(tmp_path, target_path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
-
 def validate_config_updates(updates: Mapping[str, Any]) -> dict[str, Any]:
     """Проверяет и нормализует словарь обновлений конфигурации; кидает ValueError при ошибках."""
     cleaned: dict[str, Any] = {}
@@ -159,5 +130,5 @@ def save_config(updates: Mapping[str, Any]) -> dict[str, Any]:
     with _CONFIG_LOCK:
         merged = get_config()
         merged.update(normalized)
-        _write_json_atomic(paths.CONFIG_FILE, merged)
+        atomic_write_json(paths.CONFIG_FILE, merged, mode=0o600)
         return dict(merged)

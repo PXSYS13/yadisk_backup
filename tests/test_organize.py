@@ -249,3 +249,82 @@ def test_move_saves_new_paths_while_sorting(monkeypatch, capsys, backup):
     _, result, _ = _run(monkeypatch, capsys, backup, action="move")
     assert len([c for c in calls if c]) > 1
     assert sum(len(c) for c in calls) == result["moved"]
+
+
+def test_sync_moved_paths_return_status_and_retry_on_failure(tmp_path, monkeypatch, capsys):
+    db_dir = tmp_path / "dbs"
+    db_dir.mkdir()
+    (db_dir / "state.db").write_bytes(b"not a valid sqlite database")
+    count, ok = organize.sync_moved_paths_in_dbs([("a", "b")], db_dir=db_dir, return_status=True)
+    assert (count, ok) == (0, False)
+
+    # При промежуточном сбое синхронизации moved_pairs не очищается и досинхронизируется позже
+    root = tmp_path / "pile"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "a.txt").write_bytes(b"11")
+    (root / "sub" / "b.txt").write_bytes(b"222")
+    seen = []
+
+    def flaky_sync(pairs, db_dir=None, *, return_status=False):
+        seen.append(list(pairs))
+        if len(seen) == 1:
+            return (0, False) if return_status else 0
+        return (len(pairs), True) if return_status else len(pairs)
+
+    monkeypatch.setattr(organize, "sync_moved_paths_in_dbs", flaky_sync)
+    clock = iter(range(0, 10**6, 10))
+    monkeypatch.setattr(organize.time, "time", lambda: next(clock))
+    monkeypatch.setattr(sys, "argv", ["organize.py", "--input", str(root), "--action", "move"])
+    assert organize.main() == 0
+    assert len(seen) >= 2
+    assert len(seen[-1]) == 2  # первая пара осталась в moved_pairs и ушла во второй попытке
+
+
+def test_organize_returns_partial_on_file_error_and_aborts_on_fatal_disk_error(tmp_path, monkeypatch, capsys):
+    import errno
+    from utils import EXIT_DISK_FULL, EXIT_PARTIAL
+
+    root = tmp_path / "pile_file_err"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "a.txt").write_bytes(b"a")
+    (root / "sub" / "b.txt").write_bytes(b"bb")
+    real_move = organize.shutil.move
+
+    def file_err_move(src, dst):
+        if src.endswith("a.txt"):
+            raise OSError(errno.ENAMETOOLONG, "Name too long")
+        return real_move(src, dst)
+
+    monkeypatch.setattr(organize.shutil, "move", file_err_move)
+    monkeypatch.setattr(sys, "argv", ["organize.py", "--input", str(root), "--action", "move"])
+    assert organize.main() == EXIT_PARTIAL
+    out = capsys.readouterr().out
+    res = json.loads([ln for ln in out.splitlines() if ln.startswith("organize_result | ")][-1].split(" | ", 1)[1])
+    assert res["moved"] == 1 and res["errors"] == 1
+
+    root2 = tmp_path / "pile_disk_err"
+    (root2 / "sub").mkdir(parents=True)
+    (root2 / "sub" / "1.txt").write_bytes(b"1")
+    (root2 / "sub" / "2.txt").write_bytes(b"22")
+    (root2 / "sub" / "3.txt").write_bytes(b"333")
+    attempts = []
+
+    def disk_full_move(src, dst):
+        attempts.append(src)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(organize.shutil, "move", disk_full_move)
+    monkeypatch.setattr(sys, "argv", ["organize.py", "--input", str(root2), "--action", "move"])
+    assert organize.main() == EXIT_DISK_FULL
+    assert len(attempts) == 1  # цикл прервался на первой же фатальной ошибке диска
+    assert "local_disk |" in capsys.readouterr().out
+
+
+def test_organize_logs_debug_on_corrupt_exif(tmp_path, caplog):
+    import logging
+
+    bad = tmp_path / "bad.jpg"
+    bad.write_bytes(b"\xff\xd8\xff\xe1\x00\x10Exif\x00\x00broken")
+    with caplog.at_level(logging.DEBUG, logger="organize"):
+        assert organize.get_exif_date(str(bad)) is None
+    assert any("EXIF" in r.getMessage() and r.levelno == logging.DEBUG for r in caplog.records)

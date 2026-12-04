@@ -200,6 +200,9 @@ class HealthMonitor:
         self._session = requests.Session()
         self.started_at: float | None = None
         self._trimmed_at = time.monotonic()
+        self._sample_seq = 0
+        self._snap_cache_key: tuple[int, int] | None = None
+        self._snap_cache_val: dict | None = None
         self._load_history()
 
     # ── история на диске ──
@@ -278,18 +281,31 @@ class HealthMonitor:
             pass
         results: dict[str, Sample] = {}
         for probe in self._probes:
+            if self._stop.is_set():
+                break
             sample = run_probe(probe, token, self._session)
+            if self._stop.is_set():
+                break
             results[probe.key] = sample
             with self._lock:
                 self._history[probe.key].append(sample)
+                self._sample_seq += 1
             self._append_log(probe.key, sample)
         return results
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
-            self.probe_once()
-            self._trim_log()
-            self._stop.wait(self._interval)
+        try:
+            while not self._stop.is_set():
+                self.probe_once()
+                if self._stop.is_set():
+                    break
+                self._trim_log()
+                self._stop.wait(self._interval)
+        finally:
+            try:
+                self._session.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -301,22 +317,30 @@ class HealthMonitor:
 
     def stop(self) -> None:
         self._stop.set()
-        try:
-            self._session.close()
-        except Exception:  # noqa: BLE001
-            pass
+        if self._thread is None or not self._thread.is_alive():
+            try:
+                self._session.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ── отчёт ──
 
     def snapshot(self) -> dict:
         now = time.time()
+        bucket = int(now // 5)
+        running = bool(self._thread and self._thread.is_alive())
         with self._lock:
-            probes = [summarize(p, list(self._history[p.key]), now) for p in self._probes]
+            seq = self._sample_seq
+            if self._snap_cache_key == (seq, bucket) and self._snap_cache_val is not None:
+                if self._snap_cache_val["running"] == running:
+                    return dict(self._snap_cache_val)
+            histories = [(p, list(self._history[p.key])) for p in self._probes]
+        probes = [summarize(p, samples, now) for p, samples in histories]
         state = overall_state([p["state"] for p in probes])
-        return {
+        snap = {
             "updated_at": now,
             "interval_sec": self._interval,
-            "running": bool(self._thread and self._thread.is_alive()),
+            "running": running,
             "overall": state,
             "summary": {
                 STATE_OK: "Серверы Яндекса отвечают нормально",
@@ -326,3 +350,8 @@ class HealthMonitor:
             }[state],
             "probes": probes,
         }
+        with self._lock:
+            if self._sample_seq == seq:
+                self._snap_cache_key = (seq, bucket)
+                self._snap_cache_val = snap
+        return snap

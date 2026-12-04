@@ -582,3 +582,53 @@ def test_family_benchmark_strict_passes_fast() -> None:
     assert result["cannot_link_violations"] == 0
     assert result["post_merge_child_recall"] >= 0.90
     assert result["elapsed_sec"] < 15.0
+
+
+def test_merge_persons_action_with_merged_name_and_birth_year_single_undo(tmp_path: Path) -> None:
+    """Объединение с merged_name и merged_birth_year выполняется в одной транзакции и с одним Undo."""
+    rng = np.random.default_rng(707)
+    v_a = _unit(rng)
+    v_b = _perturb(rng, v_a, 0.70)
+
+    with SorterState(tmp_path / "merge_atomic.db") as state:
+        _, f_a = _add_photo(state, "a.jpg", _ts(2020, 5, 1), [_face_dict(v_a)])
+        _, f_b = _add_photo(state, "b.jpg", _ts(2023, 5, 1), [_face_dict(v_b)])
+        pid_a = state.create_person(name="", is_named=False, cover_face_id=f_a[0])
+        pid_b = state.create_person(name="", is_named=False, cover_face_id=f_b[0])
+        state.set_face_assignments(
+            [
+                (f_a[0], pid_a, pid_a, 0.99, "cluster"),
+                (f_b[0], pid_b, pid_b, 0.99, "cluster"),
+            ]
+        )
+
+        # Невалидный год рождения отклоняется ДО изменения БД
+        with pytest.raises(ValueError, match="год рождения"):
+            merge_persons_action(
+                state, pid_a, pid_b, merged_name="Злата", merged_birth_year=1800
+            )
+        assert state.get_person(pid_b) is not None
+        assert state.list_history() == []
+
+        res = merge_persons_action(
+            state, pid_a, pid_b, merged_name="Злата", merged_birth_year=2019
+        )
+        assert res["person"] is not None
+        assert res["person"]["name"] == "Злата"
+        assert res["person"]["birth_year"] == 2019
+        assert res["person"]["is_named"] == 1
+        assert state.get_person(pid_b) is None
+        # Ровно одна запись в истории Undo
+        history = state.list_history()
+        assert len(history) == 1
+        assert history[0]["action_type"] == "merge"
+
+        # Один Undo откатывает и слияние, и имя, и год рождения
+        undone = undo_last_action(state)
+        assert undone is not None and undone["action_type"] == "merge"
+        p_a = state.get_person(pid_a)
+        p_b = state.get_person(pid_b)
+        assert p_a is not None and p_a["name"] == "" and p_a["birth_year"] is None and p_a["is_named"] == 0
+        assert p_b is not None
+        assert state.get_face(f_b[0])["person_id"] == pid_b  # type: ignore[index]
+        assert undo_last_action(state) is None

@@ -20,9 +20,39 @@
   // Разметку сравниваем с прошлой записанной, а не с innerHTML: браузер пишет её по-своему
   // (<path/> → <path></path>, checked → checked=""), и блоки с иконками пересоздавались на каждом
   // опросе — терялся фокус, а клик, пришедшийся на перерисовку, пропадал
+  // Правит блок на месте: узлы остаются теми же, поэтому при смене цифры на опросе не слетают
+  // фокус и наведение, ширина полос меняется плавно, а их анимация не начинается заново.
+  // false — у блока другое строение, его записывают целиком
+  function morph(from, to) {
+    const a = from.childNodes;
+    const b = to.childNodes;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].nodeType !== b[i].nodeType || a[i].nodeName !== b[i].nodeName) return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i];
+      const y = b[i];
+      if (x.nodeType !== 1) {
+        if (x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue;
+        continue;
+      }
+      for (const at of Array.from(x.attributes)) if (!y.hasAttribute(at.name)) x.removeAttribute(at.name);
+      for (const at of Array.from(y.attributes)) if (x.getAttribute(at.name) !== at.value) x.setAttribute(at.name, at.value);
+      if (x._markup != null) x._markup = null;  // вложенный блок со своим App.html запишет себя заново
+      if (!morph(x, y)) x.replaceChildren(...Array.from(y.childNodes));
+    }
+    return true;
+  }
   App.html = (el, markup) => {
-    if (el && el._markup !== markup) {
-      el._markup = markup;
+    if (!el || el._markup === markup) return;
+    // Первая запись и запись после forgetHtml идут целиком; блоки с полями ввода тоже:
+    // правка на месте оставила бы в них то, что человек набрал и не сохранил
+    const tpl = el._markup != null && el.firstChild && typeof document.createElement === 'function'
+      ? document.createElement('template') : null;
+    el._markup = markup;
+    if (tpl) tpl.innerHTML = markup;
+    if (!tpl || !tpl.content || tpl.content.querySelector('input,select,textarea') || !morph(el, tpl.content)) {
       el.innerHTML = markup;
     }
   };
@@ -181,6 +211,9 @@
     snowflake: '<path d="M2 12h20"/><path d="M12 2v20"/><path d="m4.9 4.9 14.2 14.2"/><path d="m19.1 4.9-14.2 14.2"/><path d="m9 4 3 3 3-3"/><path d="m9 20 3-3 3 3"/><path d="m4 9 3 3-3 3"/><path d="m20 9-3 3 3 3"/>',
     gift: '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/>',
     star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9.5 9.5 0 0 1 0 14"/>',
+    'volume-off': '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/>',
+    gamepad: '<line x1="6" x2="10" y1="12" y2="12"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="15" x2="15.01" y1="13" y2="13"/><line x1="18" x2="18.01" y1="11" y2="11"/><rect width="20" height="12" x="2" y="6" rx="4"/>',
   };
   App.icon = (name, cls = '') =>
     `<svg class="i${cls ? ` ${cls}` : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ` +
@@ -209,14 +242,24 @@
       const label = dark ? 'Светлая тема' : 'Тёмная тема';
       App.html(btn, `${App.icon(dark ? 'sun' : 'moon')}<span>${label}</span>`);
       btn.setAttribute('aria-label', label);
+      btn.title = label;
     },
   };
 
   // ── Новогоднее оформление: с 1 декабря по 14 января (до Старого Нового года) ──
-  // Снег и гирлянда двигаются всё время — по WCAG их должно быть можно убрать; выбор помнит браузер.
-  // Здесь сезон, тексты и выключатель; графика (снег, ёлки, снеговик) — в festive.js
+  // Три честных режима: on (снег + гирлянда + стиль), calm (без снега, гирлянды и движения,
+  // только уютная зимняя палитра и кнопки), plain (обычный вид, кнопка возврата остаётся).
+  // Параметр ?festive=1|calm|plain|0 позволяет посмотреть оформление в любой день года.
   let festiveWishIdx = 0;
   let festivePulseTimer = null;
+  function festiveUrlParam() {
+    try {
+      const v = new URLSearchParams(location.search).get('festive');
+      return v == null ? null : String(v).trim().toLowerCase();
+    } catch (e) {
+      return null;
+    }
+  }
   App.festive = {
     WISHES: [
       'Пусть все семейные фотографии и памятные видео всегда будут под рукой и в целости.',
@@ -225,8 +268,17 @@
       'Спокойных праздников и ровной работы: пусть архив собирается тихо и без единой заботы.',
       'Пусть новый год принесёт только добрые кадры, светлые встречи и тёплые воспоминания.',
       'С праздником! Пусть всё дорогое сердцу хранится надёжно — и в памяти, и на компьютере.',
+      'Пусть январские вечера пройдут с горячим чаем, старыми альбомами и тёплыми историями.',
+      'Пусть внешний диск служит годами, а резервная копия всегда радует зелёной галочкой «Готово».',
+      'С наступающим! Хороший архив — лучший подарок самому себе через десять лет.',
+      'Пусть в новом году памяти хватает на всё: и в сердце, и на компьютере.',
     ],
-    season: (d = new Date()) => d.getMonth() === 11 || (d.getMonth() === 0 && d.getDate() <= 14),
+    season(d = new Date()) {
+      const p = festiveUrlParam();
+      if (p === '0' || p === 'false') return false;
+      if (p === '1' || p === 'true' || p === 'on' || p === 'calm' || p === 'plain') return true;
+      return d.getMonth() === 11 || (d.getMonth() === 0 && d.getDate() <= 14);
+    },
     seasonKey(d = new Date()) {
       return App.festive.season(d) ? 'ny-' + (d.getMonth() === 11 ? d.getFullYear() : d.getFullYear() - 1) : null;
     },
@@ -239,17 +291,23 @@
     },
     greeting(d = new Date()) {
       if (d.getMonth() === 0) return { title: `С Новым ${d.getFullYear()} годом!`, sub: 'Пусть все фото и файлы будут целы' };
-      const days = 32 - d.getDate();  // 31 декабря → 1
+      const days = d.getMonth() === 11 ? Math.max(1, 32 - d.getDate()) : 1;
+      const nextY = d.getMonth() === 0 ? d.getFullYear() : d.getFullYear() + 1;
       return {
-        title: `С наступающим ${d.getFullYear() + 1}!`,
-        sub: days === 1 ? 'Новый год — уже этой ночью' : `До Нового года ${days} ${plural(days, 'день', 'дня', 'дней')}`,
+        title: `С наступающим ${nextY}!`,
+        sub: d.getMonth() !== 11 ? 'Праздничный режим включён'
+          : days === 1 ? 'Новый год — уже этой ночью' : `До Нового года ${days} ${plural(days, 'день', 'дня', 'дней')}`,
       };
+    },
+    summaryYear(d = new Date()) {
+      return d.getMonth() === 0 ? d.getFullYear() - 1 : d.getFullYear();
     },
     wish() {
       const list = App.festive.WISHES;
       const msg = list[festiveWishIdx % list.length];
       festiveWishIdx += 1;
       App.toast(msg, 'ok', 4200);
+      if (App.festive.burst) App.festive.burst();
       const els = ['side-festive', 'home-festive-bar', 'garland']
         .map((id) => App.byId(id))
         .filter((el) => el && el.classList);
@@ -259,12 +317,28 @@
         for (const el of els) el.classList.remove('festive-pulse');
       }, 1500);
     },
+    mode() {
+      const p = festiveUrlParam();
+      if (p === 'calm' || p === 'plain') {
+        let saved = null;
+        try { saved = localStorage.getItem('yadisk-festive'); } catch (e) { /* приватный режим */ }
+        if (!saved) return p;
+      }
+      let raw = null;
+      try { raw = localStorage.getItem('yadisk-festive'); } catch (e) { raw = null; }
+      if (raw === 'off' || raw === 'calm') return 'calm';
+      if (raw === 'plain') return 'plain';
+      return 'on';
+    },
     calm() {
-      try { return localStorage.getItem('yadisk-festive') === 'off'; } catch (e) { return false; }
+      return App.festive.mode() !== 'on';
     },
     toggle() {
-      try { localStorage.setItem('yadisk-festive', App.festive.calm() ? 'on' : 'off'); } catch (e) { /* приватный режим */ }
+      const cur = App.festive.mode();
+      const next = cur === 'on' ? 'off' : cur === 'calm' ? 'plain' : 'on';
+      try { localStorage.setItem('yadisk-festive', next); } catch (e) { /* приватный режим */ }
       App.festive.paint();
+      if (App.render) App.render();
     },
     paint() {
       const root = document.documentElement;
@@ -278,26 +352,57 @@
         syncSnow();
         return;
       }
-      const calm = App.festive.calm();
-      root.setAttribute('data-festive', calm ? 'calm' : 'on');
+      const mode = App.festive.mode();
+      root.setAttribute('data-festive', mode);
       const scene = App.byId('festive-scene');
-      if (scene && art) App.html(scene, art.sceneSvg());
+      if (scene && art) App.html(scene, mode === 'plain' ? '' : art.sceneSvg());
       const tree = art ? art.miniTreeSvg() : App.icon('tree');
       const g = App.festive.greeting();
+      const sYear = App.festive.summaryYear();
+      const sumBtn = App.byId('side-summary');
+      if (sumBtn) {
+        App.html(sumBtn, `<span class="ico">${App.icon('award')}</span><span class="fx-text"><b>Итоги ${sYear} года</b><span>Открытка вашего архива</span></span>`);
+        sumBtn.title = 'Открыть новогодние итоги года и скачать PNG-открытку';
+      }
+      const gameBtn = App.byId('side-game');
+      if (gameBtn) {
+        const best = App.nyGame && typeof App.nyGame.bestScore === 'function' ? App.nyGame.bestScore() : 0;
+        const gameSub = best > 0 ? `Рекорд: ${App.fmt.num(best)}` : 'Аркада 25 с';
+        App.html(gameBtn, `<span class="ico">${App.icon('gamepad')}</span><span class="fx-text"><b>Мини-игра</b><span>${App.esc(gameSub)}</span></span>`);
+        gameBtn.title = 'Сыграть в новогоднюю мини-игру «Спаси архив в метель»';
+      }
       const box = App.byId('side-festive');
       if (box) {
         App.html(box, `<span class="ico">${tree}</span><span class="fx-text"><b>${App.esc(g.title)}</b><span>${App.esc(g.sub)}</span></span>`);
         box.title = 'Нажмите для новогоднего пожелания';
       }
+      const snowBtn = App.byId('side-snowball');
+      if (snowBtn) {
+        const cnt = typeof App.festive.snowballCount === 'function' ? App.festive.snowballCount() : 0;
+        const snowSub = cnt > 0 ? `Брошено: ${cnt}` : 'По экрану';
+        App.html(snowBtn, `<span class="ico">${App.icon('snowflake')}</span><span class="fx-text"><b>Кинуть снежок</b><span>${App.esc(snowSub)}</span></span>`);
+        snowBtn.title = 'Кинуть снежок (или Shift+клик / двойной клик по фону)';
+      }
       if (bar) {
-        App.html(bar, `<button type="button" class="festive-wish-btn" data-action="festive-wish"><span class="ico">${tree}</span><span class="fx-text"><b>${App.esc(g.title)}</b><span>${App.esc(g.sub)}</span></span></button><a class="festive-support-link" href="#/support">${App.icon('gift')}<span>Поддержать</span></a>`);
+        App.html(bar, mode === 'plain' ? ''
+          : `<button type="button" class="festive-wish-btn" data-action="festive-wish"><span class="ico">${tree}</span><span class="fx-text"><b>${App.esc(g.title)}</b><span>${App.esc(g.sub)}</span></span></button>` +
+            `<span class="festive-bar-actions"><button type="button" class="small btn-festive-gold" data-action="year-summary-open">${App.icon('award')}Итоги ${sYear}</button>` +
+            `<button type="button" class="small festive-game-btn" data-action="ny-game-open" title="Новогодняя мини-игра">${App.icon('gamepad')}<span>Игра</span></button>` +
+            (mode === 'on' ? `<button type="button" class="small festive-snow-btn" data-action="festive-snowball" title="Кинуть снежок">${App.icon('snowflake')}<span>Снежок</span></button>` : '') +
+            `<a class="festive-support-link" href="#/support">${App.icon('gift')}<span>Поддержать</span></a></span>`);
       }
       syncSnow();
+      if (typeof App.festive.syncGarlandSoundBtn === 'function') App.festive.syncGarlandSoundBtn();
       const btn = App.byId('festive-toggle');
       if (btn) {
-        const label = calm ? 'Вернуть снег и гирлянду' : 'Убрать снег и гирлянду';
-        App.html(btn, `${App.icon('snowflake')}<span>${label}</span>`);
-        btn.setAttribute('aria-label', label);
+        const meta = mode === 'on'
+          ? ['snowflake', 'Убрать снег и гирлянду']
+          : mode === 'calm'
+            ? ['sparkles', 'Обычный вид']
+            : ['tree', 'Включить Новый год'];
+        App.html(btn, `${App.icon(meta[0])}<span>${meta[1]}</span>`);
+        btn.setAttribute('aria-label', meta[1]);
+        btn.title = meta[1];
       }
     },
   };
@@ -310,9 +415,11 @@
     }
     let resp;
     try {
+      const headers = { 'X-Yadisk-UI': '1' };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
       resp = await fetch(url, {
         method,
-        headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+        headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
     } catch (e) {
@@ -389,11 +496,15 @@
       if (e.key === 'Tab') {
         const focusables = [...root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
           .filter((el) => !el.disabled);
-        if (!focusables.length) return;
+        if (!focusables.length) { e.preventDefault(); return; }
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        const dialog = typeof root.querySelector === 'function' ? root.querySelector('.dialog') : null;
+        const cur = document.activeElement;
+        const inside = dialog && typeof dialog.contains === 'function' ? dialog.contains(cur) : focusables.includes(cur);
+        if (e.shiftKey) {
+          if (!inside || cur === first) { e.preventDefault(); last.focus(); }
+        } else if (!inside || cur === last) { e.preventDefault(); first.focus(); }
       }
     };
     document.addEventListener('keydown', onKey);
@@ -411,9 +522,16 @@
   App.action('theme-toggle', () => App.theme.set(App.theme.get() === 'dark' ? 'light' : 'dark'));
   App.action('festive-toggle', () => App.festive.toggle());
   App.action('festive-wish', () => App.festive.wish());
+  App.action('festive-snowball', () => {
+    if (App.festive && typeof App.festive.snowballSalvo === 'function') App.festive.snowballSalvo();
+  });
+  App.action('garland-sound', () => {
+    if (App.festive && typeof App.festive.toggleGarlandSound === 'function') App.festive.toggleGarlandSound();
+  });
   document.addEventListener('click', (ev) => {
     const el = ev.target.closest('[data-action]');
     if (!el || el.disabled) return;
+    if (el.tagName === 'A' && ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.button === 1)) return;
     const fn = App.actions[el.dataset.action];
     if (!fn) { console.warn('нет действия', el.dataset.action); return; }
     // Флажок должен переключиться сам — его не трогаем
@@ -422,14 +540,80 @@
     fn(el, ev);
   });
 
+  // ── Композитный 3D-наклон фойл-открытки без чтения геометрии на каждом кадре ──
+  if (typeof document.addEventListener === 'function') {
+    const TILT_SEL = '.ys-preview-frame';
+    const motionQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    let tiltRaf = 0;
+    let activeTilt = null;
+    let cachedRect = null;
+    let lastPtr = null;
+
+    const resetTilt = (el) => {
+      if (!el || !el.style || typeof el.style.removeProperty !== 'function') return;
+      el.style.removeProperty('--tilt-x');
+      el.style.removeProperty('--tilt-y');
+      el.style.removeProperty('--glare-x');
+      el.style.removeProperty('--glare-y');
+    };
+
+    const flushPointer = () => {
+      tiltRaf = 0;
+      const ev = lastPtr;
+      if (!ev || !ev.target || typeof ev.target.closest !== 'function') return;
+      const tiltEl = ev.target.closest(TILT_SEL);
+      if (activeTilt !== tiltEl) {
+        if (activeTilt) resetTilt(activeTilt);
+        activeTilt = tiltEl || null;
+        cachedRect = (tiltEl && typeof tiltEl.getBoundingClientRect === 'function') ? tiltEl.getBoundingClientRect() : null;
+      }
+      if (!tiltEl || !tiltEl.style || (motionQuery && motionQuery.matches)) return;
+      const rect = cachedRect;
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const nx = Math.max(-0.5, Math.min(0.5, (ev.clientX - rect.left) / rect.width - 0.5));
+        const ny = Math.max(-0.5, Math.min(0.5, (ev.clientY - rect.top) / rect.height - 0.5));
+        tiltEl.style.setProperty('--tilt-x', `${(-ny * 7).toFixed(2)}deg`);
+        tiltEl.style.setProperty('--tilt-y', `${(nx * 7).toFixed(2)}deg`);
+        tiltEl.style.setProperty('--glare-x', `${((nx + 0.5) * 100).toFixed(1)}%`);
+        tiltEl.style.setProperty('--glare-y', `${((ny + 0.5) * 100).toFixed(1)}%`);
+      }
+    };
+
+    document.addEventListener('pointermove', (ev) => {
+      if (ev.pointerType && ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
+      const ysRoot = App.byId('year-summary-root');
+      if (!activeTilt && (!ysRoot || !ysRoot.classList || ysRoot.classList.contains('hidden'))) return;
+      lastPtr = ev;
+      if (!tiltRaf && typeof requestAnimationFrame === 'function') {
+        tiltRaf = requestAnimationFrame(flushPointer);
+      }
+    }, { passive: true });
+
+    document.addEventListener('pointerout', (ev) => {
+      if (ev.relatedTarget) return;
+      if (tiltRaf && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(tiltRaf);
+        tiltRaf = 0;
+      }
+      if (activeTilt) resetTilt(activeTilt);
+      activeTilt = null;
+      cachedRect = null;
+    });
+  }
+
   // ── Маршруты: #/home, #/settings, #/details/disk … ──
   App.go = (hash) => { if (location.hash !== hash) location.hash = hash; else App.route(); };
   App.route = () => {
+    const prevRoute = App.state.route;
     const parts = (location.hash || '#/home').replace(/^#\/?/, '').split('/');
     const route = App.screens[parts[0]] ? parts[0] : 'home';
     const params = { source: parts[1] || '' };
     App.state.route = route;
     App.state.params = params;
+    if (prevRoute && prevRoute !== route) {
+      const prevScreen = App.screens[prevRoute];
+      if (prevScreen && prevScreen._mounted && prevScreen.hide) prevScreen.hide();
+    }
     for (const [name, screen] of Object.entries(App.screens)) {
       const el = App.byId(`screen-${name}`);
       if (!el) continue;
@@ -537,23 +721,64 @@
   // ── «Нас поддерживают»: список ведёт автор на GitHub, программа держит его час ──
   App.supporters = null;
   App.supportersError = null;
-  App.loadSupporters = async () => {
+  App.loadSupporters = async (force = false) => {
     App.supportersError = null;
-    const res = await App.api.get('/api/supporters' + (App.demo ? '?demo=1' : ''));
+    const qs = [];
+    if (App.demo) qs.push('demo=1');
+    else if (force) qs.push('refresh=1');
+    const url = '/api/supporters' + (qs.length ? `?${qs.join('&')}` : '');
+    const res = await App.api.get(url);
     if (res.ok) {
       App.supporters = res.data;
     } else {
       App.supportersError = res.error || 'Не получилось загрузить список';
     }
     App.render();
+    return !!res.ok;
   };
 
+  function pollDelayMs() {
+    if (document.hidden) return 20000;
+    const s = App.state.status;
+    if (!s) return 1500;
+    const r = s.rescue || {};
+    const srcActive = Object.values(r.sources || {}).some(
+      (x) => x && (x.state === 'checking' || x.state === 'listing' || x.state === 'downloading')
+    );
+    const taskActive = Object.values(s.tasks || {}).some((t) => t && t.running);
+    const job = s.update_job;
+    const jobActive = !!(job && (job.state === 'running' || job.state === 'restarting'));
+    const pplActive = !!(App.People && App.People.s && App.People.s.statusData && App.People.s.statusData.running);
+    const active = !!(
+      r.running ||
+      r.state === 'running' ||
+      r.state === 'listing' ||
+      r.state === 'checking' ||
+      srcActive ||
+      taskActive ||
+      (s.links && s.links.running) ||
+      jobActive ||
+      pplActive
+    );
+    return active ? 1500 : 6000;
+  }
+
   App.startPolling = () => {
+    const schedule = () => {
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(tick, pollDelayMs());
+    };
     const tick = async () => {
       // Ошибка в отрисовке одного экрана не должна останавливать опрос — иначе всё замирает до перезагрузки
       try { await App.refresh(); } catch (e) { console.error(e); }
-      pollTimer = setTimeout(tick, document.hidden ? 6000 : 1500);
+      schedule();
     };
+    if (!App._pollVisBound && typeof document.addEventListener === 'function') {
+      App._pollVisBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && pollTimer) schedule();
+      });
+    }
     clearTimeout(pollTimer);
     tick();
   };

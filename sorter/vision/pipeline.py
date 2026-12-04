@@ -25,7 +25,8 @@ from sorter.utils import (
 from sorter.vision.align import align_face_112, save_face_crop, save_media_thumb
 from sorter.vision.detector import DetectedFace, FaceDetectorProtocol, ScrfdDetector
 from sorter.vision.embedder import ArcFaceEmbedder, FaceEmbedderProtocol
-from sorter.vision.models import ensure_model_pack, select_ort_providers
+from sorter.vision.models import ModelPackPaths, ensure_model_pack, select_ort_providers
+from sorter.vision import video as _video_mod
 from sorter.vision.video import extract_video_keyframes
 
 log = logging.getLogger("photo_sorter.vision.pipeline")
@@ -118,6 +119,7 @@ class VisionEngine:
         self.video_step_sec = float(video_step_sec)
         self.video_max_frames = int(video_max_frames)
         self.max_faces_per_video = int(max_faces_per_video)
+        self._logged_video_unavailable = False
 
     @property
     def crops_dir(self) -> Path:
@@ -140,13 +142,18 @@ class VisionEngine:
         iou_thresh: float = 0.40,
         progress_cb: Callable[[int, int | None], None] | None = None,
         stop_event: threading.Event | None = None,
+        pack_paths: ModelPackPaths | None = None,
     ) -> VisionEngine:
         """Загружает (при необходимости скачивает) ONNX-пакет и создаёт готовый VisionEngine."""
-        pack = ensure_model_pack(
-            pack_name=pack_name,
-            models_dir=models_dir,
-            progress_cb=progress_cb,
-            stop_event=stop_event,
+        pack = (
+            pack_paths
+            if pack_paths is not None
+            else ensure_model_pack(
+                pack_name=pack_name,
+                models_dir=models_dir,
+                progress_cb=progress_cb,
+                stop_event=stop_event,
+            )
         )
         providers = select_ort_providers(prefer_gpu=prefer_gpu)
         detector = ScrfdDetector(
@@ -262,6 +269,17 @@ class VisionEngine:
         state: SorterState,
         stop_event: threading.Event | None,
     ) -> int:
+        if not _video_mod.VIDEO_AVAILABLE:
+            if not self._logged_video_unavailable:
+                self._logged_video_unavailable = True
+                log.warning(
+                    "PyAV (av) недоступен — видеофайлы помечаются обработанными без поиска лиц "
+                    "(будут рассортированы по дате / Без_лиц)"
+                )
+            state.replace_faces_for_media(media_id, [])
+            state.mark_media_scanned(media_id)
+            return 0
+
         keyframes, duration_sec = extract_video_keyframes(
             local_path,
             step_sec=self.video_step_sec,

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import secrets
 import threading
 from typing import Any
 
@@ -13,11 +11,11 @@ from uploader import paths
 from uploader.utils import (
     DEFAULT_CHUNK_MB,
     DEFAULT_WORKERS,
-    IS_WINDOWS,
     MAX_CHUNK_MB,
     MAX_WORKERS,
     MIN_CHUNK_MB,
 )
+from utils import atomic_write_json
 
 log = logging.getLogger("unlim_uploader")
 _CFG_LOCK = threading.RLock()
@@ -92,28 +90,5 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
         current = get_config()
         merged = {**current, **{k: v for k, v in updates.items() if v is not None}}
         cleaned = _normalize(merged)
-
-        cfg_file = paths.CONFIG_FILE
-        cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        target = os.fspath(cfg_file)
-        tmp_path = f"{target}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-        payload = json.dumps(cleaned, ensure_ascii=False, indent=2).encode("utf-8")
-        try:
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
-            if not IS_WINDOWS:
-                try:
-                    os.chmod(tmp_path, 0o600)
-                except OSError:
-                    pass
-            os.replace(tmp_path, target)
-        finally:
-            if os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        atomic_write_json(paths.CONFIG_FILE, cleaned, mode=0o600)
         return cleaned

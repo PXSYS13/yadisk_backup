@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import logging
 import os
-import subprocess
 import threading
 import time
 from collections import deque
@@ -27,7 +26,6 @@ from sorter.organizer.executor import _check_free_space_for_ops
 from sorter.organizer.planner import _validate_source_and_target
 from sorter.state import SorterState
 from sorter.utils import (
-    IS_WINDOWS,
     CancelledError,
     hhmm,
     human_bytes,
@@ -42,7 +40,9 @@ from sorter.vision import (
     process_pending_media,
     select_ort_providers,
 )
+from sorter.vision.models import ModelPackPaths
 from sorter.webapp import config as cfg_mod
+from utils import pick_folder_dialog as _shared_pick_folder_dialog
 
 log = logging.getLogger("photo_sorter.webui")
 
@@ -89,14 +89,29 @@ def _invoke_engine_factory(
     return factory(**kwargs)
 
 
+def _default_frozen_check() -> str | None:
+    try:
+        from webapp.tasks import tm
+
+        return tm.frozen()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class TaskManager:
     """Потокобезопасный менеджер фоновых задач Web UI с прогрессом и лентой событий."""
 
-    def __init__(self, *, engine_factory: EngineFactory | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        engine_factory: EngineFactory | None = None,
+        frozen_check: Callable[[], str | None] | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._engine_factory = engine_factory
+        self._frozen_check = frozen_check if frozen_check is not None else _default_frozen_check
 
         self._running: bool = False
         self._task: str | None = None
@@ -111,6 +126,22 @@ class TaskManager:
         self._error: str | None = None
         self._events: deque[dict[str, str]] = deque(maxlen=120)
         self._age_bridge_count_cache: int | None = None
+        self._model_status_cache: dict[str, Any] = {"key": None, "data": None}
+        self._idle_status_cache: dict[str, Any] = {"key": None, "data": None}
+
+    @staticmethod
+    def _db_wal_sig(db_file: os.PathLike | str) -> tuple[Any, ...] | None:
+        p = os.fspath(db_file)
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None
+        try:
+            wst = os.stat(f"{p}-wal")
+            wal_sig = (int(wst.st_mtime_ns), int(wst.st_size))
+        except OSError:
+            wal_sig = (None, None)
+        return (p, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), wal_sig[0], wal_sig[1])
 
     def add_event(self, kind: str, text: str) -> None:
         with self._lock:
@@ -124,6 +155,7 @@ class TaskManager:
         """Сбрасывает кеш числа кандидатов возрастных мостов (после кластеризации и правок Студии)."""
         with self._lock:
             self._age_bridge_count_cache = None
+            self._idle_status_cache = {"key": None, "data": None}
 
     def reconcile_stale_runs(self, state: SorterState | None = None) -> list[int]:
         """Помечает зависшие sort_runs со статусом 'running' как 'partial', когда задача не активна."""
@@ -198,6 +230,9 @@ class TaskManager:
     ) -> threading.Event:
         stop_ev = threading.Event()
         with self._lock:
+            frozen = self._frozen_check()
+            if frozen:
+                raise TaskBusyError(str(frozen))
             if self._running:
                 raise TaskBusyError("Сейчас уже выполняется другая задача")
             self._running = True
@@ -252,11 +287,13 @@ class TaskManager:
             cfg_updates["model_pack"] = model_pack
         if prefer_gpu is not None:
             cfg_updates["prefer_gpu"] = prefer_gpu
-        # Сохраняем конфиг ДО _begin_task, чтобы сбой диска не оставил _running=True
-        cfg_mod.save_config(cfg_updates)
+        # Валидируем настройки заранее, а сохраняем уже ПОСЛЕ захвата _begin_task,
+        # чтобы конкурентный вызов не перезаписал конфиг поверх запущенной задачи.
+        cfg_mod.validate_config_updates(cfg_updates)
 
         stop_ev = self._begin_task("scan", "scanning", f"Сканирую папку {clean_dir}…")
         try:
+            cfg_mod.save_config(cfg_updates)
             self.add_event("run", f"Начинаю сканирование папки {clean_dir} (только чтение)")
 
             def _worker() -> None:
@@ -337,6 +374,7 @@ class TaskManager:
                                         stop_event=stop_ev,
                                     )
                                 else:
+                                    pack_paths: ModelPackPaths | None = None
                                     if not is_model_pack_ready(pack_name):
                                         self._set_state(
                                             phase="downloading_model",
@@ -346,7 +384,7 @@ class TaskManager:
                                             "info",
                                             f"Загрузка моделей распознавания ({pack_name})…",
                                         )
-                                        ensure_model_pack(
+                                        pack_paths = ensure_model_pack(
                                             pack_name=pack_name,
                                             progress_cb=_on_dl_progress,
                                             stop_event=stop_ev,
@@ -360,6 +398,7 @@ class TaskManager:
                                         prefer_gpu=use_gpu,
                                         progress_cb=_on_dl_progress,
                                         stop_event=stop_ev,
+                                        pack_paths=pack_paths,
                                     )
 
                                 self._set_state(
@@ -808,22 +847,34 @@ class TaskManager:
                     was_cancelled = stop_ev.is_set()
                     has_issue = res.failed > 0 or (res.status == "partial" and not was_cancelled)
                     self.add_event("warn" if (has_issue or was_cancelled) else "ok", msg)
-                    self._set_progress(
-                        done_ops,
-                        done_ops,
-                        "",
-                        percent=100.0,
-                        done_ops=res.reverted,
-                        skipped_ops=res.skipped_modified + res.already_missing,
-                        failed_ops=res.failed,
+                    processed_ops = (
+                        res.reverted + res.skipped_modified + res.already_missing + res.failed
                     )
                     if was_cancelled:
+                        self._set_progress(
+                            processed_ops,
+                            done_ops,
+                            "",
+                            done_ops=res.reverted,
+                            skipped_ops=res.skipped_modified + res.already_missing,
+                            failed_ops=res.failed,
+                        )
                         self._set_state(phase="cancelled", message=msg, clear_error=True)
-                    elif has_issue:
-                        err_detail = res.warnings[0] if res.warnings else msg
-                        self._set_state(phase="done", message=msg, error=err_detail)
                     else:
-                        self._set_state(phase="done", message=msg, clear_error=True)
+                        self._set_progress(
+                            done_ops,
+                            done_ops,
+                            "",
+                            percent=100.0,
+                            done_ops=res.reverted,
+                            skipped_ops=res.skipped_modified + res.already_missing,
+                            failed_ops=res.failed,
+                        )
+                        if has_issue:
+                            err_detail = res.warnings[0] if res.warnings else msg
+                            self._set_state(phase="done", message=msg, error=err_detail)
+                        else:
+                            self._set_state(phase="done", message=msg, clear_error=True)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("Сбой отката сортировки #%d", run_id)
                     self.add_event("err", f"Ошибка отката #{run_id}: {exc}")
@@ -875,14 +926,49 @@ class TaskManager:
         active_cfg = cfg if cfg is not None else cfg_mod.get_config()
         pack = str(active_cfg.get("model_pack", "antelopev2"))
         prefer_gpu = bool(active_cfg.get("prefer_gpu", True))
+        models_dir_str = os.fspath(paths.MODELS_DIR)
+        pack_dir_lp = to_long_path(os.path.join(models_dir_str, pack))
+        try:
+            pack_dir_mtime_ns: int | None = int(os.stat(pack_dir_lp).st_mtime_ns)
+            with os.scandir(pack_dir_lp) as it:
+                dir_sig: tuple[tuple[str, int, int], ...] = tuple(
+                    sorted(
+                        (e.name, int(st.st_mtime_ns), int(st.st_size))
+                        for e in it
+                        for st in (e.stat(follow_symlinks=False),)
+                    )
+                )
+        except OSError:
+            pack_dir_mtime_ns = None
+            dir_sig = ()
+        cache_key = (
+            pack,
+            prefer_gpu,
+            models_dir_str,
+            pack_dir_mtime_ns,
+            dir_sig,
+            id(select_ort_providers),
+            id(is_model_pack_ready),
+        )
+        with self._lock:
+            if self._model_status_cache["key"] == cache_key and self._model_status_cache["data"] is not None:
+                cached = self._model_status_cache["data"]
+                return {**cached, "providers": list(cached["providers"])}
+
         providers = select_ort_providers(prefer_gpu=prefer_gpu)
         gpu_providers = select_ort_providers(prefer_gpu=True)
-        return {
+        res = {
             "pack": pack,
             "ready": is_model_pack_ready(pack),
             "providers": providers,
             "gpu_available": any(p != "CPUExecutionProvider" for p in gpu_providers),
         }
+        with self._lock:
+            self._model_status_cache = {
+                "key": cache_key,
+                "data": {**res, "providers": list(providers)},
+            }
+        return res
 
     def status_dict(self) -> dict[str, Any]:
         """Возвращает полную сводку состояния для GET /api/people/status."""
@@ -892,33 +978,62 @@ class TaskManager:
         with self._lock:
             is_active = self._running
             cached_bridges = self._age_bridge_count_cache
+            db_sig = self._db_wal_sig(paths.DB_FILE) if not is_active else None
+            idle_hit = (
+                self._idle_status_cache["data"]
+                if (
+                    not is_active
+                    and db_sig is not None
+                    and cached_bridges is not None
+                    and self._idle_status_cache["key"]
+                    == (db_sig, cached_bridges, id(find_age_bridge_candidates))
+                )
+                else None
+            )
 
-        with SorterState(paths.DB_FILE) as state:
-            if not is_active:
-                self.reconcile_stale_runs(state)
-            stats = state.get_stats()
-            if int(stats.get("persons_total", 0)) < 2:
-                age_bridge_count = 0
+        if idle_hit is not None:
+            cached_stats, cached_undo, age_bridge_count = idle_hit
+            stats = dict(cached_stats)
+            last_undo = dict(cached_undo) if cached_undo is not None else None
+        else:
+            with SorterState(paths.DB_FILE) as state:
                 if not is_active:
+                    self.reconcile_stale_runs(state)
+                stats = state.get_stats()
+                if int(stats.get("persons_total", 0)) < 2:
+                    age_bridge_count = 0
+                    if not is_active:
+                        with self._lock:
+                            self._age_bridge_count_cache = 0
+                elif is_active or cached_bridges is not None:
+                    age_bridge_count = cached_bridges if cached_bridges is not None else 0
+                else:
+                    age_bridge_count = len(find_age_bridge_candidates(state, top_k=25))
                     with self._lock:
-                        self._age_bridge_count_cache = 0
-            elif is_active or cached_bridges is not None:
-                age_bridge_count = cached_bridges if cached_bridges is not None else 0
-            else:
-                age_bridge_count = len(find_age_bridge_candidates(state, top_k=25))
-                with self._lock:
-                    if not self._running and self._age_bridge_count_cache is None:
-                        self._age_bridge_count_cache = age_bridge_count
-            raw_undo = state.get_last_undoable()
+                        if not self._running and self._age_bridge_count_cache is None:
+                            self._age_bridge_count_cache = age_bridge_count
+                raw_undo = state.get_last_undoable()
 
-        last_undo: dict[str, Any] | None = None
-        if raw_undo is not None:
-            last_undo = {
-                "id": int(raw_undo["id"]),
-                "action_type": str(raw_undo["action_type"]),
-                "description": str(raw_undo["description"]),
-                "created_at": float(raw_undo["created_at"]),
-            }
+            last_undo = None
+            if raw_undo is not None:
+                last_undo = {
+                    "id": int(raw_undo["id"]),
+                    "action_type": str(raw_undo["action_type"]),
+                    "description": str(raw_undo["description"]),
+                    "created_at": float(raw_undo["created_at"]),
+                }
+            if not is_active:
+                post_sig = self._db_wal_sig(paths.DB_FILE)
+                with self._lock:
+                    if not self._running and post_sig is not None:
+                        self._idle_status_cache = {
+                            "key": (post_sig, age_bridge_count, id(find_age_bridge_candidates)),
+                            "data": (
+                                dict(stats),
+                                dict(last_undo) if last_undo is not None else None,
+                                age_bridge_count,
+                            ),
+                        }
 
         with self._lock:
             running = self._running
@@ -956,68 +1071,10 @@ def pick_folder_dialog(initial_dir: str = "") -> tuple[str | None, str | None]:
     - ``(None, None)`` — пользователь отменил выбор;
     - ``(None, "описание ошибки")`` — не удалось запустить системный диалог.
     """
-    ps_error: str | None = None
-    if IS_WINDOWS:
-        ps = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            "$d.Description = 'Выберите папку'; "
-            "$p = $env:PHOTO_SORTER_INIT_DIR; "
-            "if ($p -and (Test-Path -LiteralPath $p -PathType Container)) { $d.SelectedPath = $p }; "
-            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
-        )
-        ps_exe = os.path.join(
-            os.environ.get("SystemRoot", r"C:\Windows"),
-            "System32",
-            "WindowsPowerShell",
-            "v1.0",
-            "powershell.exe",
-        )
-        env = {**os.environ, "PHOTO_SORTER_INIT_DIR": initial_dir or ""}
-        try:
-            proc = subprocess.run(
-                [ps_exe, "-NoProfile", "-NonInteractive", "-STA", "-Command", ps],
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-            )
-            if proc.returncode == 0:
-                chosen = (proc.stdout or "").strip()
-                return (chosen, None) if chosen else (None, None)
-            stderr_short = (proc.stderr or "").strip()[:200]
-            ps_error = f"FolderBrowserDialog завершился с кодом {proc.returncode}: {stderr_short}"
-            log.warning("%s", ps_error)
-        except Exception as exc:  # noqa: BLE001
-            ps_error = f"Не удалось открыть PowerShell FolderBrowserDialog: {exc}"
-            log.warning("%s", ps_error)
-
-    root = None
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        chosen = filedialog.askdirectory(
-            initialdir=initial_dir or None,
-            title="Выберите папку",
-        )
-        cleaned = (chosen or "").strip() if isinstance(chosen, str) else ""
-        return (cleaned, None) if cleaned else (None, None)
-    except Exception as exc:  # noqa: BLE001
-        tk_err = f"Не удалось открыть системный диалог выбора папки: {exc}"
-        log.warning("%s", tk_err)
-        if ps_error:
-            return None, f"{ps_error}; {tk_err}"
-        return None, tk_err
-    finally:
-        if root is not None:
-            try:
-                root.destroy()
-            except Exception:  # noqa: BLE001
-                pass
+    res = _shared_pick_folder_dialog(initial_dir=initial_dir, title="Выберите папку")
+    if not res.get("ok"):
+        err = str(res.get("error") or "Не удалось открыть системный диалог выбора папки")
+        log.warning("%s", err)
+        return None, err
+    chosen = str(res.get("path") or "").strip()
+    return (chosen, None) if chosen else (None, None)

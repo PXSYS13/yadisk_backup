@@ -6,20 +6,15 @@
 <meta name="color-scheme" content="light dark">
 <meta name="app-version" content="__APP_VERSION__">
 <title>Бэкап Яндекс.Диска</title>
-<script>
-  // Тема — до отрисовки, чтобы не мигало: сохранённый выбор или тема системы
-  (function () {
-    var theme = null;
-    try { theme = localStorage.getItem('yadisk-theme'); } catch (e) { /* приватный режим */ }
-    if (theme !== 'light' && theme !== 'dark') {
-      theme = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    }
-    document.documentElement.setAttribute('data-theme', theme);
-  })();
-</script>
+<link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23059669'/%3E%3Cg transform='translate(4 4)' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 8.5a4 4 0 0 1-.5 9.5'/%3E%3Cpath d='M12 11v8'/%3E%3Cpath d='m9 16 3 3 3-3'/%3E%3C/g%3E%3C/svg%3E">
+<script src="/static/js/theme-init.js?v=__APP_VERSION__"></script>
 <link rel="stylesheet" href="/static/app.css?v=__APP_VERSION__">
 <script defer src="/static/js/core.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/shared.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/festive_gl.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/festive.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/year_summary.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/ny_game.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/components.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/flag.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/screens/home.js?v=__APP_VERSION__"></script>
@@ -29,13 +24,19 @@
 <script defer src="/static/js/screens/details.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/screens/sort.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/screens/upload.js?v=__APP_VERSION__"></script>
-<script defer src="/static/js/screens/people.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/screens/people/state.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/screens/people/scan.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/screens/people/studio.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/screens/people/plan.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/screens/people/sort.js?v=__APP_VERSION__"></script>
+<script defer src="/static/js/data/faq.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/screens/help.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/screens/support.js?v=__APP_VERSION__"></script>
 <script defer src="/static/js/main.js?v=__APP_VERSION__"></script>
 </head>
 <body>
 <canvas class="festive-canvas" id="festive-canvas" aria-hidden="true"></canvas>
+<canvas class="snowball-fx" id="snowball-canvas" aria-hidden="true"></canvas>
 <div class="app">
   <aside class="side">
     <a class="brand" href="#/home" aria-label="На главную">
@@ -63,20 +64,32 @@
     </div>
 
     <div class="side-foot">
-      <button type="button" class="side-festive" id="side-festive" data-action="festive-wish"></button>
-      <a class="side-thanks hidden" id="side-thanks" href="#/support"><span class="ico" data-icon="heart"></span><span id="side-thanks-text"></span></a>
-      <button type="button" class="theme-toggle" data-action="theme-toggle" id="theme-toggle" aria-label="Сменить тему">Тема</button>
-      <button type="button" class="theme-toggle festive-toggle" data-action="festive-toggle" id="festive-toggle" aria-label="Убрать снег и гирлянду"></button>
-      <div class="side-links">
-        <a href="/guide" target="_blank" rel="noopener">Инструкция</a>
-        <a id="footer-telegram" href="https://t.me/davronsv" target="_blank" rel="noopener">Telegram</a>
+      <div class="side-holiday">
+        <button type="button" class="side-summary" id="side-summary" data-action="year-summary-open"></button>
+        <div class="side-quick-grid">
+          <button type="button" class="side-game" id="side-game" data-action="ny-game-open"></button>
+          <button type="button" class="side-snowball" id="side-snowball" data-action="festive-snowball"></button>
+        </div>
+        <button type="button" class="side-festive" id="side-festive" data-action="festive-wish"></button>
       </div>
-      <span class="tiny" id="footer-text">Бэкап Яндекс.Диска</span>
+      <a class="side-thanks hidden" id="side-thanks" href="#/support"><span class="ico" data-icon="heart"></span><span id="side-thanks-text"></span></a>
+      <div class="side-controls">
+        <button type="button" class="theme-toggle" data-action="theme-toggle" id="theme-toggle" aria-label="Сменить тему" title="Сменить тему">Тема</button>
+        <button type="button" class="theme-toggle festive-toggle" data-action="festive-toggle" id="festive-toggle" aria-label="Убрать снег и гирлянду" title="Убрать снег и гирлянду"></button>
+      </div>
+      <div class="side-meta">
+        <div class="side-links">
+          <a href="/guide" target="_blank" rel="noopener">Инструкция</a>
+          <a id="footer-telegram" href="https://t.me/davronsv" target="_blank" rel="noopener">Telegram</a>
+        </div>
+        <span class="tiny" id="footer-text">Бэкап Яндекс.Диска</span>
+      </div>
     </div>
   </aside>
 
   <main class="main">
-    <div class="garland" id="garland" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <div class="garland" id="garland" aria-hidden="true"><canvas class="garland-canvas" id="garland-canvas"></canvas></div>
+    <button type="button" class="garland-sound" id="garland-sound" data-action="garland-sound" title="Звон гирлянды"></button>
     <div class="home-festive-bar" id="home-festive-bar"></div>
     <section id="screen-home" class="screen hidden"></section>
     <section id="screen-setup" class="screen hidden"></section>
@@ -96,6 +109,8 @@
   </main>
 </div>
 <div id="dialog-root"></div>
+<div id="year-summary-root" class="ys-root hidden"></div>
+<div id="ny-game-root" class="ys-root hidden"></div>
 <div id="update-overlay" class="update-overlay hidden" role="status" aria-live="polite">
   <div class="update-overlay-card">
     <span class="upd-spin big" aria-hidden="true"></span>

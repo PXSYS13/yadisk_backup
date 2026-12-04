@@ -65,9 +65,9 @@
           <label class="field"><span>Какую папку разложить</span>
             <input type="text" id="sort-path" spellcheck="false"></label>
           <div class="row" style="margin-top:6px">
-            <button class="primary" data-action="sort-report" id="sort-report-btn">${App.icon('list')}Посмотреть, что получится</button>
-            <button data-action="sort-apply" id="sort-apply-btn" disabled>${App.icon('grid')}Разложить файлы</button>
-            <button class="hidden" data-action="sort-stop" id="sort-stop-btn">${App.icon('stop')}Остановить</button>
+            <button type="button" class="primary" data-action="sort-report" id="sort-report-btn">${App.icon('list')}Посмотреть, что получится</button>
+            <button type="button" data-action="sort-apply" id="sort-apply-btn" disabled>${App.icon('grid')}Разложить файлы</button>
+            <button type="button" class="hidden" data-action="sort-stop" id="sort-stop-btn">${App.icon('stop')}Остановить</button>
           </div>
           <p class="tiny" id="sort-note" style="margin-top:10px"></p></div>
         <div class="card hidden" id="sort-out-card"><h2 id="sort-out-title">Что получится</h2><div id="sort-out"></div></div>
@@ -86,10 +86,12 @@
       const parsed = fresh ? parseLog(task.log_tail) : { summary: null, result: null, progress: '' };
       if (parsed.summary) lastSummary = parsed.summary;
       if (parsed.result) lastResult = parsed.result;
+      const offline = !!App.state.offline;
       const curPath = input.value.trim();
-      byId('sort-report-btn').disabled = busy;
-      byId('sort-apply-btn').disabled = busy || rescueOn || !lastSummary || reportFor !== curPath;
+      byId('sort-report-btn').disabled = busy || offline;
+      byId('sort-apply-btn').disabled = busy || offline || rescueOn || !lastSummary || reportFor !== curPath;
       byId('sort-stop-btn').classList.toggle('hidden', !busy);
+      byId('sort-stop-btn').disabled = offline;
       App.text(byId('sort-note'), busy ? `Идёт… ${parsed.progress}`
         : rescueOn ? 'Разложить файлы можно после окончания скачивания — иначе программа скачает их заново.'
           : lastSummary ? '' : 'Сначала посмотрите, что получится, — так ничего не переместится случайно.');
@@ -97,8 +99,12 @@
       if (lastResult && !busy) {
         card.classList.remove('hidden');
         App.text(byId('sort-out-title'), 'Готово');
+        const whisper = App.quietWhisper ? App.quietWhisper('Файлы разложены по папкам и датам.') : '';
         App.html(byId('sort-out'), `<p>Перемещено: <b>${fmt.files(lastResult.moved)}</b>. Ошибок: ${fmt.num(lastResult.errors)}.
-          Удалено пустых папок: ${fmt.num(lastResult.cleaned)}.</p>`);
+          Удалено пустых папок: ${fmt.num(lastResult.cleaned)}.</p>
+          <div class="row" style="margin-top:10px">
+            <button type="button" data-action="open-folder" data-which="download">${App.icon('folder')}Открыть папку</button>
+          </div>${whisper}`);
       } else if (lastSummary) {
         card.classList.remove('hidden');
         App.text(byId('sort-out-title'), 'Что получится');

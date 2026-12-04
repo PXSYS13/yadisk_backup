@@ -104,13 +104,15 @@
   function card(s) {
     const seasonalNote = App.festive && App.festive.seasonKey && App.festive.seasonKey()
       ? ' К Новому году ваши поздравления из донатов попадают на праздничную доску в разделе «Поддержать».' : '';
+    const tgHref = App.safeHref ? App.safeHref(s.telegram_url, TELEGRAM_URL) : (s.telegram_url || TELEGRAM_URL);
+    const donHref = App.safeHref ? App.safeHref(s.donation_url, DONATE_URL) : (s.donation_url || DONATE_URL);
     return `<section class="card flag-card" id="flag-card" aria-labelledby="flag-card-title">
       <div class="card-head"><span class="icon-box accent">${icon('send')}</span>
         <div class="grow"><h3 id="flag-card-title">Будем на связи</h3><span class="tiny">От автора программы</span></div>
         <button type="button" class="small ghost" data-action="flag-later">Не сейчас</button></div>
       <p class="muted">О сбоях Яндекса и ВК пишу в канале. Программы бесплатные, взнос любой суммы — по желанию.${seasonalNote}</p>
-      <div class="row actions">${link(s.telegram_url || TELEGRAM_URL, 'Подписаться', 'btn primary', 'send', true)}${
-        link(s.donation_url || DONATE_URL, 'Поддержать', 'btn', 'heart', true)}</div>
+      <div class="row actions">${link(tgHref, 'Подписаться', 'btn primary', 'send', true)}${
+        link(donHref, 'Поддержать', 'btn', 'heart', true)}</div>
       ${appCard('vk', true)}</section>`;
   }
 

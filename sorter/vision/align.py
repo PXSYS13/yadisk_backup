@@ -143,7 +143,7 @@ def save_face_crop(
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    resized.save(to_long_path(str(out_path)), format="JPEG", quality=88, optimize=True)
+    resized.save(to_long_path(str(out_path)), format="JPEG", quality=88)
 
 
 def save_media_thumb(
@@ -157,4 +157,4 @@ def save_media_thumb(
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    thumb.save(to_long_path(str(out_path)), format="JPEG", quality=82, optimize=True)
+    thumb.save(to_long_path(str(out_path)), format="JPEG", quality=82)

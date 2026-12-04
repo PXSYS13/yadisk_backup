@@ -10,5 +10,10 @@
   App.startPolling();
   App.loadSupporters();
   setInterval(App.loadSupporters, 15 * 60 * 1000);
+  if (App.yearSummary && App.yearSummary.shouldAutoOpen && App.yearSummary.shouldAutoOpen()) {
+    App.yearSummary.open();
+  } else if (App.nyGame && App.nyGame.shouldAutoOpen && App.nyGame.shouldAutoOpen()) {
+    App.nyGame.open();
+  }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) App.refresh(); });
 })();

@@ -36,6 +36,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import zipfile
 import zlib
@@ -43,12 +44,21 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from file_dates import DateRow, restore_all, restored_line, restored_text, set_file_time
-from storage_fetch import FetchFailure, fetch_preview, fetch_to_file, preview_failure_text
-from unlim_match import (  # noqa: F401 — реэкспорт для обратной совместимости
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
+
+import fs_helpers  # noqa: E402
+import unlim_common as uc  # noqa: E402
+
+from file_dates import DateRow, restore_all, restored_line, restored_text, set_file_time  # noqa: E402
+from storage_fetch import FetchFailure, fetch_preview, fetch_to_file, preview_failure_text  # noqa: E402
+from unlim_match import (  # noqa: E402, F401 — реэкспорт для обратной совместимости
     ExtractedItem,
     FetchResult,
     RejectedItem,
@@ -59,7 +69,7 @@ from unlim_match import (  # noqa: F401 — реэкспорт для обрат
     split_by_extracted,
 )
 
-from unlim_common import (
+from unlim_common import (  # noqa: E402
     BASE,
     COOKIES_FILE,
     DOWNLOAD_DIR,
@@ -84,7 +94,7 @@ from unlim_common import (
     response_trace,
     unlim_tx,
 )
-from utils import (
+from utils import (  # noqa: E402
     APP_VERSION,
     DEFAULT_UNLIM_BATCH,
     EXIT_AUTH,
@@ -171,6 +181,32 @@ EMPTY_POLLS_BEFORE_EXIT = 3
 # поэтому зависшей считается пачка без признаков жизни дольше STUCK_TIMEOUT_SEC
 HEARTBEAT_EVERY_SEC = 60
 STUCK_TIMEOUT_SEC = 900
+# Ограничения при распаковке архивов (защита от zip-бомб): пачка — не больше 80 файлов
+MAX_ZIP_MEMBERS = 1000
+MAX_ZIP_BYTES = 20 * 1024 ** 3
+# Хосты Яндекса, которым безопасно передавать авторизованную сессию скачивания
+_YANDEX_DOWNLOAD_HOSTS = (
+    ".yandex.net", ".yandex.ru", ".yandex.com",
+    ".yandex.kz", ".yandex.by", ".yandex.uz", ".yandex.com.tr",
+    ".yadi.sk",
+)
+
+
+def _is_yandex_https_url(url: str) -> bool:
+    """True, только если URL ведёт по HTTPS на домен Яндекса."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host:
+        return False
+    return any(host == s.lstrip(".") or host.endswith(s) for s in _YANDEX_DOWNLOAD_HOSTS)
+
+
+def _is_authenticated_session(s) -> bool:
+    """Настоящая сессия requests или сессия с куками (тестовые заглушки без кук не ограничиваем)."""
+    return isinstance(s, requests.Session) or bool(getattr(s, "cookies", None))
 
 
 log = logging.getLogger("unlim_worker")
@@ -190,27 +226,62 @@ def _tx():
     return unlim_tx(DB_FILE)
 
 
+_schema_cache_lock = threading.Lock()
+_schema_cache: dict[tuple[str, int, int], tuple[frozenset[str], bool]] = {}
+
+
+def _invalidate_schema_cache(db_path: str | os.PathLike | None = None) -> None:
+    db_key = os.path.abspath(str(db_path or DB_FILE))
+    with _schema_cache_lock:
+        for k in [k for k in _schema_cache if k[0] == db_key]:
+            del _schema_cache[k]
+
+
+def _schema_info(c) -> tuple[frozenset[str], bool]:
+    db_key = os.path.abspath(str(DB_FILE))
+    try:
+        st_ino = os.stat(db_key).st_ino
+    except OSError:
+        st_ino = 0
+    ver = int(c.execute("PRAGMA schema_version").fetchone()[0])
+    key = (db_key, st_ino, ver)
+    with _schema_cache_lock:
+        hit = _schema_cache.get(key)
+    if hit is not None:
+        return hit
+    cols = frozenset(r[1] for r in c.execute("PRAGMA table_info(unlim_files)"))
+    has_meta = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='unlim_meta'"
+    ).fetchone() is not None
+    info = (cols, has_meta)
+    with _schema_cache_lock:
+        if len(_schema_cache) > 128:
+            _schema_cache.clear()
+        _schema_cache[key] = info
+    return info
+
+
 def ensure_attempts_column() -> None:
     """Миграция для старых БД: колонки attempts и storage_host могли отсутствовать."""
     ensure_unlim_schema(DB_FILE)
+    _invalidate_schema_cache(DB_FILE)
 
 
 def _columns(c) -> set[str]:
-    return {r[1] for r in c.execute("PRAGMA table_info(unlim_files)")}
+    return set(_schema_info(c)[0])
 
 
 def _has_meta(c) -> bool:
-    return c.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='unlim_meta'"
-    ).fetchone() is not None
+    return _schema_info(c)[1]
 
 
 def check_disk_space(target_dir: str, min_bytes: int = MIN_FREE_BYTES) -> tuple[bool, int]:
     """Проверяет наличие свободного места на целевом диске."""
     try:
-        usage = shutil.disk_usage(target_dir)
+        usage = shutil.disk_usage(to_long_path(target_dir))
         return usage.free >= min_bytes, usage.free
-    except OSError:
+    except OSError as e:
+        log.warning("не удалось проверить свободное место в %s: %s", target_dir, e)
         return True, -1
 
 
@@ -347,10 +418,16 @@ def mark_done(file_ids: list[str], paths: dict[str, str] | None = None,
         )
         previews = []
         if "preview_path" in cols:
-            for fid in file_ids:
-                row = c.execute("SELECT preview_path FROM unlim_files WHERE file_id=?", (fid,)).fetchone()
-                if row and row[0]:
-                    previews.append((fid, row[0]))
+            for start in range(0, len(file_ids), 500):
+                chunk = file_ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                for row in c.execute(
+                    f"SELECT file_id, preview_path FROM unlim_files "
+                    f"WHERE file_id IN ({marks}) AND preview_path IS NOT NULL",
+                    chunk,
+                ):
+                    if row[1]:
+                        previews.append((row[0], row[1]))
     drop_previews(previews)
 
 
@@ -583,6 +660,7 @@ def last_downloaded_file(exclude: str = "") -> str | None:
 
 def _ensure_meta(c) -> None:
     c.execute("CREATE TABLE IF NOT EXISTS unlim_meta (key TEXT PRIMARY KEY, value TEXT)")
+    _invalidate_schema_cache(DB_FILE)
 
 
 def _cooldown_until(value) -> float | None:
@@ -652,7 +730,21 @@ def shared_cooldown_remaining() -> float:
 # недоступным для всех воркеров: его файлы откладываются сразу, без ожидания таймаута.
 
 
+_DEAD_HOST_CACHE_TTL_SEC = 2.0
+_dead_host_tls = threading.local()
+
+
+def _dead_host_cache() -> dict[tuple[str, str], tuple[float, float, int]]:
+    cache = getattr(_dead_host_tls, "cache", None)
+    if cache is None:
+        cache = {}
+        _dead_host_tls.cache = cache
+    return cache
+
+
 def mark_host_dead(host: str, ttl: float = DEAD_HOST_TTL_SEC) -> None:
+    db_key = os.path.abspath(str(DB_FILE))
+    _dead_host_cache().pop((db_key, host), None)
     with _tx() as c:
         _ensure_meta(c)
         c.execute(
@@ -663,6 +755,17 @@ def mark_host_dead(host: str, ttl: float = DEAD_HOST_TTL_SEC) -> None:
 
 
 def is_host_dead(host: str) -> bool:
+    db_key = os.path.abspath(str(DB_FILE))
+    cache = _dead_host_cache()
+    key = (db_key, host)
+    epoch = uc._dead_hosts_epoch
+    now_mono = time.monotonic()
+    cached = cache.get(key)
+    if cached is not None:
+        cached_at, until, cached_epoch = cached
+        if cached_epoch == epoch and (now_mono - cached_at) < _DEAD_HOST_CACHE_TTL_SEC:
+            return math.isfinite(until) and until > time.time()
+
     c = None
     try:
         c = connect_unlim_db(DB_FILE)
@@ -673,11 +776,15 @@ def is_host_dead(host: str) -> bool:
         if c is not None:
             c.close()
     if not row:
-        return False
-    try:
-        until = float(row[0])
-    except (TypeError, ValueError):
-        return False
+        until = 0.0
+    else:
+        try:
+            until = float(row[0])
+        except (TypeError, ValueError):
+            until = 0.0
+    if len(cache) > 256:
+        cache.clear()
+    cache[key] = (now_mono, until, epoch)
     return math.isfinite(until) and until > time.time()
 
 
@@ -767,22 +874,84 @@ def _prepare_http_error(r, op: str = "prepare") -> PrepareError:
         log.error(f"{op} {err}")
         return err
     trace = response_trace(r)
+    snippet = scrub_urls(r.text[:200])
     if code == 429:
         retry_after = _retry_after_sec(r)
         hint = f", просит подождать {int(retry_after)} с" if retry_after else ""
         err = PrepareError(
             "rate_limit",
-            f"HTTP 429 Too Many Requests: Яндекс просит реже обращаться{hint}{trace}. Ответ: {r.text[:200]}",
+            f"HTTP 429 Too Many Requests: Яндекс просит реже обращаться{hint}{trace}. Ответ: {snippet}",
             code, retry_after,
         )
     elif code == 504:
         err = PrepareError("server_50x", f"HTTP 504 Gateway Timeout (сервер Яндекса не успел ответить){trace}", code)
     elif code in (500, 502, 503):
-        err = PrepareError("server_50x", f"HTTP {code} (сбой или перегрузка серверов Яндекса): {r.text[:200]}{trace}", code)
+        err = PrepareError("server_50x", f"HTTP {code} (сбой или перегрузка серверов Яндекса): {snippet}{trace}", code)
     else:
-        err = PrepareError("prepare_failed", f"HTTP {code}: {r.text[:200]}{trace}", code)
+        err = PrepareError("prepare_failed", f"HTTP {code}: {snippet}{trace}", code)
     log.warning(f"{op} {err}")
     return err
+
+
+def _models_v2_post(
+    s, sk: str, uid: str, method: str, params: dict, *,
+    op: str, timeout: tuple[int, int], timeout_msg: str, allow_404_gone: bool = False,
+) -> tuple[dict | None, str, PrepareError | None]:
+    """Общий POST к /models-v2 для mpfs/url и mpfs/bulk-download-prepare.
+
+    Возвращает (словарь JSON, trace, None) или (None, trace, PrepareError).
+    """
+    base_url = getattr(s, "yadisk_base", BASE).rstrip("/")
+    body = {
+        "sk": sk,
+        "connection_id": make_cid(uid),
+        "apiMethod": method,
+        "requestParams": params,
+    }
+    try:
+        r = s.post(f"{base_url}/models-v2", params={"m": method}, json=body, timeout=timeout)
+    except requests.exceptions.Timeout:
+        err = PrepareError("timeout", timeout_msg)
+        log.warning(f"{op} exc: {err}")
+        return None, "", err
+    except requests.exceptions.ConnectionError:
+        err = PrepareError("connection", "Разрыв соединения со стороны серверов Яндекса (ConnectionError)")
+        log.warning(f"{op} exc: {err}")
+        return None, "", err
+    except Exception as e:
+        err = PrepareError("connection", f"Сбой связи с сервером Яндекса: {scrub_urls(e)}")
+        log.warning(f"{op} exc: {err}")
+        return None, "", err
+
+    trace = response_trace(r)
+    if allow_404_gone and r.status_code == 404:
+        # Файл удалили или перенесли после сбора списка — или Яндекс отвечает 404 на всё подряд
+        err = PrepareError("gone", f"HTTP 404: Яндекс отвечает, что такого файла нет (удалён или "
+                                   f"перенесён после сбора списка){trace}", 404)
+        log.warning(f"{op} {err}")
+        return None, trace, err
+    # На частые запросы Яндекс отвечает капчей — это лимит, а не протухшие куки
+    if is_captcha_response(r):
+        err = PrepareError("rate_limit", f"Яндекс показал капчу: слишком частые запросы (HTTP {r.status_code}){trace}",
+                           r.status_code, _retry_after_sec(r))
+        log.warning(f"{op} {err}")
+        return None, trace, err
+    if r.status_code != 200:
+        return None, trace, _prepare_http_error(r, op)
+
+    try:
+        data = r.json()
+    except Exception:
+        data = None
+    if data is None:
+        err = PrepareError("invalid_json", f"Ответ Яндекса не JSON ({scrub_urls(r.text[:200])}){trace}")
+        log.warning(f"{op} {err}")
+        return None, trace, err
+    if not isinstance(data, dict):
+        err = PrepareError("prepare_failed", f"Неожиданный формат ответа Яндекса: {type(data).__name__}{trace}")
+        log.warning(f"{op} {err}")
+        return None, trace, err
+    return data, trace, None
 
 
 def get_preview_url(s, sk, uid, path: str) -> str | None:
@@ -816,61 +985,27 @@ def get_file_url(s, sk, uid, path: str) -> tuple[str | None, PrepareError | None
     Ошибка gone («такого файла нет») — только слова Яндекса: воркер верит им, лишь когда
     ссылки на другие файлы Яндекс в это же время выдаёт (Worker._confirm_gone).
     """
-    base_url = getattr(s, "yadisk_base", BASE).rstrip("/")
-    body = {"sk": sk,
-            "connection_id": make_cid(uid),
-            "apiMethod": "mpfs/url",
-            "requestParams": {"path": path}}
-    try:
-        r = s.post(f"{base_url}/models-v2", params={"m": "mpfs/url"}, json=body, timeout=(30, 60))
-    except requests.exceptions.Timeout:
-        err = PrepareError("timeout", "Яндекс не выдал ссылку на файл за 60 с (ReadTimeout)")
-        log.warning(f"url exc: {err}")
+    data, trace, err = _models_v2_post(
+        s, sk, uid, "mpfs/url", {"path": path},
+        op="url", timeout=(30, 60),
+        timeout_msg="Яндекс не выдал ссылку на файл за 60 с (ReadTimeout)",
+        allow_404_gone=True,
+    )
+    if err is not None:
         return None, err
-    except requests.exceptions.ConnectionError:
-        err = PrepareError("connection", "Разрыв соединения со стороны серверов Яндекса (ConnectionError)")
-        log.warning(f"url exc: {err}")
-        return None, err
-    except Exception as e:
-        err = PrepareError("connection", f"Сбой связи с сервером Яндекса: {scrub_urls(e)}")
-        log.warning(f"url exc: {err}")
-        return None, err
-
-    trace = response_trace(r)
-    if r.status_code == 404:
-        # Файл удалили или перенесли после сбора списка — или Яндекс отвечает 404 на всё подряд
-        err = PrepareError("gone", f"HTTP 404: Яндекс отвечает, что такого файла нет (удалён или "
-                                   f"перенесён после сбора списка){trace}", 404)
-        log.warning(f"url {err}")
-        return None, err
-    # На частые запросы Яндекс отвечает капчей — это лимит, а не протухшие куки
-    if is_captcha_response(r):
-        err = PrepareError("rate_limit", f"Яндекс показал капчу: слишком частые запросы (HTTP {r.status_code}){trace}",
-                           r.status_code, _retry_after_sec(r))
-        log.warning(f"url {err}")
-        return None, err
-    if r.status_code != 200:
-        return None, _prepare_http_error(r, "url")
-
-    try:
-        data = r.json()
-    except Exception:
-        data = None
-    if data is None:
-        err = PrepareError("invalid_json", f"Ответ Яндекса не JSON ({r.text[:200]}){trace}")
-    elif not isinstance(data, dict):
-        err = PrepareError("prepare_failed", f"Неожиданный формат ответа Яндекса: {type(data).__name__}{trace}")
-    elif "error" in data:
+    assert data is not None
+    if "error" in data:
         e = data.get("error")
-        e_str = (e.get("title") or e.get("id") or str(e)) if isinstance(e, dict) else str(e)
+        e_str = scrub_urls((e.get("title") or e.get("id") or str(e)) if isinstance(e, dict) else str(e))
         if is_json_auth_error(e):
             err = PrepareError("auth_expired", f"Яндекс отклонил сессию/sk: {e_str}{trace}")
         else:
             gone = any(t in str(e).lower() for t in ("not found", "notfound", "не найден"))
             err = PrepareError("gone" if gone else "prepare_failed",
-                               f"Яндекс не выдал ссылку на файл: {e_str} | ответ: {str(e)[:200]}{trace}")
+                               f"Яндекс не выдал ссылку на файл: {e_str} | ответ: {scrub_urls(str(e)[:200])}{trace}")
     elif not isinstance(data.get("file"), str) or not data["file"]:
-        err = PrepareError("prepare_failed", f"В ответе Яндекса нет ссылки на файл | ответ: {str(data)[:200]}{trace}")
+        err = PrepareError("prepare_failed",
+                           f"В ответе Яндекса нет ссылки на файл | ответ: {scrub_urls(str(data)[:200])}{trace}")
     else:
         url = data["file"]
         if url.startswith("//"):
@@ -882,54 +1017,25 @@ def get_file_url(s, sk, uid, path: str) -> tuple[str | None, PrepareError | None
 
 def prepare_zip(s, sk, uid, paths: list[str]) -> tuple[str | None, PrepareError | None]:
     """Просит Яндекс собрать ZIP из файлов. Возвращает (download_url, None) или (None, ошибка)."""
-    base_url = getattr(s, "yadisk_base", BASE).rstrip("/")
-    body = {"sk": sk,
-            "connection_id": make_cid(uid),
-            "apiMethod": "mpfs/bulk-download-prepare",
-            "requestParams": {"items": paths}}
-    try:
-        r = s.post(f"{base_url}/models-v2",
-                   params={"m": "mpfs/bulk-download-prepare"},
-                   json=body, timeout=(30, 90))
-    except requests.exceptions.Timeout:
-        err = PrepareError("timeout", "Превышено время ожидания ответа от сервера Яндекса (ReadTimeout > 90с)")
-        log.warning(f"prepare exc: {err}")
+    data, trace, err = _models_v2_post(
+        s, sk, uid, "mpfs/bulk-download-prepare", {"items": paths},
+        op="prepare", timeout=(30, 90),
+        timeout_msg="Превышено время ожидания ответа от сервера Яндекса (ReadTimeout > 90с)",
+    )
+    if err is not None:
         return None, err
-    except requests.exceptions.ConnectionError:
-        err = PrepareError("connection", "Разрыв соединения со стороны серверов Яндекса (ConnectionError)")
-        log.warning(f"prepare exc: {err}")
-        return None, err
-    except Exception as e:
-        err = PrepareError("connection", f"Сбой связи с сервером Яндекса: {scrub_urls(e)}")
-        log.warning(f"prepare exc: {err}")
-        return None, err
-
-    trace = response_trace(r)
-    if is_captcha_response(r):
-        err = PrepareError("rate_limit", f"Яндекс показал капчу: слишком частые запросы (HTTP {r.status_code}){trace}",
-                           r.status_code, _retry_after_sec(r))
-        log.warning(f"prepare {err}")
-        return None, err
-    if r.status_code != 200:
-        return None, _prepare_http_error(r)
-
-    try:
-        data = r.json()
-    except Exception:
-        data = None
-    if data is None:
-        err = PrepareError("invalid_json", f"Ответ Яндекса не JSON ({r.text[:200]}){trace}")
-    elif not isinstance(data, dict):
-        err = PrepareError("prepare_failed", f"Неожиданный формат ответа Яндекса: {type(data).__name__}{trace}")
-    elif "error" in data:
+    assert data is not None
+    if "error" in data:
         e = data.get("error")
-        e_str = (e.get("title") or e.get("id") or str(e)) if isinstance(e, dict) else str(e)
+        e_str = scrub_urls((e.get("title") or e.get("id") or str(e)) if isinstance(e, dict) else str(e))
         if is_json_auth_error(e):
             err = PrepareError("auth_expired", f"Яндекс отклонил сессию/sk: {e_str}{trace}")
         else:
-            err = PrepareError("prepare_failed", f"Ошибка сервиса Яндекса: {e_str} | ответ: {str(e)[:200]}{trace}")
+            err = PrepareError("prepare_failed",
+                               f"Ошибка сервиса Яндекса: {e_str} | ответ: {scrub_urls(str(e)[:200])}{trace}")
     elif not data.get("download_url"):
-        err = PrepareError("prepare_failed", f"В ответе Яндекса отсутствует download_url | ответ: {str(data)[:200]}{trace}")
+        err = PrepareError("prepare_failed",
+                           f"В ответе Яндекса отсутствует download_url | ответ: {scrub_urls(str(data)[:200])}{trace}")
     else:
         url = data["download_url"]
         if url.startswith("//"):
@@ -965,16 +1071,19 @@ def safe_extract_dst(base_dir: str, member_name: str) -> str | None:
         return None
     dst = os.path.join(base_dir, *parts)
     # Финальная проверка: результат обязан лежать внутри base_dir
-    base_real = os.path.realpath(base_dir)
-    dst_real = os.path.realpath(dst)
-    if os.path.commonpath([base_real, dst_real]) != base_real:
+    try:
+        base_real = os.path.realpath(base_dir)
+        dst_real = os.path.realpath(dst)
+        if os.path.commonpath([base_real, dst_real]) != base_real:
+            return None
+    except ValueError:
         return None
     return dst
 
 
 def _name_taken(e: OSError, path: str) -> bool:
     """Ошибка значит «имя уже занято». На месте имени папка — Windows отвечает «нет доступа»."""
-    return isinstance(e, FileExistsError) or (isinstance(e, PermissionError) and os.path.lexists(path))
+    return isinstance(e, FileExistsError) or (isinstance(e, PermissionError) and os.path.lexists(to_long_path(path)))
 
 
 def _move_no_clobber(src: str, dst: str) -> bool:
@@ -988,15 +1097,25 @@ def _move_no_clobber(src: str, dst: str) -> bool:
     Диски без жёстких ссылок (FAT, exFAT, часть сетевых) — запасной путь _move_claimed.
     """
     s, d = to_long_path(src), to_long_path(dst)
+    if IS_WINDOWS:
+        for i in range(8):
+            try:
+                os.rename(s, d)
+                return True
+            except OSError as e:
+                if _name_taken(e, d):
+                    return False
+                is_sharing = isinstance(e, PermissionError) or getattr(e, "winerror", None) in fs_helpers._WIN_SHARING_ERRORS
+                if not is_sharing or i + 1 >= 8:
+                    raise
+                time.sleep(0.05 * (i + 1))
+        return True
     try:
-        if IS_WINDOWS:
-            os.rename(s, d)
-            return True
         os.link(s, d)
     except OSError as e:
         if _name_taken(e, d):
             return False
-        if IS_WINDOWS or e.errno == errno.EXDEV:
+        if e.errno == errno.EXDEV:
             raise
         # Ошибку самого диска (места нет, нет прав) запасной путь получит и покажет так же
         return _move_claimed(s, d)
@@ -1062,6 +1181,16 @@ def _place_file(tmp: str, dst: str) -> str:
 
 
 _NOT_ZIP_CONTENT_TYPES = ("text/html", "application/json", "text/plain")
+_ZIP_REDIRECT_CODES = (301, 302, 303, 307, 308)
+_MAX_ZIP_REDIRECTS = 5
+
+
+def _close_response(r) -> None:
+    close = getattr(r, "close", None)
+    if callable(close):
+        close()
+    elif hasattr(r, "__exit__"):
+        r.__exit__(None, None, None)
 
 
 def _download_zip(
@@ -1074,20 +1203,63 @@ def _download_zip(
     try:
         return _download_zip_to(s, url, tmp, zip_path, worker_id, batch_idx, t0, on_progress)
     finally:
-        remove_quiet(tmp)  # и при Ctrl+C: недокачанный архив не остаётся в папке
+        remove_quiet(to_long_path(tmp))  # и при Ctrl+C: недокачанный архив не остаётся в папке
 
 
 def _download_zip_to(s, url: str, tmp: str, zip_path: str, worker_id: int, batch_idx: int, t0: float,
                      on_progress: Callable[[], None] | None) -> FetchFailure | None:
+    auth = _is_authenticated_session(s)
+    if auth and not _is_yandex_https_url(url):
+        failure = FetchFailure("refused", f"ссылка на архив ведёт не на HTTPS-хост Яндекса: {scrub_urls(url)}")
+        log.error(f"w{worker_id} b{batch_idx} download: {failure}")
+        return failure
+    tmp_long = to_long_path(tmp)
+    zip_long = to_long_path(zip_path)
+    r = None
     try:
-        with s.get(url, stream=True, timeout=(30, 300)) as r:
-            r.raise_for_status()
-            headers = getattr(r, "headers", {}) or {}
-            trace = response_trace(r)
+        cur_url = url
+        r = s.get(cur_url, stream=True, timeout=(30, 300), allow_redirects=False)
+        for _ in range(_MAX_ZIP_REDIRECTS):
+            code = getattr(r, "status_code", None)
+            headers = getattr(r, "headers", None) or {}
+            loc = (headers.get("Location") or headers.get("location")) if hasattr(headers, "get") else None
+            if code not in _ZIP_REDIRECT_CODES or not loc:
+                break
+            _close_response(r)
+            r = None
+            next_url = urljoin(cur_url, str(loc))
+            try:
+                parsed = urlsplit(next_url)
+            except ValueError:
+                parsed = None
+            if parsed is None or parsed.scheme != "https" or not parsed.hostname:
+                failure = FetchFailure("refused", f"небезопасный редирект архива: {scrub_urls(next_url)}")
+                log.error(f"w{worker_id} b{batch_idx} download: {failure}")
+                return failure
+            if auth and not _is_yandex_https_url(next_url):
+                failure = FetchFailure(
+                    "refused",
+                    f"редирект архива ведёт не на HTTPS-хост Яндекса: {scrub_urls(next_url)}",
+                )
+                log.error(f"w{worker_id} b{batch_idx} download: {failure}")
+                return failure
+            cur_url = next_url
+            r = s.get(cur_url, stream=True, timeout=(30, 300), allow_redirects=False)
+        if getattr(r, "status_code", None) in _ZIP_REDIRECT_CODES:
+            failure = FetchFailure("refused", f"слишком много редиректов при скачивании архива (HTTP {r.status_code})")
+            log.error(f"w{worker_id} b{batch_idx} download: {failure}")
+            return failure
+        cur_resp = r
+        r = None
+        ctx = cur_resp if hasattr(cur_resp, "__enter__") else closing(cur_resp)
+        with ctx:
+            cur_resp.raise_for_status()
+            headers = getattr(cur_resp, "headers", {}) or {}
+            trace = response_trace(cur_resp)
             ctype = (headers.get("Content-Type") or "").lower()
             if any(t in ctype for t in _NOT_ZIP_CONTENT_TYPES):
                 # Яндекс отдал страницу/JSON вместо архива: так выглядит «функция отключена»
-                snippet = next(iter(r.iter_content(512)), b"")[:200]
+                snippet = next(iter(cur_resp.iter_content(512)), b"")[:200]
                 return FetchFailure(
                     "not_zip",
                     f"вместо ZIP пришёл {ctype.split(';')[0]}: {snippet.decode('utf-8', 'replace')!r}{trace}",
@@ -1102,8 +1274,8 @@ def _download_zip_to(s, url: str, tmp: str, zip_path: str, worker_id: int, batch
                      f" {human_bytes(content_len)}" if content_len else "", trace)
             written = 0
             last_log = time.monotonic()
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(1024 * 1024):
+            with open(tmp_long, "wb") as f:
+                for chunk in cur_resp.iter_content(1024 * 1024):
                     if not chunk:
                         continue
                     f.write(chunk)
@@ -1119,11 +1291,11 @@ def _download_zip_to(s, url: str, tmp: str, zip_path: str, worker_id: int, batch
             return FetchFailure(
                 "connection", f"архив оборвался: скачано {written} байт из {content_len}{trace}",
             )
-        os.replace(tmp, zip_path)
-        if not zipfile.is_zipfile(zip_path):
-            with open(zip_path, "rb") as f:
+        fs_helpers.replace_with_retry(tmp_long, zip_long)
+        if not zipfile.is_zipfile(zip_long):
+            with open(zip_long, "rb") as f:
                 head = f.read(200)
-            remove_quiet(zip_path)
+            remove_quiet(zip_long)
             return FetchFailure("not_zip", f"скачанный файл не ZIP (первые байты: {head!r})")
         dur = max(0.001, time.monotonic() - t0)
         log.info("w%d b%d: архив скачан %s за %.1f с (%s/с)", worker_id, batch_idx,
@@ -1151,6 +1323,9 @@ def _download_zip_to(s, url: str, tmp: str, zip_path: str, worker_id: int, batch
             failure = FetchFailure("local_disk", f"ошибка записи архива: {e}")
     except Exception as e:
         failure = FetchFailure("connection", f"сбой скачивания архива: {scrub_urls(e)}")
+    finally:
+        if r is not None:
+            _close_response(r)
     log.error(f"w{worker_id} b{batch_idx} download: {failure}")
     return failure
 
@@ -1182,17 +1357,48 @@ def _same_as_member(path: str, m: zipfile.ZipInfo) -> bool:
     return crc == m.CRC
 
 
+class _ZipLimitExceeded(Exception):
+    """Архив превысил допустимый суммарный объём распаковки."""
+
+
+class _LimitedReader:
+    """Обёртка над потоком ZIP: контролирует фактический объём распакованных байт."""
+
+    def __init__(self, stream, remaining: int):
+        self._stream = stream
+        self._remaining = remaining
+        self.read_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._stream.read(size)
+        if not chunk:
+            return chunk
+        self.read_bytes += len(chunk)
+        if self.read_bytes > self._remaining:
+            raise _ZipLimitExceeded(f"превышен лимит распаковки архива ({human_bytes(MAX_ZIP_BYTES)})")
+        return chunk
+
+
 def _extract_zip(zip_path: str, worker_id: int, batch_idx: int) -> FetchResult:
     """Распаковывает архив в EXTRACT_DIR."""
     extracted: list[ExtractedItem] = []
     rejected: list[RejectedItem] = []
     total_bytes = 0
+    uncompressed_total = 0
     reused = 0
     errors = 0
     try:
-        with zipfile.ZipFile(zip_path) as zf:
+        with zipfile.ZipFile(to_long_path(zip_path)) as zf:
             members = [m for m in zf.infolist() if not m.is_dir()]
+            if len(members) > MAX_ZIP_MEMBERS:
+                msg = f"в архиве слишком много файлов ({len(members)} > {MAX_ZIP_MEMBERS})"
+                log.error(f"w{worker_id} b{batch_idx} bad zip: {msg}")
+                return FetchResult([], 0, FetchFailure("bad_zip", msg))
             for m in members:
+                if m.file_size < 0 or uncompressed_total + m.file_size > MAX_ZIP_BYTES:
+                    msg = f"архив превышает допустимый размер распаковки ({human_bytes(MAX_ZIP_BYTES)})"
+                    log.error(f"w{worker_id} b{batch_idx} bad zip: {msg}")
+                    return FetchResult(extracted, total_bytes, FetchFailure("bad_zip", msg), tuple(rejected))
                 dst = safe_extract_dst(EXTRACT_DIR, m.filename)
                 if dst is None:
                     log.warning(f"w{worker_id} пропускаю опасное имя в архиве: {m.filename!r}")
@@ -1203,6 +1409,7 @@ def _extract_zip(zip_path: str, worker_id: int, batch_idx: int) -> FetchResult:
                     if _same_as_member(dst, m):
                         extracted.append(ExtractedItem(os.path.basename(m.filename), m.file_size, dst))
                         total_bytes += m.file_size
+                        uncompressed_total += m.file_size
                         reused += 1
                         continue
                     os.makedirs(to_long_path(os.path.dirname(dst) or "."), exist_ok=True)
@@ -1212,10 +1419,16 @@ def _extract_zip(zip_path: str, worker_id: int, batch_idx: int) -> FetchResult:
                     # оставить его жёсткой ссылкой на готовое фото, и запись поверх испортила бы фото
                     remove_quiet(to_long_path(tmp))
                     with zf.open(m) as src, open(to_long_path(tmp), "xb") as f:
-                        shutil.copyfileobj(src, f, 1024 * 1024)
+                        reader = _LimitedReader(src, MAX_ZIP_BYTES - uncompressed_total)
+                        shutil.copyfileobj(reader, f, 1024 * 1024)
+                    uncompressed_total += reader.read_bytes
                     dst = _place_file(tmp, dst)
                     extracted.append(ExtractedItem(os.path.basename(m.filename), m.file_size, dst))
                     total_bytes += m.file_size
+                except _ZipLimitExceeded as e:
+                    remove_quiet(to_long_path(tmp))
+                    log.error(f"w{worker_id} b{batch_idx} bad zip: {e}")
+                    return FetchResult(extracted, total_bytes, FetchFailure("bad_zip", str(e)), tuple(rejected))
                 except BaseException as e:
                     remove_quiet(to_long_path(tmp))
                     if not isinstance(e, Exception):
@@ -1239,9 +1452,13 @@ def _extract_zip(zip_path: str, worker_id: int, batch_idx: int) -> FetchResult:
                                            tuple(rejected))
                     errors += 1
                     log.warning(f"w{worker_id} extract {m.filename}: {e}")
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error) as e:
         log.error(f"w{worker_id} b{batch_idx} bad zip: {e}")
-        return FetchResult([], 0, FetchFailure("bad_zip", f"архив повреждён: {e}"))
+        return FetchResult(extracted, total_bytes, FetchFailure("bad_zip", f"архив повреждён: {e}"), tuple(rejected))
+    except OSError as e:
+        log.error(f"w{worker_id} b{batch_idx} zip io: {e}")
+        kind = local_error_kind(e) if is_local_disk_error(e) else "bad_zip"
+        return FetchResult(extracted, total_bytes, FetchFailure(kind, f"ошибка чтения архива: {e}"), tuple(rejected))
     log.info("w%d b%d: в архиве %d файлов, распаковано %d (%s), уже были %d, не записать %d, ошибок %d",
              worker_id, batch_idx, len(members), len(extracted) - reused,
              human_bytes(total_bytes), reused, len(rejected), errors)
@@ -1257,8 +1474,8 @@ def download_and_extract(
     Возвращает FetchResult(распакованные ExtractedItem(имя, размер, dst), суммарные байты, причина сбоя).
     """
     try:
-        os.makedirs(ZIP_TMP_DIR, exist_ok=True)
-        os.makedirs(EXTRACT_DIR, exist_ok=True)
+        os.makedirs(to_long_path(ZIP_TMP_DIR), exist_ok=True)
+        os.makedirs(to_long_path(EXTRACT_DIR), exist_ok=True)
     except OSError as e:  # диск отключили посреди скачивания
         return FetchResult([], 0, FetchFailure("local_disk", f"не создать папку для файлов: {e}"))
     zip_path = os.path.join(ZIP_TMP_DIR, f"w{worker_id}_b{batch_idx}.zip")
@@ -1268,7 +1485,7 @@ def download_and_extract(
     try:
         return _extract_zip(zip_path, worker_id, batch_idx)
     finally:
-        remove_quiet(zip_path)
+        remove_quiet(to_long_path(zip_path))
 
 
 def download_file(
@@ -1283,8 +1500,13 @@ def download_file(
     суффикс _1, если файл с таким именем уже лежит в папке: чужой файл не затираем.
     Редирект на сервер хранения и молчащие серверы разбирает storage_fetch.fetch_to_file.
     """
-    tmp = os.path.join(ZIP_TMP_DIR, f"w{worker_id}_file.part")
     name = os.path.basename(dst)
+    if _is_authenticated_session(s) and not _is_yandex_https_url(url):
+        failure = FetchFailure("refused", f"ссылка ведёт не на HTTPS-хост Яндекса: {scrub_urls(url)}")
+        log.error(f"w{worker_id} {name}: {failure}")
+        return "", failure
+    tmp = os.path.join(ZIP_TMP_DIR, f"w{worker_id}_file.part")
+    tmp_long = to_long_path(tmp)
     t0 = time.monotonic()
     last_log = time.monotonic()
 
@@ -1300,15 +1522,15 @@ def download_file(
 
     try:
         try:
-            os.makedirs(ZIP_TMP_DIR, exist_ok=True)
+            os.makedirs(to_long_path(ZIP_TMP_DIR), exist_ok=True)
         except OSError as e:  # диск отключили посреди скачивания
             written, failure = 0, FetchFailure("local_disk", f"не создать папку для файлов: {e}")
         else:
             # Старый .part — прочь до записи: прерванный перенос (link без unlink) мог оставить его
             # жёсткой ссылкой на готовое фото, и запись поверх испортила бы фото
-            remove_quiet(tmp)
+            remove_quiet(tmp_long)
             written, _host, failure = fetch_to_file(
-                s, url, tmp,
+                s, url, tmp_long,
                 expected_size=expected_size or None,
                 expected_md5=expected_md5,
                 host_is_dead=host_is_dead,
@@ -1327,7 +1549,7 @@ def download_file(
                          human_bytes(written), dur, human_bytes(written / dur))
                 return final, None
     finally:
-        remove_quiet(tmp)  # после успешного переноса его уже нет
+        remove_quiet(tmp_long)  # после успешного переноса его уже нет
     (log.info if failure.is_storage else log.error)(f"w{worker_id} {name}: {failure}")
     return "", failure
 
@@ -1640,7 +1862,11 @@ class Worker:
                 self._on_batch_failed([item], str(failure), failure.is_server_issue, 5, failure.kind)
             return "failed"
 
-        size = os.path.getsize(to_long_path(path))
+        try:
+            size = os.path.getsize(to_long_path(path))
+        except OSError as e:
+            log.warning("w%d: не удалось узнать размер %s: %s", self.id, name, e)
+            size = expected
         dated_ok = set_file_time(path, item.get("file_time"))  # дата съёмки, а не время скачивания
         mark_done([fid], {fid: path}, worker_id=self.id, dated_ids={fid} if dated_ok else None)
         self._on_file_done(fid, size)
@@ -1662,7 +1888,7 @@ class Worker:
             _url, check = get_file_url(self.session, self.sk, self.uid, known)
             if check is None:
                 proven, self._last_link = True, known
-            elif check.is_server_issue:
+            elif check.is_auth or check.is_server_issue:
                 return check
         if proven:
             return err
@@ -1679,23 +1905,30 @@ class Worker:
         """
         if not previews_enabled() or categorize(name) != "photos":
             return
-        old = item.get("preview_path")
-        if old and os.path.exists(old):
-            return
-        fid = str(item["file_id"])
-        url = get_preview_url(self.session, self.sk, self.uid, fid)
-        if not url:
-            return
-        # Корень — папка над _unlim (так тесты, подменяя EXTRACT_DIR, не пишут в настоящую)
-        dst = preview_path_for(os.path.dirname(EXTRACT_DIR), os.path.join(EXTRACT_DIR, name))
-        failure = fetch_preview(self.session, url, dst)
-        if failure is not None:
-            missing, text = preview_failure_text(failure)
-            (log.info if missing else log.warning)("w%d превью %s: %s", self.id, name, text)
-            return
-        set_preview_path(fid, dst)
-        self.previews += 1
-        log.info("w%d превью %s сохранено", self.id, name)
+        try:
+            old = item.get("preview_path")
+            if old and os.path.exists(to_long_path(old)):
+                return
+            fid = str(item["file_id"])
+            url = get_preview_url(self.session, self.sk, self.uid, fid)
+            if not url:
+                return
+            if _is_authenticated_session(self.session) and not _is_yandex_https_url(url):
+                log.warning("w%d превью %s: ссылка ведёт не на HTTPS-хост Яндекса (%s) — сессию туда не отправляю",
+                            self.id, name, urlsplit(url).hostname)
+                return
+            # Корень — папка над _unlim (так тесты, подменяя EXTRACT_DIR, не пишут в настоящую)
+            dst = preview_path_for(os.path.dirname(EXTRACT_DIR), os.path.join(EXTRACT_DIR, name))
+            failure = fetch_preview(self.session, url, to_long_path(dst))
+            if failure is not None:
+                missing, text = preview_failure_text(failure)
+                (log.info if missing else log.warning)("w%d превью %s: %s", self.id, name, text)
+                return
+            set_preview_path(fid, dst)
+            self.previews += 1
+            log.info("w%d превью %s сохранено", self.id, name)
+        except Exception as e:  # noqa: BLE001 — превью — бонус, сбой не должен ронять воркер
+            log.warning("w%d превью %s: %s", self.id, name, scrub_urls(e))
 
     def _on_all_deferred(self, deferred: int) -> None:
         """Вся пачка — файлы на недоступных серверах хранения. Скорее всего, доступные
@@ -1977,8 +2210,9 @@ class Worker:
                 pass
         # Чистим пустую папку для ZIP'ов
         try:
-            if os.path.isdir(ZIP_TMP_DIR) and not os.listdir(ZIP_TMP_DIR):
-                os.rmdir(ZIP_TMP_DIR)
+            zip_dir = to_long_path(ZIP_TMP_DIR)
+            if os.path.isdir(zip_dir) and not os.listdir(zip_dir):
+                os.rmdir(zip_dir)
         except OSError:
             pass
 
@@ -2042,8 +2276,8 @@ def _main_run(worker: Worker, args: argparse.Namespace) -> int:
     log.info("worker %d: %s; свободно %s", worker.id, summary, free_str)
 
     try:
-        os.makedirs(EXTRACT_DIR, exist_ok=True)
-        os.makedirs(ZIP_TMP_DIR, exist_ok=True)
+        os.makedirs(to_long_path(EXTRACT_DIR), exist_ok=True)
+        os.makedirs(to_long_path(ZIP_TMP_DIR), exist_ok=True)
     except OSError as e:
         # Диск отключён, путь неверный или нет прав — иначе падение с кодом 1 выглядело
         # бы для интерфейса как «скачано, часть не скачалась»

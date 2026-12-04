@@ -23,13 +23,16 @@ import sqlite3
 import sys
 import time
 from contextlib import closing
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from downloader import (
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
+
+from downloader import (  # noqa: E402
     DEAD_HOSTS,
     RootNotFound,
     download_all,
@@ -42,9 +45,9 @@ from downloader import (
     scan_tree,
     token_state,
 )
-from file_dates import restored_line, restored_text
-from state import State
-from utils import (
+from file_dates import restored_line, restored_text  # noqa: E402
+from state import State  # noqa: E402
+from utils import (  # noqa: E402
     APP_VERSION,
     EXIT_AUTH,
     EXIT_DEFERRED,
@@ -57,6 +60,8 @@ from utils import (
     MAX_DISK_WORKERS,
     TELEGRAM_CHANNEL,
     YOUTUBE_VIDEO_URL,
+    WindowsSafeRotatingFileHandler,
+    close_logger_handlers,
     deferred_round_text,
     ensure_dir,
     ensure_utf8_stdio,
@@ -72,10 +77,10 @@ from utils import (
     under_webui,
     utc_ts,
 )
-from verify import Item as VerifyItem, run_check
+from verify import Item as VerifyItem, run_check  # noqa: E402
 
 # Где лежит проект — все относительные пути считаем отсюда
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT_DIR / "logs"
 LOG_FILE = LOG_DIR / "backup.log"
 DB_FILE = PROJECT_DIR / "state.db"
@@ -91,7 +96,17 @@ def setup_logging(level: str = "INFO") -> None:
         "%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    file_h = RotatingFileHandler(
+
+    root = logging.getLogger("yadisk_backup")
+    numeric = getattr(logging, level.upper(), None)
+    if not isinstance(numeric, int):
+        print(f"LOG_LEVEL={level!r} не распознан, использую INFO", file=sys.stderr)
+        numeric = logging.INFO
+    root.setLevel(numeric)
+    # Закрываем прежние хендлеры на случай повторного вызова — без утечки дескрипторов на Windows
+    close_logger_handlers(root)
+
+    file_h = WindowsSafeRotatingFileHandler(
         LOG_FILE, maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8"
     )
     file_h.setFormatter(fmt)
@@ -101,14 +116,6 @@ def setup_logging(level: str = "INFO") -> None:
     console_h.setLevel(logging.WARNING)
     console_h.setFormatter(fmt)
 
-    root = logging.getLogger("yadisk_backup")
-    numeric = getattr(logging, level.upper(), None)
-    if not isinstance(numeric, int):
-        print(f"LOG_LEVEL={level!r} не распознан, использую INFO", file=sys.stderr)
-        numeric = logging.INFO
-    root.setLevel(numeric)
-    # Сбрасываем хендлеры на случай повторного вызова
-    root.handlers.clear()
     root.addHandler(file_h)
     root.addHandler(console_h)
     root.propagate = False
@@ -487,6 +494,8 @@ def _scan_if_empty(cfg: dict, state: State, args: argparse.Namespace) -> int | N
         print(f"server_50x | Не удалось прочитать {len(unreadable)} "
               f"{plural(len(unreadable), 'папку', 'папки', 'папок')} — Яндекс не ответил. "
               f"Скачиваю найденное, список соберу заново при следующем запуске.", flush=True)
+        if state.get_stats().get("pending", 0) == 0:
+            return EXIT_OUTAGE
     return None
 
 
@@ -571,6 +580,9 @@ def cmd_retry_failed(cfg: dict, args: argparse.Namespace) -> int:
 
 
 def cmd_stats(cfg: dict, args: argparse.Namespace) -> int:
+    if not DB_FILE.exists():
+        print("База state.db ещё не создана — сначала выполните scan.")
+        return 0
     with State(str(DB_FILE)) as state:
         s = state.get_stats()
         d = state.get_deferred_stats()
@@ -605,18 +617,27 @@ def cmd_verify(cfg: dict, args: argparse.Namespace) -> int:
     в порядке, 1 — нет.
     """
     full = bool(getattr(args, "full", False))
-    with State(str(DB_FILE)) as state:
-        items = [VerifyItem(r["remote_path"], r["local_path"], r["size"], r["md5"])
-                 for r in state.get_all_downloaded()]
-        cache = None if full else state.get_verify_cache()
+    items: list[VerifyItem] = []
+    cache: dict[str, tuple[int, int, str]] | None = None
+    if DB_FILE.exists():
+        with State(str(DB_FILE)) as state:
+            items = [VerifyItem(r["remote_path"], r["local_path"], r["size"], r["md5"])
+                     for r in state.get_all_downloaded()]
+            if not full:
+                try:
+                    cache = state.get_verify_cache()
+                except sqlite3.Error as e:
+                    log.warning("verify_cache: не удалось прочитать кэш MD5: %s", e)
 
     def save(problems: list[tuple[str, str]]) -> None:
-        with State(str(DB_FILE)) as state:
-            state.save_verify_problems(problems)
+        if DB_FILE.exists():
+            with State(str(DB_FILE)) as state:
+                state.save_verify_problems(problems)
 
     def save_cache(entries: list[tuple[str, int, int, str]]) -> None:
-        with State(str(DB_FILE)) as state:
-            state.save_verify_cache(entries)
+        if DB_FILE.exists():
+            with State(str(DB_FILE)) as state:
+                state.save_verify_cache(entries)
 
     return run_check(items, save, cache=cache, save_cache=save_cache)
 

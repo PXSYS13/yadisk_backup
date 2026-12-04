@@ -20,16 +20,22 @@ import argparse
 import json
 import logging
 import os
+import sqlite3
 import stat
 import sys
 import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import requests
 
-from unlim_common import (
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
+
+from unlim_common import (  # noqa: E402
     LOG_DIR,
     UNLIM_DB_FILE,
     AuthExpiredError,
@@ -43,8 +49,9 @@ from unlim_common import (
     make_session,
     unlim_tx,
 )
-from utils import (
+from utils import (  # noqa: E402
     EXIT_AUTH,
+    EXIT_DISK_FULL,
     EXIT_INTERRUPTED,
     EXIT_OK,
     EXIT_OUTAGE,
@@ -52,9 +59,10 @@ from utils import (
     ensure_utf8_stdio,
     files_text,
     human_bytes,
+    is_sqlite_disk_error,
     to_long_path,
 )
-from verify import Item as VerifyItem, _not_owners
+from verify import Item as VerifyItem, _not_owners  # noqa: E402
 
 DB_FILE = UNLIM_DB_FILE
 log = logging.getLogger("unlim_clean")
@@ -188,14 +196,30 @@ def _mark(db_path: str, targets: list[Target], res: Result) -> None:
     res.trashed_bytes += sum(t.size for t in targets)
 
 
-def _wait(s, sk: str, uid: str, waiting: dict[str, Target], db_path: str, res: Result) -> None:
+def _call_with_refresh(s, creds: list[str], method: str, params: dict):
+    """Вызов models-v2 с однократным обновлением протухшего sk при AuthExpiredError."""
+    sk, uid = creds
+    try:
+        return api_call(s, sk, uid, method, params)
+    except AuthExpiredError:
+        new_sk, new_uid = get_sk_uid(s)
+        if not new_sk or new_sk == sk:
+            raise
+        creds[0], creds[1] = new_sk, new_uid
+        log.info("%s: обновил sk, повторяю запрос", method)
+        return api_call(s, new_sk, new_uid, method, params)
+
+
+def _wait(s, creds: list[str], waiting: dict[str, Target], db_path: str, res: Result) -> None:
     """Ждёт операции пачки и отмечает готовые по мере ответа; оставшиеся в waiting — без ответа."""
     deadline = time.monotonic() + POLL_TIMEOUT_SEC
     while waiting and time.monotonic() < deadline:
         time.sleep(POLL_SEC)
-        data = api_call(s, sk, uid, "mpfs/bulk-operation-status", {"oids": list(waiting)})
+        data = _call_with_refresh(s, creds, "mpfs/bulk-operation-status", {"oids": list(waiting)})
         if not isinstance(data, dict):
             continue
+        if data.get("error") and not any(oid in waiting for oid in data):
+            raise CleanError(f"Яндекс вернул ошибку при проверке статуса удаления: {_err_text(data['error'])}")
         done: list[Target] = []
         for oid, op in data.items():
             if oid not in waiting or not isinstance(op, dict):
@@ -208,8 +232,10 @@ def _wait(s, sk: str, uid: str, waiting: dict[str, Target], db_path: str, res: R
         _mark(db_path, done, res)
 
 
-def _trash_chunk(s, sk: str, uid: str, chunk: list[Target], db_path: str, res: Result) -> None:
-    answer = api_call(s, sk, uid, "mpfs/bulk-async-delete", {"operations": [{"src": t.remote} for t in chunk]})
+def _trash_chunk(s, creds: list[str], chunk: list[Target], db_path: str, res: Result) -> None:
+    answer = _call_with_refresh(
+        s, creds, "mpfs/bulk-async-delete", {"operations": [{"src": t.remote} for t in chunk]}
+    )
     if not isinstance(answer, list) or len(answer) != len(chunk):
         raise CleanError(f"Яндекс ответил на удаление непривычно: {str(answer)[:200]}")
     done: list[Target] = []
@@ -231,7 +257,7 @@ def _trash_chunk(s, sk: str, uid: str, chunk: list[Target], db_path: str, res: R
     # Оригинала уже нет — в базе отмечаем, чтобы не предлагать снова, но «убранным» не считаем
     _mark(db_path, gone, Result())
     res.gone += len(gone)
-    _wait(s, sk, uid, waiting, db_path, res)
+    _wait(s, creds, waiting, db_path, res)
     res.unknown += [t.name for t in waiting.values()]
     log.info("пачка из %d: в Корзине всего %d, уже не было %d, без ответа %d",
              len(chunk), res.trashed, len(gone), len(waiting))
@@ -247,6 +273,7 @@ def trash(s, sk: str, uid: str, targets: list[Target], db_path: str, *,
     подтверждённое к этому моменту отмечено в базе и посчитано в res.
     """
     res = res if res is not None else Result()
+    creds = [sk, uid]
     total = len(targets)
     for at in range(0, total, CHUNK):
         if at:
@@ -254,7 +281,7 @@ def trash(s, sk: str, uid: str, targets: list[Target], db_path: str, *,
         chunk = [t for t in targets[at:at + CHUNK] if _still_here(t)]
         res.vanished += min(CHUNK, total - at) - len(chunk)
         if chunk:
-            _trash_chunk(s, sk, uid, chunk, db_path, res)
+            _trash_chunk(s, creds, chunk, db_path, res)
         say(f"Убрано в Корзину: {res.trashed} из {total}")
         say("clean_progress | " + json.dumps({"done": min(at + CHUNK, total), "total": total, "trashed": res.trashed,
                                               "failed": len(res.failed) + len(res.unknown)}))
@@ -299,9 +326,9 @@ def _run(ids: list[str] | None, res: Result, skipped: Counter) -> int:
         return EXIT_OK
     print(f"Убираю в Корзину Яндекса {files_text(len(ready))} ({human_bytes(sum(t.size for t in ready))}).",
           flush=True)
-    s = make_session(load_cookies())
-    sk, uid = get_sk_uid(s)
-    trash(s, sk, uid, ready, DB_FILE, say=lambda line: print(line, flush=True), res=res)
+    with make_session(load_cookies()) as s:
+        sk, uid = get_sk_uid(s)
+        trash(s, sk, uid, ready, DB_FILE, say=lambda line: print(line, flush=True), res=res)
     print(f"✓ В Корзине: {files_text(res.trashed)} ({human_bytes(res.trashed_bytes)}).", flush=True)
     if res.failed or res.unknown:
         print(f"⚠️ Яндекс не убрал {files_text(len(res.failed) + len(res.unknown))} — они остались на Безлимите.",
@@ -343,6 +370,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"server_50x | Яндекс не отвечает: {e}. Уже убранное отмечено, остальное — в следующий раз.",
               flush=True)
         return EXIT_OUTAGE
+    except sqlite3.Error as e:
+        log.error("Ошибка базы unlim_state.db: %s", e)
+        if is_sqlite_disk_error(e):
+            print(f"local_disk | Не получается записать базу unlim_state.db: {e}. "
+                  f"Освободите место или проверьте, что диск подключён.", flush=True)
+            return EXIT_DISK_FULL
+        print(f"local_disk | Ошибка базы данных unlim_state.db: {e}.", flush=True)
+        return EXIT_PARTIAL
     except KeyboardInterrupt:
         print("Остановлено.", flush=True)
         return EXIT_INTERRUPTED

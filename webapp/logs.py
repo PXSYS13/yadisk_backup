@@ -15,12 +15,12 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
-from utils import APP_VERSION, scrub_urls
+import utils
 from webapp import access, config, diagnostics, paths
+from webapp import rescue as rescue_mod
 from webapp.links import links_status
 from webapp.local_disk import free_space
 from webapp.queue_db import disk_db_stats, unlim_db_stats
-from webapp.rescue import rescue
 from webapp.tasks import tm
 
 log = logging.getLogger("webui")
@@ -29,23 +29,91 @@ router = APIRouter()
 _LOG_NAME_RE = re.compile(r"^(tasks/)?[A-Za-z0-9_.-]+\.(log|jsonl)(\.\d+)?$")
 _SECRET_PATTERNS = (
     (re.compile(r"\by0_[A-Za-z0-9_-]{8,}"), "y0_<REDACTED>"),
+    (re.compile(r"\bAQAA[A-Za-z0-9_-]{8,}"), "AQAA<REDACTED>"),
     (re.compile(r"(Authorization\s*[:=]\s*(?:OAuth|Bearer)\s+)\S+", re.IGNORECASE), r"\1<REDACTED>"),
+    (re.compile(r"(Cookie\s*:\s*)[^\r\n]+", re.IGNORECASE), r"\1<REDACTED>"),
     (
         re.compile(
-            r"""(["']?\b(?:Session_id|sessionid2|yandexuid|sk|x-csrf-token)\b["']?\s*[:=]\s*["']?)[^;\s"'&,}\]]+""",
+            r"""(["']?\b(?:Session_id|sessionid2|sessguard|yandexuid|yandex_login|sk|x-csrf-token)\b["']?\s*[:=]\s*["']?)[^;\s"'&,}\]]+""",
             re.IGNORECASE,
         ),
         r"\1<REDACTED>",
     ),
+    (re.compile(r"""(["']?\bL\b["']?\s*[:=]\s*["']?)[^;\s"'&,}\]]+"""), r"\1<REDACTED>"),
     (re.compile(r"""(["']?\buid\b["']?\s*[:=]\s*["']?)\d+""", re.IGNORECASE), r"\1<REDACTED>"),
+    (re.compile(r"(Ключ работает:\s*)[^,\r\n]+"), r"\1<REDACTED>"),
+    (re.compile(r"(\bАккаунт\s+)[^\s:\r\n][^:\r\n]*(:)"), r"\1<REDACTED>\2"),
 )
 
 
-def _scrub_support_text(text: str) -> str:
-    """Убирает подписанные ссылки и возможные секреты (токены, куки, uid) из отчёта."""
-    out = scrub_urls(text)
+def _scrub_home_paths(text: str) -> str:
+    """Заменяет путь домашней папки пользователя на <HOME> (включая прямые и JSON-экранированные слеши)."""
+    try:
+        home = str(Path.home())
+    except (RuntimeError, OSError):
+        return text
+    if not home or home in ("/", "\\"):
+        return text
+    variants: list[str] = []
+    for cand in (home, home.replace("\\", "/"), home.replace("\\", "\\\\")):
+        if cand and cand not in variants:
+            variants.append(cand)
+    variants.sort(key=len, reverse=True)
+    flags = re.IGNORECASE if utils.IS_WINDOWS else 0
+    out = text
+    for variant in variants:
+        out = re.sub(re.escape(variant), "<HOME>", out, flags=flags)
+    return out
+
+
+def _cached_account_secrets() -> tuple[str, ...]:
+    """Логин и отображаемое имя Яндекса из кэша проверки ключа — чтобы вырезать их из отчёта."""
+    with access._token_cache_lock:
+        data = access._token_check_cache.get("data")
+    if not isinstance(data, dict):
+        return ()
+    acc = data.get("account") if isinstance(data.get("account"), dict) else {}
+    out: list[str] = []
+    for raw in (
+        data.get("login"),
+        acc.get("login"),
+        data.get("display_name"),
+        acc.get("display_name"),
+    ):
+        if isinstance(raw, str):
+            clean = raw.strip()
+            if len(clean) >= 2 and clean not in out:
+                out.append(clean)
+    return tuple(out)
+
+
+def _cached_login() -> str | None:
+    """Последний известный логин Яндекса из кэша проверки ключа — чтобы вырезать его из отчёта."""
+    with access._token_cache_lock:
+        data = access._token_check_cache.get("data")
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("login") or (data.get("account") or {}).get("login")
+    if isinstance(raw, str):
+        clean = raw.strip()
+        if len(clean) >= 2:
+            return clean
+    return None
+
+
+def _scrub_support_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Убирает подписанные ссылки, секреты (токены, куки, uid), логин/имя Яндекса и путь <HOME>."""
+    out = utils.scrub_urls(text)
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
+    out = _scrub_home_paths(out)
+    secrets_to_hide: list[str] = [s for s in extra_secrets if isinstance(s, str) and len(s) >= 2]
+    for secret in _cached_account_secrets():
+        if secret not in secrets_to_hide:
+            secrets_to_hide.append(secret)
+    secrets_to_hide.sort(key=len, reverse=True)
+    for secret in secrets_to_hide:
+        out = re.sub(rf"(?i)(?<!\w){re.escape(secret)}(?!\w)", "<REDACTED>", out)
     return out
 
 
@@ -133,33 +201,36 @@ def support_info() -> dict:
     # Последняя проверка ключа, а не новая: отчёт нужен как раз тогда, когда Яндекс не отвечает
     token = access.token_snapshot(cfg["token"])
     acc = token.get("account") or {}
+    fs_info = free_space(cfg["download_dir"])
+    if isinstance(fs_info, dict) and isinstance(fs_info.get("path"), str):
+        fs_info = dict(fs_info, path=_scrub_home_paths(fs_info["path"]))
     return {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "app_version": APP_VERSION,
+        "app_version": utils.APP_VERSION,
         "python": platform.python_version(),
         "platform": platform.platform(),
         "config": {
-            "download_dir": cfg["download_dir"],
+            "download_dir": _scrub_home_paths(cfg["download_dir"]),
             "download_dir_set": cfg["download_dir_set"],
             "max_workers": cfg["max_workers"],
             "token_masked": config.mask_token(cfg["token"]),
             "token_ok": token.get("ok"),
             "token_msg": token.get("msg"),
-            "login": acc.get("login"),
+            "login": "<REDACTED>" if acc.get("login") else None,
             "disk_used": acc.get("used"),
             "disk_total": acc.get("total"),
             "photo_unlim": acc.get("photo_unlim"),
             "is_paid": acc.get("is_paid"),
         },
         "cookies": access.check_cookies(),
-        "free_space": free_space(cfg["download_dir"]),
+        "free_space": fs_info,
         "disk_db": disk_db_stats(),
         "unlim_db": unlim_db_stats(),
         # Ссылки — только состояния и счётчики: ни адресов, ни имён папок
         "links": [{"id": i["id"], "state": i["state"], "files": i["files"]}
                   for i in links_status(cfg, tm.status())["items"]],
         "tasks": tm.status(),
-        "pipeline": rescue.status(),
+        "pipeline": rescue_mod.rescue.status(),
         "diagnostics": diagnostics.diagnose_tasks(),
         "yandex_health": diagnostics.health_snapshot(),
         **_extra_subsystem_stats(),

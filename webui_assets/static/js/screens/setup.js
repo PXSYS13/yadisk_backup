@@ -37,13 +37,13 @@
       ? `<div class="card-head"><span class="icon-box ok">${App.icon('check')}</span><div class="grow"><h2>Всё готово</h2></div></div>
          <p class="lead">Нажмите кнопку — программа начнёт сохранять ваши файлы.
           Можно свернуть браузер, но не закрывайте чёрное окно программы.</p>
-         <div class="row"><button class="primary big" data-action="setup-start">${App.icon('download')}Сохранить мои файлы</button></div>`
+         <div class="row"><button type="button" class="primary big" data-action="setup-start">${App.icon('download')}Сохранить мои файлы</button></div>`
       : `<h2>Шаг ${step + 1}. ${st.title}</h2><p class="lead">${st.text}</p><div id="setup-access"></div>
          <div class="row" style="margin-top:16px">
-           ${step > 0 ? `<button data-action="setup-back">${App.icon('back')}Назад</button>` : ''}
+           ${step > 0 ? `<button type="button" data-action="setup-back">${App.icon('back')}Назад</button>` : ''}
            <span class="spacer"></span>
-           ${st.skip ? `<button class="link" data-action="setup-next">${st.skip}</button>` : ''}
-           <button data-action="setup-next" data-require="${st.kind}">Дальше${App.icon('arrow')}</button>
+           ${st.skip ? `<button type="button" class="link" data-action="setup-next">${st.skip}</button>` : ''}
+           <button type="button" data-action="setup-next" data-require="${st.kind}">Дальше${App.icon('arrow')}</button>
          </div>`;
     if (!finished) {
       App.Access.mount(byId('setup-access'), [st.kind], [st.kind], { buttons: false });
@@ -69,13 +69,22 @@
           <p>Один раз дайте программе доступ и выберите папку — это 3–5 минут. Всё хранится только на этом компьютере.</p></div>
         <div class="stepper" id="setup-stepper"></div>
         <div class="card" id="setup-step"></div>`;
-      el.addEventListener('access-saved', () => {
+      el.addEventListener('access-saved', (ev) => {
         cancelAdvance();
+        const d = (ev && ev.detail) || {};
+        const st = App.state.status || {};
+        const hasWarn = !!(
+          d.warn ||
+          (st.free_space && st.free_space.fat) ||
+          (st.rescue && st.rescue.space && st.rescue.space.short) ||
+          (typeof el.querySelector === 'function' && el.querySelector('.banner.warn, .banner.action, .safety-note'))
+        );
+        if (hasWarn) return;
         advanceTimer = setTimeout(() => {
           advanceTimer = null;
           if (App.state.route !== 'setup') return;
           if (step < STEPS.length - 1) { step++; render(); } else { finished = true; render(); }
-        }, 400);
+        }, 900);
       });
     },
     show() {

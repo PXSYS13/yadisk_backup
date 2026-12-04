@@ -44,7 +44,7 @@ FROM (
            status = 'skipped' AND COALESCE(error, '') IN (?, ?) AS excluded
     FROM (SELECT substr(remote_path, ?) AS rest, instr(substr(remote_path, ?), '/') AS cut,
                  status, error, size
-          FROM files WHERE substr(remote_path, 1, ?) = ?)
+          FROM files WHERE remote_path >= ? AND remote_path < ?)
 )
 GROUP BY child
 """
@@ -68,42 +68,77 @@ def _progress_counts(r: sqlite3.Row) -> dict:
             "complete": files > 0 and done >= files}
 
 
+def _db_wal_sig(db_file: Path) -> tuple | None:
+    """Полная сигнатура БД и WAL для мгновенной инвалидации кеша folder_progress."""
+    try:
+        st = db_file.stat()
+    except OSError:
+        return None
+    wal_path = Path(f"{db_file}-wal")
+    try:
+        wst = wal_path.stat()
+        wal_sig = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal_sig = (None, None)
+    return (str(db_file), st.st_ino, st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
+
+
+_folder_progress_cache: dict[tuple[tuple, str], list[dict]] = {}
+_FOLDER_PROGRESS_CACHE_MAX = 64
+
+
 def folder_progress(db_file: Path, parent: str = "disk:/", download_dir: str = "",
-                    limit: int | None = FOLDER_PROGRESS_LIMIT) -> dict:
+                    limit: int | None = FOLDER_PROGRESS_LIMIT, *, use_cache: bool = True) -> dict:
     """Как скачаны подпапки parent: сколько выбранных файлов каждой уже на компьютере.
 
     complete — всё выбранное в папке скачано. Такую папку можно переносить на другой диск:
     скачанное программа помнит по базе и второй раз не качает. Снятое выбором (категории,
-    папки) не считается. Префикс сравнивается через substr, как в filter_to_folders: в именах
+    папки) не считается. Префикс сравнивается через B-tree диапазон (>= prefix, < hi): в именах
     бывают % и _. here — файлы прямо в parent; on_disk — подпапка есть в download_dir.
     """
     path, prefix = folder_split(parent)
     out: dict = {"ok": True, "path": path, "folders": [], "here": None,
                  "complete": 0, "total": 0, "more": 0, "empty": True}
-    if not db_file.exists():
+    wal_sig = _db_wal_sig(db_file)
+    if wal_sig is None:
         return out
-    c = None
-    try:
-        c = connect_ro(db_file)
-        n = len(prefix)
-        rows = c.execute(_FOLDER_PROGRESS_SQL, (*SELECTION_MARKERS, DEFERRED_MARKER, *SELECTION_MARKERS,
-                                                n + 1, n + 1, n, prefix)).fetchall()
-    except sqlite3.Error as e:
-        return {"ok": False, "path": path, "msg": f"База Диска занята, попробуйте через минуту: {e}"}
-    finally:
-        if c is not None:
-            c.close()
+    cache_key = (wal_sig, prefix)
+    cached_rows: list[dict] | None = None
+    if use_cache:
+        with _folders_summary_lock:
+            cached_rows = _folder_progress_cache.get(cache_key)
+    if cached_rows is None:
+        c = None
+        try:
+            c = connect_ro(db_file)
+            n = len(prefix)
+            hi = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+            raw_rows = c.execute(_FOLDER_PROGRESS_SQL, (*SELECTION_MARKERS, DEFERRED_MARKER, *SELECTION_MARKERS,
+                                                        n + 1, n + 1, prefix, hi)).fetchall()
+            cached_rows = [
+                {"child": r["child"], "deep": r["deep"], **(_progress_counts(r))}
+                for r in raw_rows
+            ]
+        except sqlite3.Error as e:
+            return {"ok": False, "path": path, "msg": f"База Диска занята, попробуйте через минуту: {e}"}
+        finally:
+            if c is not None:
+                c.close()
+        with _folders_summary_lock:
+            if len(_folder_progress_cache) >= _FOLDER_PROGRESS_CACHE_MAX and cache_key not in _folder_progress_cache:
+                _folder_progress_cache.clear()
+            _folder_progress_cache[cache_key] = cached_rows
     folders = []
-    for r in rows:
-        item = _progress_counts(r)
-        if r["child"] is None:
+    for row in cached_rows:
+        item = {k: v for k, v in row.items() if k not in ("child", "deep")}
+        if row["child"] is None:
             out["here"] = item
             continue
-        item.update(name=r["child"], path=prefix + r["child"], has_sub=bool(r["deep"]))
+        item.update(name=row["child"], path=prefix + row["child"], has_sub=bool(row["deep"]))
         folders.append(item)
     folders.sort(key=lambda f: (f["name"].casefold(), f["name"]))
     counted = [f for f in folders if f["files"]]
-    out.update(total=len(counted), complete=sum(1 for f in counted if f["complete"]), empty=not rows)
+    out.update(total=len(counted), complete=sum(1 for f in counted if f["complete"]), empty=not cached_rows)
     if limit is not None and len(folders) > limit:
         out["more"] = len(folders) - limit
         folders = folders[:limit]
@@ -115,28 +150,53 @@ def folder_progress(db_file: Path, parent: str = "disk:/", download_dir: str = "
     return out
 
 
-_folders_summary_cache: dict[str, tuple[float, dict | None]] = {}
+_folders_summary_cache: dict[tuple[str, int | None, int | None], tuple[float, dict | None]] = {}
 _folders_summary_lock = threading.Lock()
+
+
+def invalidate_folders_summary_cache() -> None:
+    """Сбрасывает кэш сводки папок Диска (например, после «Забыть список файлов»)."""
+    with _folders_summary_lock:
+        _folders_summary_cache.clear()
+        _folder_progress_cache.clear()
+
+
+def _db_file_sig(db_file: Path) -> tuple[str, int | None, int | None]:
+    """Сигнатура файла базы: (путь, inode, размер) — сбрасывается при удалении/пересоздании БД,
+    но сохраняет 60-секундный TTL-кэш при обычных UPDATE статусов во время скачивания."""
+    try:
+        st = db_file.stat()
+        return (str(db_file), st.st_ino, st.st_size)
+    except OSError:
+        return (str(db_file), None, None)
 
 
 def disk_folders_summary(db_file: Path, force: bool = False) -> dict | None:
     """Папки верхнего уровня Диска: всего и скачано целиком (names — их имена).
 
-    Кэш на FOLDERS_SUMMARY_SEC: /api/status опрашивается каждые 1,5 секунды. None — список
-    ещё не собран или базу не прочитать.
+    Кэш на FOLDERS_SUMMARY_SEC с ключом (путь, inode, size): /api/status опрашивается
+    каждые 1,5 секунды. None — список ещё не собран или базу не прочитать.
     """
-    key = str(db_file)
+    key = _db_file_sig(db_file)
+    if key[1] is None:
+        with _folders_summary_lock:
+            for old_key in [k for k in _folders_summary_cache if k[0] == key[0]]:
+                _folders_summary_cache.pop(old_key, None)
+        return None
     now = time.monotonic()
     with _folders_summary_lock:
         hit = _folders_summary_cache.get(key)
     if hit and not force and now - hit[0] < FOLDERS_SUMMARY_SEC:
         return hit[1]
-    res = folder_progress(db_file, limit=None)
+    res = folder_progress(db_file, limit=None, use_cache=not force)
     data = None
     if res.get("ok") and not res.get("empty"):
         names = [f["name"] for f in res["folders"] if f["complete"]]
         data = {"total": res["total"], "complete": len(names), "names": names}
     with _folders_summary_lock:
+        db_str = key[0]
+        for old_key in [k for k in _folders_summary_cache if k[0] == db_str and k != key]:
+            _folders_summary_cache.pop(old_key, None)
         _folders_summary_cache[key] = (now, data)
     return data
 

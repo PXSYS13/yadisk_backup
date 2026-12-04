@@ -338,6 +338,44 @@ def parse_widget_html(text: str) -> list[dict]:
     return out
 
 
+def _apply_donations(
+    donations: list[dict],
+    path: Path,
+    *,
+    source_label: str,
+    keep_existing: bool,
+    dry_run: bool = False,
+    today: str | None = None,
+    current: dict | None = None,
+) -> bool:
+    """Сливает донаты с текущим supporters.json, печатает сводку и при изменении пишет файл."""
+    if current is None:
+        try:
+            current = load_current(path)
+        except ValueError as e:
+            raise SyncError(f"{path.name} — не JSON ({e}): исправьте файл руками", fatal=True) from e
+    new = merge(current, donations, today=today, keep_existing=keep_existing)
+    text_out = dump(new)
+    try:
+        old_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        old_text = ""
+    changed = text_out != old_text
+    shown = sum(1 for x in new["supporters"] if str(x.get("id", "")).startswith(ID_PREFIX))
+    if keep_existing:
+        known = {_id_number(x.get("id")) for x in current.get("supporters") or [] if isinstance(x, dict)}
+        added = sum(1 for d in donations if _id_number(d.get("id")) not in known)
+        summary = f"{source_label}: {len(donations)}, новых: {added}"
+    else:
+        summary = f"{source_label}: {len(donations)}"
+    print(f"{summary}, в списке: {shown}, "
+          f"скрыто: {len(new['hidden'])}, записей вручную: {len(new['supporters']) - shown}")
+    if changed and not dry_run:
+        path.write_text(text_out, encoding="utf-8", newline="\n")
+    print("Список изменился" if changed else "Без изменений", "(пробный запуск, файл не тронут)" if dry_run else "")
+    return changed
+
+
 def import_widget(html_path: Path, path: Path = SUPPORTERS_FILE, dry_run: bool = False,
                   today: str | None = None) -> bool:
     """Добавляет в список донаты со страницы виджета. True — список изменился."""
@@ -349,26 +387,9 @@ def import_widget(html_path: Path, path: Path = SUPPORTERS_FILE, dry_run: bool =
     if not donations:
         raise SyncError("На странице нет донатов. Откройте страницу виджета в браузере, где вы вошли в "
                         f"DonationAlerts ({WIDGET_URL}), дождитесь списка и сохраните её ещё раз.", fatal=True)
-    try:
-        current = load_current(path)
-    except ValueError as e:
-        raise SyncError(f"{path.name} — не JSON ({e}): исправьте файл руками", fatal=True) from e
-    known = {_id_number(x.get("id")) for x in current.get("supporters") or [] if isinstance(x, dict)}
-    new = merge(current, donations, today=today, keep_existing=True)
-    text_out = dump(new)
-    try:
-        old_text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        old_text = ""
-    changed = text_out != old_text
-    added = sum(1 for d in donations if _id_number(d.get("id")) not in known)
-    shown = sum(1 for x in new["supporters"] if str(x.get("id", "")).startswith(ID_PREFIX))
-    print(f"Донатов на странице: {len(donations)}, новых: {added}, в списке: {shown}, "
-          f"скрыто: {len(new['hidden'])}, записей вручную: {len(new['supporters']) - shown}")
-    if changed and not dry_run:
-        path.write_text(text_out, encoding="utf-8", newline="\n")
-    print("Список изменился" if changed else "Без изменений", "(пробный запуск, файл не тронут)" if dry_run else "")
-    return changed
+    return _apply_donations(
+        donations, path, source_label="Донатов на странице", keep_existing=True, dry_run=dry_run, today=today,
+    )
 
 
 def parse_csv_text(text: str) -> list[dict]:
@@ -410,26 +431,9 @@ def import_csv(csv_path: Path, path: Path = SUPPORTERS_FILE, dry_run: bool = Fal
     if not donations:
         raise SyncError("В CSV-файле нет донатов. Экспортируйте список донатов из DonationAlerts "
                         "с колонками id, username, message, amount, currency, created_at.", fatal=True)
-    try:
-        current = load_current(path)
-    except ValueError as e:
-        raise SyncError(f"{path.name} — не JSON ({e}): исправьте файл руками", fatal=True) from e
-    known = {_id_number(x.get("id")) for x in current.get("supporters") or [] if isinstance(x, dict)}
-    new = merge(current, donations, today=today, keep_existing=True)
-    text_out = dump(new)
-    try:
-        old_text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        old_text = ""
-    changed = text_out != old_text
-    added = sum(1 for d in donations if _id_number(d.get("id")) not in known)
-    shown = sum(1 for x in new["supporters"] if str(x.get("id", "")).startswith(ID_PREFIX))
-    print(f"Донатов в CSV: {len(donations)}, новых: {added}, в списке: {shown}, "
-          f"скрыто: {len(new['hidden'])}, записей вручную: {len(new['supporters']) - shown}")
-    if changed and not dry_run:
-        path.write_text(text_out, encoding="utf-8", newline="\n")
-    print("Список изменился" if changed else "Без изменений", "(пробный запуск, файл не тронут)" if dry_run else "")
-    return changed
+    return _apply_donations(
+        donations, path, source_label="Донатов в CSV", keep_existing=True, dry_run=dry_run, today=today,
+    )
 
 
 def _check_url(url: str) -> str:
@@ -532,20 +536,15 @@ def sync(token: str, path: Path = SUPPORTERS_FILE, dry_run: bool = False, opener
     if not donations and had:
         # Сбой DonationAlerts стёр бы из списка всех, кто поддержал проект: ждём следующего запуска
         raise SyncError("DonationAlerts вернул пустой список донатов — список не трогаю")
-    new = merge(current, donations, today=today)
-    text = dump(new)
-    try:
-        old_text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        old_text = ""
-    changed = text != old_text
-    shown = sum(1 for x in new["supporters"] if str(x.get("id", "")).startswith(ID_PREFIX))
-    print(f"Донатов в DonationAlerts: {len(donations)}, в списке: {shown}, "
-          f"скрыто: {len(new['hidden'])}, записей вручную: {len(new['supporters']) - shown}")
-    if changed and not dry_run:
-        path.write_text(text, encoding="utf-8", newline="\n")
-    print("Список изменился" if changed else "Без изменений", "(пробный запуск, файл не тронут)" if dry_run else "")
-    return changed
+    return _apply_donations(
+        donations,
+        path,
+        source_label="Донатов в DonationAlerts",
+        keep_existing=False,
+        dry_run=dry_run,
+        today=today,
+        current=current,
+    )
 
 
 # ── Ключ DonationAlerts: один раз, на компьютере автора ──────────────────────

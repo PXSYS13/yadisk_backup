@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
-@pytest.mark.parametrize("name", ["webui.bat", "stats.bat", "watch.bat"])
+@pytest.mark.parametrize("name", ["webui.bat", "tools/stats.bat", "tools/watch.bat"])
 def test_bat_files_are_crlf(name):
     data = (ROOT / name).read_bytes()
     assert data.count(b"\n") == data.count(b"\r\n"), f"{name}: cmd.exe нужен CRLF"
@@ -63,11 +63,12 @@ def test_windows_launcher_runs_nothing_it_downloads_as_a_script():
     assert 'cd /d "%~dp0"' in bat and 'tar -xf "%UV_ZIP%" -C .uv uv.exe' in bat
 
 
-@pytest.mark.parametrize("name", ["stats.bat", "watch.bat"])
+@pytest.mark.parametrize("name", ["tools/stats.bat", "tools/watch.bat"])
 def test_helper_bats_find_the_uv_that_webui_bat_downloaded(name):
-    """Без uv в PATH webui.bat кладёт uv.exe в .uv — stats.bat и watch.bat ищут его там же,
+    """Без uv в PATH webui.bat кладёт uv.exe в .uv — tools/stats.bat и tools/watch.bat ищут его там же,
     а не просят «запустить webui.bat» по кругу. Инструменты для тестов людям не ставятся."""
     text = (ROOT / name).read_text(encoding="ascii")
+    assert 'cd /d "%~dp0.."' in text
     assert r'set "UV=.uv\uv.exe"' in text and r'set "UV=%USERPROFILE%\.local\bin\uv.exe"' in text
     assert '"%UV%" run --no-dev ' in text
 

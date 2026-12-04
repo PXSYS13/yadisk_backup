@@ -13,7 +13,6 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
-import stat
 import threading
 import time
 from collections import deque
@@ -48,7 +47,6 @@ from uploader.utils import (
     EXIT_OUTAGE,
     EXIT_PARTIAL,
     EXIT_QUOTA_DRIFT,
-    IS_WINDOWS,
     MAX_WORKERS,
     CancelledError,
     compute_hashes_with_size,
@@ -57,10 +55,12 @@ from uploader.utils import (
     is_path_inside,
     is_sqlite_disk_error,
     keep_awake,
+    path_key,
     redact_urls,
     strip_long_prefix,
     to_long_path,
 )
+from utils import is_symlink_or_junction
 
 log = logging.getLogger("unlim_uploader")
 
@@ -184,16 +184,11 @@ def _is_reparse_or_symlink(entry: os.DirEntry[str], st: os.stat_result | None = 
                 return True
         except OSError:
             return True
-    if IS_WINDOWS:
-        try:
-            info = st if st is not None else entry.stat(follow_symlinks=False)
-            attrs = getattr(info, "st_file_attributes", 0)
-            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-            if attrs & reparse:
-                return True
-        except OSError:
-            return True
-    return False
+    try:
+        info = st if st is not None else entry.stat(follow_symlinks=False)
+    except OSError:
+        return True
+    return is_symlink_or_junction(entry.path, st=info)
 
 
 def scan_source_folder(
@@ -212,6 +207,7 @@ def scan_source_folder(
 
     summary = ScanSummary(source_dir=root)
     records: list[dict[str, Any]] = []
+    existing = state.existing_scan_index() if hasattr(state, "existing_scan_index") else {}
     now = time.time()
     visited_dirs: set[tuple[int, int]] = set()
     try:
@@ -267,6 +263,39 @@ def scan_source_folder(
 
             full_path = strip_long_prefix(entry.path)
             rel_path = os.path.relpath(full_path, root)
+            prev = existing.get(path_key(full_path)) if existing else None
+            if (
+                prev is not None
+                and prev[0] == st.st_size
+                and prev[1] == st.st_mtime_ns
+                and prev[2] != "skipped_unsupported"
+                and prev[3] in ("photo", "video")
+            ):
+                prev_kind = prev[3]
+                records.append(
+                    {
+                        "local_path": full_path,
+                        "rel_path": rel_path,
+                        "name": entry.name,
+                        "accepted": True,
+                        "io_error": False,
+                        "media_kind": prev_kind,
+                        "mime": None,
+                        "reason": None,
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "shot_time": None,
+                    }
+                )
+                summary.scanned_total += 1
+                if prev_kind == "video":
+                    summary.videos += 1
+                else:
+                    summary.photos += 1
+                if on_progress is not None and (summary.scanned_total % 50 == 0):
+                    on_progress(summary.scanned_total)
+                continue
+
             verdict = classify_local_file(full_path, st.st_size, verify_magic=verify_magic)
             if verdict.io_error:
                 summary.unreadable_files += 1
@@ -474,7 +503,13 @@ class UploadEngine:
         try:
             return fn()
         except sqlite3.Error as db_err:
-            msg = f"Ошибка базы состояния SQLite ({context}): {db_err}"
+            if is_sqlite_disk_error(db_err):
+                msg = (
+                    f"Нет места на локальном диске или ошибка ввода-вывода базы состояния "
+                    f"({context}): {db_err}"
+                )
+            else:
+                msg = f"Ошибка базы состояния SQLite ({context}): {db_err}"
             log.exception(msg)
             self._emit("err", msg)
             self._set_fatal(EXIT_LOCAL_IO, msg)
@@ -682,6 +717,9 @@ class UploadEngine:
                         with self._lock:
                             self._summary.failed += 1
                     self._emit("warn", f"Не удалось прочитать {row.rel_path}: {e}")
+                    if new_st != "failed":
+                        backoff = min(2.0, 0.25 * max(1, row.attempts + 1))
+                        self.stop_event.wait(backoff)
                 except UnlimApiError as e:
                     clean_err = redact_urls(str(e))
                     new_status = self._safe_db_mark(
@@ -701,16 +739,15 @@ class UploadEngine:
                     else:
                         self._emit("warn", f"Повтор позже для {row.name}: {clean_err}")
                 except sqlite3.Error as e:
-                    msg = f"Ошибка базы состояния SQLite: {e}"
+                    if is_sqlite_disk_error(e):
+                        msg = f"Нет места на локальном диске под базу состояния: {e}"
+                    else:
+                        msg = f"Ошибка базы состояния SQLite: {e}"
                     log.exception(msg)
                     self._emit("err", msg)
                     self._set_fatal(EXIT_LOCAL_IO, msg)
                     break
                 except Exception as e:  # noqa: BLE001
-                    if is_sqlite_disk_error(e):
-                        self._emit("err", f"Нет места на локальном диске под базу состояния: {e}")
-                        self._set_fatal(EXIT_LOCAL_IO, str(e))
-                        break
                     clean_err = redact_urls(f"{type(e).__name__}: {e}")
                     new_status = self._safe_db_mark(
                         partial(
@@ -779,6 +816,9 @@ class UploadEngine:
             md5, sha256, bytes_read = compute_hashes_with_size(
                 row.local_path, stop_event=self.stop_event
             )
+            if bytes_read <= 0:
+                self.state.mark_skipped_unsupported(row.id, "пустой файл (0 байт)")
+                return
             if bytes_read != row.size:
                 row.size = bytes_read
                 self.state.update_file_stat(
@@ -815,8 +855,20 @@ class UploadEngine:
                 return
 
             self.progress.set_active(worker_id, row.name, 0, row.size, "uploading")
+            last_prog_ts = 0.0
+            last_prog_sent = 0
 
             def _on_prog(sent: int, total: int) -> None:
+                nonlocal last_prog_ts, last_prog_sent
+                now_ts = time.monotonic()
+                if (
+                    sent < total
+                    and (sent - last_prog_sent) < 1024 * 1024
+                    and (now_ts - last_prog_ts) < 0.1
+                ):
+                    return
+                last_prog_sent = sent
+                last_prog_ts = now_ts
                 self.progress.set_active(worker_id, row.name, sent, total, "uploading")
 
             result = transport.upload_file(
@@ -1012,12 +1064,23 @@ class UploadEngine:
                 )
 
                 if st_before["pending"] == 0:
-                    if st_before["failed"] > 0 or scan.unreadable_dirs > 0:
+                    if (
+                        st_before["failed"] > 0
+                        or scan.unreadable_dirs > 0
+                        or scan.unreadable_files > 0
+                    ):
                         self.progress.set_phase("done")
                         self._summary.exit_code = EXIT_PARTIAL
+                        problem_parts: list[str] = []
+                        if st_before["failed"] > 0:
+                            problem_parts.append(f"ошибок: {st_before['failed']}")
+                        if scan.unreadable_dirs > 0:
+                            problem_parts.append(f"недоступных папок: {scan.unreadable_dirs}")
+                        if scan.unreadable_files > 0:
+                            problem_parts.append(f"недоступных файлов: {scan.unreadable_files}")
                         self._summary.message = (
-                            f"Новых файлов к загрузке нет, но есть ошибки ({st_before['failed']}) — "
-                            "нажмите «Повторить ошибки»"
+                            f"Новых файлов к загрузке нет, но есть проблемы ({', '.join(problem_parts)}) — "
+                            "проверьте права доступа или нажмите «Повторить ошибки»"
                         )
                         self._emit("warn", self._summary.message)
                         return self._summary
@@ -1104,13 +1167,22 @@ class UploadEngine:
                 return self._summary
 
             final_stats = self.state.stats()
-            if final_stats["failed"] > 0 or scan.unreadable_dirs > 0:
+            if (
+                final_stats["failed"] > 0
+                or scan.unreadable_dirs > 0
+                or scan.unreadable_files > 0
+            ):
                 self.progress.set_phase("done")
                 self._summary.exit_code = EXIT_PARTIAL
-                self._summary.message = (
-                    f"Загрузка завершена с ошибками: загружено {self._summary.uploaded + self._summary.hardlinked}, "
-                    f"ошибок {final_stats['failed']}"
-                )
+                summary_parts = [
+                    f"загружено {self._summary.uploaded + self._summary.hardlinked}",
+                    f"ошибок {final_stats['failed']}",
+                ]
+                if scan.unreadable_dirs > 0:
+                    summary_parts.append(f"недоступных папок {scan.unreadable_dirs}")
+                if scan.unreadable_files > 0:
+                    summary_parts.append(f"недоступных файлов {scan.unreadable_files}")
+                self._summary.message = f"Загрузка завершена с ошибками: {', '.join(summary_parts)}"
                 self._emit("warn", self._summary.message)
                 return self._summary
 

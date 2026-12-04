@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -15,13 +16,22 @@ from webapp import paths
 
 router = APIRouter()
 
+_DEFAULT_PROJECT = paths.PROJECT
 GUIDE_FILE = paths.PROJECT / "INSTRUCTION_GET_TOKEN.md"
 GUIDE_IMAGES = paths.PROJECT / "docs" / "images"
 GUIDE_GITHUB_URL = "https://github.com/PXSYS13/yadisk_backup/blob/main/INSTRUCTION_GET_TOKEN.md"
 _GUIDE_IMAGE_RE = re.compile(r"[a-z0-9-]+\.(?:webp|png)")
-_guide_cache: dict = {"mtime": None, "html": None}
+_guide_cache: dict = {"key": None, "html": None}
 _ALERT_TITLES = {"NOTE": "Примечание", "TIP": "Совет", "IMPORTANT": "Важно",
                  "WARNING": "Внимание", "CAUTION": "Осторожно"}
+
+
+def _guide_file() -> Path:
+    return GUIDE_FILE if paths.PROJECT == _DEFAULT_PROJECT else paths.PROJECT / "INSTRUCTION_GET_TOKEN.md"
+
+
+def _guide_images() -> Path:
+    return GUIDE_IMAGES if paths.PROJECT == _DEFAULT_PROJECT else paths.PROJECT / "docs" / "images"
 
 _GUIDE_PAGE = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
@@ -72,10 +82,11 @@ def render_guide() -> str:
     """INSTRUCTION_GET_TOKEN.md → HTML в стиле программы."""
     import markdown
 
-    mtime = GUIDE_FILE.stat().st_mtime
-    if _guide_cache["mtime"] == mtime:
+    gf = _guide_file()
+    key = (str(gf), gf.stat().st_mtime)
+    if _guide_cache["key"] == key:
         return _guide_cache["html"]
-    text = GUIDE_FILE.read_text(encoding="utf-8")
+    text = gf.read_text(encoding="utf-8")
     # Диаграмма mermaid без GitHub выглядит как код — показываем ту же схему текстом
     text = re.sub(r"```mermaid.*?```\s*", _GUIDE_SCHEME, text, flags=re.S)
     body = markdown.markdown(
@@ -89,7 +100,7 @@ def render_guide() -> str:
         body,
     )
     html = _GUIDE_PAGE.replace("{{body}}", body)
-    _guide_cache.update({"mtime": mtime, "html": html})
+    _guide_cache.update({"key": key, "html": html})
     return html
 
 
@@ -102,7 +113,7 @@ _GUIDE_CSP = (
 
 @router.get("/guide", response_class=HTMLResponse)
 def guide():
-    if not GUIDE_FILE.exists():
+    if not _guide_file().exists():
         return RedirectResponse(url=GUIDE_GITHUB_URL, status_code=307)
     return HTMLResponse(render_guide(), headers={"Content-Security-Policy": _GUIDE_CSP})
 
@@ -110,7 +121,7 @@ def guide():
 @router.get("/docs/images/{name}")
 def guide_image(name: str):
     """Картинки инструкции: один и тот же путь docs/images/… работает и на GitHub, и в /guide."""
-    path = GUIDE_IMAGES / name
+    path = _guide_images() / name
     if not _GUIDE_IMAGE_RE.fullmatch(name) or not path.is_file():
         return JSONResponse({"ok": False, "error": "нет такой картинки"}, status_code=404)
     return FileResponse(str(path), media_type="image/webp" if name.endswith(".webp") else "image/png")

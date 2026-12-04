@@ -691,3 +691,54 @@ def test_resume_sort_run_after_cancellation(tmp_path: Path) -> None:
         assert st.list_run_operations(res_partial.run_id, status="pending") == []
         for op in plan.ops:
             assert Path(op.dst_path).exists()
+
+
+def test_cross_volume_rollback_cleans_up_src_when_dst_unlink_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M13: при сбое os.unlink(dst) в межтомовом откате восстановленный дубликат src убирается для чистого повтора."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+
+    raw = b"cross-vol-move-data" * 40
+    with SorterState(tmp_path / "state.db") as st:
+        zlata = st.create_person(name="Злата", birth_year=2019, is_named=True)
+        mid, src_file = _add_media(st, src, "pic.jpg", raw, shot_ts=_ts(2023, 7, 10))
+        _add_faces(st, mid, [{"person_id": zlata}])
+        orig_sha = compute_sha256(str(src_file))
+
+        plan = build_sort_plan(st, SortOptions(source_dir=str(src), target_dir=str(dst), mode="move"))
+        res = execute_sort_plan(st, plan, allow_move=True)
+        dst_file = Path(plan.ops[0].dst_path)
+        assert dst_file.exists() and not src_file.exists()
+
+        real_replace = os.replace
+        real_unlink = os.unlink
+
+        def _force_exdev(s: str, d: str) -> None:
+            if Path(s) == dst_file and Path(d) == src_file:
+                raise OSError(errno.EXDEV, "Cross-device link")
+            real_replace(s, d)
+
+        def _fail_dst_unlink(p: str) -> None:
+            if Path(p) == dst_file:
+                raise PermissionError("file locked by explorer")
+            real_unlink(p)
+
+        monkeypatch.setattr(os, "replace", _force_exdev)
+        monkeypatch.setattr(os, "unlink", _fail_dst_unlink)
+
+        rb1 = rollback_sort_run(st, res.run_id)
+        assert rb1.status == "partial"
+        assert rb1.failed == 1
+        assert dst_file.exists()
+        # Дубликат src удалён, чтобы следующий повтор отката не упёрся в 'файл уже существует'
+        assert not src_file.exists()
+
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        rb2 = rollback_sort_run(st, res.run_id)
+        assert rb2.status == "rolled_back"
+        assert rb2.reverted == 1
+        assert src_file.exists() and compute_sha256(str(src_file)) == orig_sha
+        assert not dst_file.exists()

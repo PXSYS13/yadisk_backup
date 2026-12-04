@@ -291,3 +291,54 @@ def test_disk_modification_time_is_kept_for_the_copy(st):
     st.mark_pending("disk:/a.jpg", 5, None)  # старый формат — без времени
     job = next(downloader._jobs_from_state(st))
     assert job.modified == 1_600_000_000.0 and job.downloaded_at is None
+
+
+def test_state_init_closes_connection_on_schema_or_pragma_failure(tmp_path, monkeypatch):
+    import sqlite3
+    import state as state_mod
+
+    closed = []
+
+    class FailingConn:
+        row_factory = None
+
+        def execute(self, sql, *args):
+            if "PRAGMA foreign_keys" in sql:
+                raise sqlite3.OperationalError("boom pragma")
+            return self
+
+        def close(self):
+            closed.append("pragma")
+
+    monkeypatch.setattr(state_mod.sqlite3, "connect", lambda *a, **kw: FailingConn())
+    with pytest.raises(sqlite3.OperationalError, match="boom pragma"):
+        State(str(tmp_path / "fail_pragma.db"))
+    assert closed == ["pragma"]
+
+    monkeypatch.undo()
+    real_init = State._init_schema
+
+    def fail_after_conn(self):
+        self._conn()
+        raise RuntimeError("schema boom")
+
+    monkeypatch.setattr(State, "_init_schema", fail_after_conn)
+    with pytest.raises(RuntimeError, match="schema boom"):
+        State(str(tmp_path / "fail_schema.db"))
+    monkeypatch.setattr(State, "_init_schema", real_init)
+    # Если соединение закрылось корректно, файл можно удалить на Windows без WinError 32
+    db_file = tmp_path / "fail_schema.db"
+    if db_file.exists():
+        db_file.unlink()
+
+
+def test_save_verify_cache_normalizes_path_keys(st, tmp_path):
+    from utils import path_key
+
+    p1 = str(tmp_path / "Dir" / "Photo.JPG")
+    p2 = str(tmp_path / "Dir" / "." / "Photo.JPG")
+    st.save_verify_cache([(p1, 10, 100, "a" * 32), (p2, 10, 200, "b" * 32)])
+    rows = st._conn().execute("SELECT local_path, mtime_ns, md5 FROM verify_cache").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["local_path"] == path_key(p1)
+    assert rows[0]["mtime_ns"] == 200 and rows[0]["md5"] == "b" * 32

@@ -20,6 +20,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+import fs_helpers
 from utils import local_error_kind, scrub_urls
 
 # Живой сервер хранения отвечает меньше чем за секунду, молчащий — не отвечает никогда
@@ -169,6 +170,8 @@ def fetch_to_file(
             cur_url = next_url
             r = session.get(cur_url, stream=True, allow_redirects=False, timeout=(storage_timeout, storage_timeout))
         with r:
+            if r.status_code in _REDIRECT_CODES:
+                return 0, host, FetchFailure("refused", f"слишком много редиректов (HTTP {r.status_code})", host)
             r.raise_for_status()
             resp_headers = getattr(r, "headers", {}) or {}
             trace = response_trace(r)
@@ -274,7 +277,7 @@ def fetch_preview(session, url: str, dst: str, headers: dict[str, str] | None = 
         _written, _host, failure = fetch_to_file(session, url, tmp, expected_size=None, reject_pages=True,
                                                  headers=headers)
         if failure is None:
-            os.replace(tmp, dst)
+            fs_helpers.replace_with_retry(tmp, dst)
         return failure
     except OSError as e:
         return FetchFailure(local_error_kind(e), f"ошибка записи превью: {e}")

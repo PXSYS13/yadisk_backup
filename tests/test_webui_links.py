@@ -292,3 +292,28 @@ def test_links_tab_screen_and_task_kind_exist():
     html = Path(webapp.paths.TEMPLATES_DIR, "app.html").read_text(encoding="utf-8")
     assert 'data-route="links"' in html and 'id="screen-links"' in html and "screens/links.js" in html
     assert webapp.tasks.task_kind(["public_download.py", "--wait"]) == "links"
+
+
+def test_links_add_does_not_open_write_db_before_meta_or_on_link_error(client, started, monkeypatch):
+    """api_links_add проверяет метаданные до открытия RW-соединения и не создаёт БД при LinkError."""
+    calls: list[str] = []
+    real_connect = webapp.links.links_connect
+
+    def tracked_connect(db_file):
+        calls.append("connect_rw")
+        return real_connect(db_file)
+
+    class FailingApi:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def meta(self, *args, **kwargs):
+            calls.append("meta")
+            raise pd.LinkError("not_found", "ссылка не найдена")
+
+    monkeypatch.setattr(webapp.links, "links_connect", tracked_connect)
+    monkeypatch.setattr(webapp.links, "PublicApi", FailingApi)
+    r = client.post("/api/links/add", json={"url": LINK})
+    assert r.status_code == 400
+    assert calls == ["meta"]
+    assert not webapp.paths.LINKS_DB_FILE.exists()

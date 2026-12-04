@@ -423,3 +423,56 @@ def test_csv_import_refuses_empty_csv(tmp_path, capsys, monkeypatch):
     assert ss.main(["--from-csv", str(bad)]) == 1
     assert "В CSV-файле нет донатов" in capsys.readouterr().out
     assert path.read_text(encoding="utf-8") == '{"supporters": []}'
+
+
+def test_apply_donations_unifies_merge_and_dry_run(tmp_path, capsys):
+    """Общий помощник _apply_donations одинаково мержит, уважает dry_run и пропускает запись без изменений."""
+    path = tmp_path / "supporters.json"
+    path.write_text('{"supporters": []}', encoding="utf-8")
+    batch = [donation(101, "Иван", amount=250)]
+    assert ss._apply_donations(batch, path=path, dry_run=True, today="2026-12-01",
+                               source_label="тест", keep_existing=False) is True
+    assert json.loads(path.read_text(encoding="utf-8"))["supporters"] == []
+    assert ss._apply_donations(batch, path=path, dry_run=False, today="2026-12-01",
+                               source_label="тест", keep_existing=False) is True
+    assert json.loads(path.read_text(encoding="utf-8"))["supporters"][0]["name"] == "Иван"
+    assert ss._apply_donations(batch, path=path, dry_run=False, today="2026-12-02",
+                               source_label="тест", keep_existing=False) is False
+
+
+def test_get_supporters_force_refresh_respects_cooldown(monkeypatch):
+    calls = []
+
+    def fake_fetch():
+        calls.append(len(calls) + 1)
+        return {"updated": f"2026-12-0{len(calls)}", "supporters": []}
+
+    monkeypatch.setattr(supporters, "_cache", None)
+    monkeypatch.setattr(supporters, "fetch_remote", fake_fetch)
+
+    first = supporters.get_supporters(now=100.0)
+    assert len(calls) == 1 and first["updated"] == "2026-12-01"
+    # Повтор с force=True раньше FORCE_COOLDOWN_SEC отдаёт кеш
+    within = supporters.get_supporters(now=110.0, force=True)
+    assert len(calls) == 1 and within["updated"] == "2026-12-01"
+    # После кулдауна (30 сек) force=True забирает свежий список с GitHub
+    refreshed = supporters.get_supporters(now=135.0, force=True)
+    assert len(calls) == 2 and refreshed["updated"] == "2026-12-02"
+
+
+def test_api_supporters_passes_force_refresh(monkeypatch):
+    from fastapi.testclient import TestClient
+    import webui
+
+    seen = []
+
+    def fake_get(*, force=False):
+        seen.append(force)
+        return {"updated": "2026-12-04", "source": "github", "supporters": []}
+
+    monkeypatch.setattr(supporters, "get_supporters", fake_get)
+    client = TestClient(webui.app, base_url="http://127.0.0.1:8000")
+    r1 = client.get("/api/supporters")
+    r2 = client.get("/api/supporters?refresh=1")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert seen == [False, True]

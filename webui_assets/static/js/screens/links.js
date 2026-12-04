@@ -31,28 +31,24 @@
   }
 
   function buttonsHtml(it) {
-    const b = [`<button class="small" data-action="links-open" data-id="${it.id}">${icon('folder')}Открыть папку</button>`];
+    const b = [`<button type="button" class="small" data-action="links-open" data-id="${it.id}">${icon('folder')}Открыть папку</button>`];
     if (it.files && it.files.total) {
-      b.push(`<button class="small" data-action="links-files" data-id="${it.id}" data-name="${esc(it.name)}">${icon('list')}Файлы</button>`);
+      b.push(`<button type="button" class="small" data-action="links-files" data-id="${it.id}" data-name="${esc(it.name)}">${icon('list')}Файлы</button>`);
     }
     if (['waiting', 'limited', 'error', 'done_partial', 'paused'].includes(it.state)) {
-      b.push(`<button class="small" data-action="links-retry-now" data-id="${it.id}">${icon('refresh')}Попробовать сейчас</button>`);
+      b.push(`<button type="button" class="small" data-action="links-retry-now" data-id="${it.id}">${icon('refresh')}Попробовать сейчас</button>`);
     }
     if (it.state === 'done' || it.state === 'done_partial') {
-      b.push(`<button class="small" data-action="links-relist" data-id="${it.id}">${icon('list')}Проверить новые файлы</button>`);
+      b.push(`<button type="button" class="small" data-action="links-relist" data-id="${it.id}">${icon('list')}Проверить новые файлы</button>`);
     }
-    b.push(`<button class="small ghost" data-action="links-remove" data-id="${it.id}" data-name="${esc(it.name)}">` +
+    b.push(`<button type="button" class="small ghost" data-action="links-remove" data-id="${it.id}" data-name="${esc(it.name)}">` +
       `${icon('trash')}Убрать из списка</button>`);
     return b.join('');
   }
 
   // ── Список файлов выбранной ссылки: скачанные и нескачанные + CSV/TXT ──
-  const FILE_BADGE = {
-    downloaded: ['ok', 'скачан'], queued: ['', 'в очереди'], deferred: ['wait', 'ждёт Яндекса'],
-    failed: ['err', 'не скачался'], limited: ['wait', 'лимит Яндекса'],
-  };
   const lf = { linkId: null, linkName: '', status: 'not_downloaded', q: '', page: 1, limit: 100, data: null, at: 0, seq: 0 };
-  let lfTimer = null;
+  let cancelSearch = () => {};
 
   function lfParams(extra = {}) {
     const p = new URLSearchParams();
@@ -66,10 +62,20 @@
   }
 
   function syncLfExport() {
+    if (!lf.linkId) return;
+    if (App.FileTable) {
+      App.FileTable.syncExports({
+        csvEl: byId('links-export-csv'),
+        txtEl: byId('links-export-txt'),
+        baseUrl: '/api/links/files/export',
+        buildParams: lfParams,
+      });
+      return;
+    }
     const csv = byId('links-export-csv');
     const txt = byId('links-export-txt');
-    if (csv && lf.linkId) csv.href = `/api/links/files/export?${lfParams({ format: 'csv' })}`;
-    if (txt && lf.linkId) txt.href = `/api/links/files/export?${lfParams({ format: 'txt' })}`;
+    if (csv) csv.href = `/api/links/files/export?${lfParams({ format: 'csv' })}`;
+    if (txt) txt.href = `/api/links/files/export?${lfParams({ format: 'txt' })}`;
   }
 
   async function loadLinkFiles() {
@@ -101,9 +107,12 @@
       ['all', 'Все', cnt.all],
     ];
     if (cnt.limited || lf.status === 'limited') tabs.push(['limited', 'Лимит Яндекса', cnt.limited]);
-    App.html(byId('links-files-tabs'), tabs.map(([st, label, n]) =>
-      `<button type="button" class="seg-tab${lf.status === st ? ' active' : ''}" data-action="links-files-filter" data-status="${st}">` +
-      `${esc(label)}${n != null ? ` <span class="cnt">${fmt.num(n)}</span>` : ''}</button>`).join(''));
+    const FT = App.FileTable;
+    App.html(byId('links-files-tabs'), FT
+      ? FT.tabsHtml(tabs, lf.status, 'links-files-filter')
+      : tabs.map(([st, label, n]) =>
+        `<button type="button" class="seg-tab${lf.status === st ? ' active' : ''}" aria-pressed="${lf.status === st ? 'true' : 'false'}" data-action="links-files-filter" data-status="${st}">` +
+        `${esc(label)}${n != null ? ` <span class="cnt">${fmt.num(n)}</span>` : ''}</button>`).join(''));
     const body = byId('links-files-body');
     const pager = byId('links-files-pager');
     if (!d) { App.html(body, '<p class="muted">Загружаю…</p>'); App.html(pager, ''); return; }
@@ -115,37 +124,12 @@
       App.html(pager, '');
       return;
     }
-    const fmtWhen = (ts) => {
-      if (!ts) return '';
-      try {
-        return new Date(ts * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-      } catch (e) { return fmt.hhmm(ts); }
-    };
-    const rows = items.map((x) => {
-      const [cls, label] = FILE_BADGE[x.state] || ['', x.state_label || x.state];
-      const detail = x.state === 'downloaded'
-        ? (x.downloaded_at ? fmtWhen(x.downloaded_at) : 'уже в папке')
-        : (x.reason || (x.state === 'queued' ? 'ждёт своей очереди' : ''));
-      const dirLine = x.dir && x.dir !== '/' ? `<div class="file-path">${esc(x.dir)}</div>` : '';
-      return `<tr><td class="name">${esc(x.name)}${x.preview ? ' <span class="badge">есть превью</span>' : ''}${dirLine}</td><td>${x.size ? fmt.bytes(x.size) : '—'}</td>` +
-        `<td><span class="badge ${cls}">${esc(label)}</span></td><td class="small muted">${esc(detail)}</td></tr>`;
-    }).join('');
-    const prevScroll = body.querySelector ? body.querySelector('.scroll') : null;
-    const savedScrollTop = prevScroll ? prevScroll.scrollTop : 0;
-    App.html(body, `<div class="scroll"><table class="list"><thead><tr><th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th></tr></thead><tbody>${rows}</tbody></table></div>`);
-    if (savedScrollTop) {
-      const nextScroll = body.querySelector ? body.querySelector('.scroll') : null;
-      if (nextScroll) nextScroll.scrollTop = savedScrollTop;
-    }
-    const total = d.total || 0;
-    const from = (d.page - 1) * d.limit + 1;
-    const to = Math.min(total, from + items.length - 1);
-    App.html(pager, total > d.limit
-      ? `<span class="tiny">Показаны ${fmt.num(from)}–${fmt.num(to)} из ${fmt.num(total)}</span>` +
-        `<div class="row" style="gap:6px"><button type="button" class="small" data-action="links-files-page" data-page="${d.page - 1}"${d.page <= 1 ? ' disabled' : ''}>Назад</button>` +
-        `<span class="tiny">Стр. ${fmt.num(d.page)} из ${fmt.num(d.pages)}</span>` +
-        `<button type="button" class="small" data-action="links-files-page" data-page="${d.page + 1}"${d.page >= d.pages ? ' disabled' : ''}>Далее</button></div>`
-      : `<span class="tiny">Всего: ${fmt.files(total)}</span>`);
+    const rows = items.map((x) => FT.rowHtml(x)).join('');
+    FT.renderTable(body, {
+      headHtml: '<th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th>',
+      rowsHtml: rows,
+    });
+    App.html(pager, FT.pagerHtml(d, items.length, 'links-files-page'));
   }
 
   // Карточки по id: обновляются только изменившиеся части — кнопки не пересоздаются на каждом опросе
@@ -183,25 +167,23 @@
   }
 
   function beatHtml(L, now) {
-    if (L.state === 'waiting') {
-      return `<span class="heartbeat">${icon('clock')}Ждём Яндекса${L.next_retry_at ? ` — следующая попытка в ${esc(fmt.hhmm(L.next_retry_at))}` : ''}</span>`;
-    }
-    if (!L.running) return L.state === 'paused' ? `<span class="heartbeat">${icon('hourglass')}На паузе</span>` : '';
-    if (!L.last_activity_at) return `<span class="heartbeat">${icon('activity')}Запускаю…</span>`;
-    const ago = now - L.last_activity_at;
-    if (ago > STALE_SEC) {
-      return `<span class="heartbeat stale">${icon('hourglass')}Последний отклик ${esc(fmt.ago(ago, L.last_activity_at))} — ` +
-        'Яндекс отвечает медленно или качается большой файл</span>';
-    }
-    return `<span class="heartbeat">${icon('activity')}Программа работает · последнее действие ${esc(fmt.ago(ago, L.last_activity_at))}</span>`;
+    return App.heartbeatHtml({
+      running: !!L.running,
+      lastActivityAt: L.last_activity_at,
+      now,
+      staleSec: STALE_SEC,
+      waiting: L.state === 'waiting',
+      nextRetryAt: L.next_retry_at,
+      paused: L.state === 'paused',
+    });
   }
 
   function actionsHtml(L) {
     if (L.running) {
-      return (L.state === 'waiting' ? `<button class="small" data-action="links-retry-now">${icon('refresh')}Попробовать сейчас</button>` : '') +
-        `<button class="small" data-action="links-stop">${icon('stop')}Остановить</button>`;
+      return (L.state === 'waiting' ? `<button type="button" class="small" data-action="links-retry-now">${icon('refresh')}Попробовать сейчас</button>` : '') +
+        `<button type="button" class="small" data-action="links-stop">${icon('stop')}Остановить</button>`;
     }
-    return L.state === 'paused' ? `<button class="small primary" data-action="links-resume">${icon('play')}Продолжить</button>` : '';
+    return L.state === 'paused' ? `<button type="button" class="small primary" data-action="links-resume">${icon('play')}Продолжить</button>` : '';
   }
 
   App.screens.links = {
@@ -216,7 +198,7 @@
           <form class="link-form" id="links-form" autocomplete="off">
             <label class="sr-only" for="links-url">Публичная ссылка Яндекс Диска</label>
             <input type="text" id="links-url" spellcheck="false" inputmode="url" placeholder="https://disk.yandex.ru/d/…">
-            <button class="primary" data-action="links-add" id="links-add-btn">${icon('download')}Скачать</button>
+            <button type="submit" class="primary" data-action="links-add" id="links-add-btn">${icon('download')}Скачать</button>
           </form>
           <p class="tiny" id="links-note" style="margin-top:10px">Файлы лягут в папку «_ссылки» внутри папки скачивания, с теми же
             подпапками, что по ссылке. В альбомах к именам добавляется ID фото, чтобы сохранить файлы с одинаковыми именами.
@@ -226,14 +208,15 @@
             <div class="row" id="links-actions"></div></div>
           <div id="links-problem"></div>
           <p class="empty" id="links-empty">${icon('info')}Пока нет ссылок — вставьте ссылку выше и нажмите «Скачать».</p>
-          <div class="stack" id="links-list"></div></div>
+          <div class="stack" id="links-list"></div>
+          <div id="links-whisper"></div></div>
         <div class="card hidden" id="links-files-card"><div class="card-head"><span class="icon-box info">${icon('list')}</span>
             <div class="grow"><h2 id="links-files-title">Файлы ссылки</h2>
               <span class="tiny">Скачанные и ещё не скачанные файлы по этой ссылке</span></div>
             <button type="button" class="small ghost" data-action="links-files-close">${icon('x')}Скрыть</button></div>
           <div class="seg-tabs" id="links-files-tabs"></div>
           <div class="files-toolbar">
-            <div class="search-wrap">${icon('search')}<input type="search" id="links-files-q" placeholder="Поиск по имени или пути…" autocomplete="off" spellcheck="false"></div>
+            <div class="search-wrap">${icon('search')}<input type="search" id="links-files-q" aria-label="Поиск по имени или пути" placeholder="Поиск по имени или пути…" autocomplete="off" spellcheck="false"></div>
             <a class="btn small" id="links-export-csv" href="#">${icon('download')}Скачать CSV</a>
             <a class="btn small ghost" id="links-export-txt" href="#">${icon('file')}TXT</a>
           </div>
@@ -243,23 +226,18 @@
             <div class="grow"><h3>Куда скачивается</h3></div></div>
           <div class="path-box">${icon('drive')}<code id="links-folder"></code></div>
           <div class="row" style="margin-top:14px">
-            <button data-action="links-open">${icon('folder')}Открыть папку</button>
-            <button data-action="copy-path" id="links-copy">${icon('copy')}Скопировать путь</button>
+            <button type="button" data-action="links-open">${icon('folder')}Открыть папку</button>
+            <button type="button" data-action="copy-path" id="links-copy">${icon('copy')}Скопировать путь</button>
           </div></div>
         </div>`;
       // Enter в поле ссылки нажимает «Скачать» сам (кнопка — первая в форме); отправку формы гасим
       byId('links-form').addEventListener('submit', (e) => e.preventDefault());
-      const qEl = byId('links-files-q');
-      if (qEl && qEl.addEventListener) {
-        qEl.addEventListener('input', () => {
-          clearTimeout(lfTimer);
-          lfTimer = setTimeout(() => {
-            lf.q = (qEl.value || '').trim();
-            lf.page = 1;
-            loadLinkFiles();
-          }, 280);
-        });
-      }
+      const bound = App.FileTable.bindSearch(byId('links-files-q'), (q) => {
+        lf.q = q;
+        lf.page = 1;
+        loadLinkFiles();
+      });
+      cancelSearch = bound.cancel;
     },
     update(s) {
       const L = s.links || { items: [], state: 'idle' };
@@ -268,19 +246,46 @@
       App.html(byId('links-actions'), actionsHtml(L));
       App.html(byId('links-problem'), L.problem ? `<div class="banner action"><span class="b-icon">${icon('alert')}</span><div>
           <h3>${esc(L.problem.text)}</h3><p>Освободите место или выберите другую папку — скачивание продолжится с того же места.</p>
-          <div class="row actions"><button class="primary" data-action="links-resume">${icon('play')}Попробовать снова</button>
-          <button data-action="go-access" data-field="folder">${icon('folder')}Выбрать другую папку</button></div></div></div>` : '');
+          <div class="row actions"><button type="button" class="primary" data-action="links-resume">${icon('play')}Попробовать снова</button>
+          <button type="button" data-action="go-access" data-field="folder">${icon('folder')}Выбрать другую папку</button></div></div></div>` : '');
+      const offline = !!App.state.offline;
       const items = L.items || [];
       paintList(items);
+      const addBtn = byId('links-add-btn');
+      if (addBtn) {
+        if (offline) {
+          if (!addBtn.disabled) {
+            addBtn.disabled = true;
+            if (addBtn.dataset) addBtn.dataset.offDis = '1';
+          }
+        } else if (addBtn.dataset && addBtn.dataset.offDis === '1') {
+          delete addBtn.dataset.offDis;
+          addBtn.disabled = false;
+        }
+      }
+      if (offline) {
+        for (const boxId of ['links-actions', 'links-list']) {
+          const box = byId(boxId);
+          if (box && typeof box.querySelectorAll === 'function') {
+            for (const b of box.querySelectorAll('button')) b.disabled = true;
+          }
+        }
+      }
+      const whisperEl = byId('links-whisper');
+      if (whisperEl) {
+        const allDone = items.length > 0 && !L.running && items.every((it) => it.state === 'done');
+        App.html(whisperEl, (allDone && App.quietWhisper)
+          ? App.quietWhisper('Все файлы по ссылкам сохранены локально.')
+          : '');
+      }
       if (lf.linkId) {
         if (!items.some((it) => Number(it.id) === Number(lf.linkId))) {
-          clearTimeout(lfTimer);
-          lfTimer = null;
+          cancelSearch();
           lf.linkId = null;
           lf.data = null;
           ++lf.seq;
           paintLinkFiles();
-        } else if (Date.now() - lf.at > 30000) {
+        } else if (!offline && Date.now() - lf.at > 30000) {
           loadLinkFiles();
         }
       }
@@ -328,8 +333,7 @@
   });
 
   App.action('links-files', (btn) => {
-    clearTimeout(lfTimer);
-    lfTimer = null;
+    cancelSearch();
     lf.linkId = Number(btn.dataset.id) || null;
     lf.linkName = btn.dataset.name || '';
     lf.status = 'not_downloaded';
@@ -344,8 +348,7 @@
     if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
   App.action('links-files-close', () => {
-    clearTimeout(lfTimer);
-    lfTimer = null;
+    cancelSearch();
     ++lf.seq;
     lf.linkId = null;
     lf.data = null;

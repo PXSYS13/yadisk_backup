@@ -211,8 +211,13 @@ def _select_boundary_indices(
         idx_l = np.argsort(-later.q_weights)[:n_l].tolist()
         return idx_e, idx_l
 
-    assert earlier.max_ts is not None and later.min_ts is not None
-    assert earlier.min_ts is not None and later.max_ts is not None
+    if (
+        earlier.max_ts is None
+        or later.min_ts is None
+        or earlier.min_ts is None
+        or later.max_ts is None
+    ):
+        raise RuntimeError("Внутренняя ошибка: отсутствуют временные метки для датированных лиц")
 
     # Если интервалы последовательны (или почти не пересекаются), берём хвост earlier и начало later.
     # Если один кластер вложен во временной интервал другого, берём ближайшие по времени к границе перекрытия.
@@ -226,7 +231,8 @@ def _select_boundary_indices(
 
     def dist_to_later(i: int) -> tuple[float, float]:
         ts = earlier.q_ts[i]
-        assert ts is not None
+        if ts is None:
+            raise RuntimeError(f"Внутренняя ошибка: отсутствует временная метка у лица #{i}")
         if ts < l_min:
             d = l_min - ts
         elif ts > l_max:

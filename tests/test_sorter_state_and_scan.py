@@ -220,3 +220,185 @@ def test_utils_sanitize_security_and_file_time(tmp_path: Path) -> None:
         assert paths.CROPS_DIR.is_dir()
     finally:
         paths.configure_data_dir(old_data)
+
+
+def test_upsert_media_file_change_resets_sha256_and_deletes_faces(tmp_path: Path) -> None:
+    """C2: изменение size/mtime_ns в upsert_media_file сбрасывает sha256 и удаляет устаревшие лица."""
+    with SorterState(tmp_path / "c2.db") as st:
+        img_path = str(tmp_path / "changed.jpg")
+        mid, changed = st.upsert_media_file(
+            local_path=img_path,
+            rel_path="changed.jpg",
+            source_root=str(tmp_path),
+            media_kind="photo",
+            size=1000,
+            mtime_ns=1_700_000_000_000_000_000,
+            partial_hash="h1",
+            shot_ts=1_700_000_000.0,
+            date_source="exif",
+            scan_status="scanned",
+        )
+        assert changed is True
+        st.update_media_sha256(mid, "deadbeef" * 8)
+
+        v1 = np.zeros(512, dtype=np.float32)
+        v1[0] = 1.0
+        v2 = np.zeros(512, dtype=np.float32)
+        v2[1] = 1.0
+        fids = st.replace_faces_for_media(
+            mid,
+            [
+                {
+                    "frame_ms": 0,
+                    "bbox": [0, 0, 50, 50],
+                    "kps": [[10, 10]] * 5,
+                    "det_score": 0.99,
+                    "quality_score": 0.9,
+                    "embedding": v1,
+                },
+                {
+                    "frame_ms": 0,
+                    "bbox": [60, 0, 110, 50],
+                    "kps": [[70, 10]] * 5,
+                    "det_score": 0.98,
+                    "quality_score": 0.85,
+                    "embedding": v2,
+                },
+            ],
+        )
+        pid = st.create_person(name="Тест", is_named=True, cover_face_id=fids[0])
+        assert st.get_cannot_link_face_pairs()
+
+        # Файл изменился по размеру -> sha256 очищается, лица и их constraints удаляются атомарно
+        mid2, changed2 = st.upsert_media_file(
+            local_path=img_path,
+            rel_path="changed.jpg",
+            source_root=str(tmp_path),
+            media_kind="photo",
+            size=2048,
+            mtime_ns=1_700_000_000_000_000_000,
+            partial_hash="h2",
+            shot_ts=1_700_000_000.0,
+            date_source="exif",
+            scan_status="pending",
+        )
+        assert mid2 == mid
+        assert changed2 is True
+        row = st.get_media(mid)
+        assert row is not None
+        assert row["sha256"] == ""
+        assert st.list_faces(media_id=mid) == []
+        assert st.get_cannot_link_face_pairs() == set()
+        person = st.get_person(pid)
+        assert person is not None and person["cover_face_id"] is None
+
+        # Повторный тест на изменение только mtime_ns
+        st.update_media_sha256(mid, "cafebabe" * 8)
+        st.replace_faces_for_media(
+            mid,
+            [
+                {
+                    "frame_ms": 0,
+                    "bbox": [0, 0, 50, 50],
+                    "kps": [[10, 10]] * 5,
+                    "det_score": 0.99,
+                    "quality_score": 0.9,
+                    "embedding": v1,
+                }
+            ],
+        )
+        st.mark_media_scanned(mid)
+        _, changed3 = st.upsert_media_file(
+            local_path=img_path,
+            rel_path="changed.jpg",
+            source_root=str(tmp_path),
+            media_kind="photo",
+            size=2048,
+            mtime_ns=1_700_000_999_000_000_000,
+            partial_hash="h3",
+            shot_ts=1_700_000_000.0,
+            date_source="exif",
+            scan_status="pending",
+        )
+        assert changed3 is True
+        row3 = st.get_media(mid)
+        assert row3 is not None and row3["sha256"] == ""
+        assert st.list_faces(media_id=mid) == []
+
+
+def test_sorter_state_closes_connection_on_pragma_or_schema_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H14: при ошибке PRAGMA или _init_schema SQLite-соединение гарантированно закрывается."""
+    import sqlite3
+
+    closed_flags: list[bool] = []
+
+    class _FailPragmaConn:
+        row_factory = None
+
+        def execute(self, sql: str, *_a: object, **_kw: object) -> object:
+            if "PRAGMA" in sql:
+                raise sqlite3.OperationalError("disk I/O error")
+            return self
+
+        def close(self) -> None:
+            closed_flags.append(True)
+
+    monkeypatch.setattr("sorter.state.sqlite3.connect", lambda *_a, **_kw: _FailPragmaConn())
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        SorterState(tmp_path / "fail_pragma.db")
+    assert closed_flags == [True]
+
+
+def test_validate_dir_safe_policy_reserved_names_and_sqlite_disk_error(tmp_path: Path) -> None:
+    """H-1, L5, M6: валидация опасных/проектных путей, _WIN_RESERVED и is_sqlite_disk_error."""
+    import sqlite3
+
+    from sorter.utils import is_sqlite_disk_error
+    from webapp import paths as app_paths
+
+    project_dir = app_paths.PROJECT
+    for bad in (
+        "C:\\",
+        "C:\\Windows",
+        os.path.expanduser("~"),
+        str(project_dir),
+        str(project_dir / "webapp"),
+        str(project_dir.parent),
+        "relative/photos",
+        r"\\server\share\photos",
+        r"\\.\pipe\test",
+    ):
+        with pytest.raises(ValueError):
+            validate_dir_safe(bad)
+
+    # tmp_path и PROJECT/downloads разрешены
+    assert validate_dir_safe(str(tmp_path / "photos"))
+    assert validate_dir_safe(str(project_dir / "downloads"))
+    assert validate_dir_safe(str(project_dir / "downloads" / "sub"))
+
+    # L5: расширенный набор зарезервированных имён из utils._WIN_RESERVED
+    assert sanitize_segment("COM0") == "COM0_"
+    assert sanitize_segment("CONIN$") == "CONIN$_"
+
+    # M6: database is locked — не дисковая ошибка
+    assert is_sqlite_disk_error(sqlite3.OperationalError("database is locked")) is False
+    assert is_sqlite_disk_error(sqlite3.OperationalError("database or disk is full")) is True
+
+
+def test_sorter_mp4_box_loop_capped_at_max_boxes(tmp_path: Path) -> None:
+    """M11: _read_mp4_mvhd_time ограничивает обход атомов MAX_MP4_BOXES."""
+    from sorter.media_scan import MAX_MP4_BOXES, _read_mp4_mvhd_time
+
+    mp4 = tmp_path / "many_boxes.mp4"
+    mp4_ts = int(calendar.timegm((2024, 3, 20, 10, 0, 0)))
+    ftyp = struct.pack(">I4s4sI4s", 20, b"ftyp", b"isom", 512, b"isom")
+    dummy = struct.pack(">I4s", 8, b"free") * (MAX_MP4_BOXES + 10)
+    mp4_ctime = mp4_ts + 2_082_844_800
+    mvhd_body = struct.pack(">B3sIIII", 0, b"\x00\x00\x00", mp4_ctime, mp4_ctime, 1000, 5000)
+    mvhd = struct.pack(">I4s", 8 + len(mvhd_body), b"mvhd") + mvhd_body
+    moov = struct.pack(">I4s", 8 + len(mvhd), b"moov") + mvhd
+    mp4.write_bytes(ftyp + dummy + moov)
+
+    assert _read_mp4_mvhd_time(str(mp4)) is None

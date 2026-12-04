@@ -153,3 +153,105 @@ def test_downloads_wait_for_a_running_sort(client, monkeypatch):
     res = client.post("/api/rescue/start").json()
     assert res["ok"] is False and "сортировк" in res["msg"]
     assert client.post("/api/config/download_dir", json={"download_dir": "/tmp/x"}).status_code == 409
+
+
+def test_csrf_guard_security_headers_referer_and_form_content_types(client):
+    """Referrer-Policy на всех ответах; чужой Referer и простые HTML-формы без доверенного заголовка блокируются."""
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert r_index.headers.get("referrer-policy") == "no-referrer"
+    csp = r_index.headers.get("content-security-policy") or ""
+    assert "default-src 'self'" in csp and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+
+    # /guide сохраняет свой собственный CSP
+    r_guide = client.get("/guide")
+    if r_guide.status_code == 200:
+        assert r_guide.headers.get("referrer-policy") == "no-referrer"
+        assert "default-src 'none'" in (r_guide.headers.get("content-security-policy") or "")
+
+    # Чужой Referer на POST -> 403
+    assert client.post("/api/start/stop", headers={"Referer": "https://evil.example/page"}).status_code == 403
+    # Свой Referer -> проходит middleware
+    assert client.post("/api/start/stop", headers={"Referer": "http://localhost:8000/"}).status_code == 200
+
+    # Простые HTML-формы без Origin / Sec-Fetch-Site: same-origin / X-Yadisk-UI: 1 -> 403
+    for ctype in ("application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "text/plain; charset=utf-8"):
+        r = client.post("/api/start/stop", content=b"a=1", headers={"Content-Type": ctype})
+        assert r.status_code == 403, ctype
+
+    # С доверенным заголовком — проходит
+    assert client.post(
+        "/api/start/stop",
+        content=b"a=1",
+        headers={"Content-Type": "text/plain", "X-Yadisk-UI": "1"},
+    ).status_code == 200
+    assert client.post(
+        "/api/start/stop",
+        content=b"a=1",
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Sec-Fetch-Site": "same-origin"},
+    ).status_code == 200
+
+
+def test_pages_reads_app_version_dynamically_from_utils(client, monkeypatch):
+    """pages.py читает utils.APP_VERSION динамически через модуль."""
+    monkeypatch.setattr(utils, "APP_VERSION", "9.8.7-test")
+    assert client.get("/api/hello").json()["version"] == "9.8.7-test"
+    assert "9.8.7-test" in client.get("/").text
+
+
+def test_inside_program_blocks_parent_project_and_arbitrary_subdirs_but_allows_downloads(client, tmp_path, monkeypatch):
+    """Нельзя выбрать папку программы, её родителя или произвольную подпапку кроме downloads."""
+    fake_proj = tmp_path / "app_root"
+    (fake_proj / "downloads" / "sub").mkdir(parents=True)
+    (fake_proj / "custom_dir").mkdir(parents=True)
+    monkeypatch.setattr(webapp.paths, "PROJECT", fake_proj)
+
+    for bad in (fake_proj, tmp_path, fake_proj / "custom_dir", fake_proj / "logs"):
+        r = client.post("/api/config/download_dir", json={"download_dir": str(bad)})
+        assert r.status_code == 400, bad
+        ok_org, _ = webapp.control.is_safe_organize_path(str(bad))
+        assert not ok_org, bad
+
+    for good in (fake_proj / "downloads", fake_proj / "downloads" / "sub"):
+        r = client.post("/api/config/download_dir", json={"download_dir": str(good)})
+        assert r.status_code == 200, good
+        ok_org, _ = webapp.control.is_safe_organize_path(str(good))
+        assert ok_org, good
+
+
+def test_support_scrub_and_info_hide_secrets_home_and_create_no_dbs(monkeypatch):
+    """Отчёт для поддержки вырезает токены/куки/путь <HOME>/логин и не создаёт отсутствующие БД."""
+    from pathlib import Path
+
+    home = str(Path.home())
+    with webapp.access._token_cache_lock:
+        webapp.access._token_check_cache["token"] = "y0_1234567890"
+        webapp.access._token_check_cache["ts"] = 9999999999.0
+        webapp.access._token_check_cache["data"] = {
+            "ok": True,
+            "account": {"login": "alice_secret_login", "used": 10, "total": 100},
+        }
+    sample = (
+        f"token=AQAA1234567890 sessguard=SG_VAL yandex_login=bob_user L=L_COOKIE_VAL\n"
+        f"Cookie: Session_id=abc; foo=bar\n"
+        f"path={home}\\Documents\\a.jpg user=alice_secret_login"
+    )
+    scrubbed = webapp.logs._scrub_support_text(sample)
+    for secret in ("AQAA1234567890", "SG_VAL", "bob_user", "L_COOKIE_VAL", "Session_id=abc", home, "alice_secret_login"):
+        assert secret not in scrubbed, f"leaked {secret!r} in {scrubbed!r}"
+    assert "<HOME>" in scrubbed
+
+    # support_info() не создаёт ни одной отсутствующей БД и скрывает логин и <HOME>
+    monkeypatch.setenv("YA_DISK_TOKEN", "y0_1234567890")
+    monkeypatch.setenv("DOWNLOAD_DIR", str(Path.home() / "yadisk_dl"))
+    info = webapp.logs.support_info()
+    assert info["config"]["login"] == "<REDACTED>"
+    assert home not in info["config"]["download_dir"]
+    for db_path in (
+        webapp.paths.DB_FILE,
+        webapp.paths.UNLIM_DB_FILE,
+        webapp.paths.LINKS_DB_FILE,
+        webapp.paths.UPLOAD_DB_FILE,
+        webapp.paths.PEOPLE_DB_FILE,
+    ):
+        assert not db_path.exists(), f"support_info created {db_path}"

@@ -5,16 +5,18 @@
   const App = window.App;
   const { esc, fmt, byId } = App;
 
+  const FILES_LIMIT = 50;
   let upStatus = null;
   let filesFilter = 'all';
   let filesSearch = '';
   let filesOffset = 0;
+  let filesTotal = 0;
   let lastFetchAt = 0;
   let fetchInFlight = false;
   let pendingForce = false;
   let wasRunning = false;
-  let filesLoading = false;
-  let filesAgain = false;
+  let prevUploaded = null;
+  let cancelUpSearch = () => {};
   let prefillPath = '';
   const dirtyFields = new Set();
 
@@ -39,13 +41,35 @@
     return `<span class="${cls}">${esc(label)}</span>`;
   }
 
+  const UPLOAD_MUT_IDS = ['up-pick-btn', 'up-scan-btn', 'up-start-btn', 'up-stop-btn', 'up-save-btn', 'up-retry-btn', 'up-reset-btn'];
+  function applyOfflineUpload(offline) {
+    for (const id of UPLOAD_MUT_IDS) {
+      const btn = byId(id);
+      if (!btn) continue;
+      if (offline) {
+        if (!btn.disabled) {
+          btn.disabled = true;
+          if (btn.dataset) btn.dataset.offDis = '1';
+        }
+      } else if (btn.dataset && btn.dataset.offDis === '1') {
+        delete btn.dataset.offDis;
+        btn.disabled = false;
+      }
+    }
+  }
+
   async function refreshUploadStatus(force = false) {
+    if (!force && App.state.offline) {
+      applyOfflineUpload(true);
+      return;
+    }
     if (fetchInFlight) {
       if (force) pendingForce = true;
       return;
     }
     const now = Date.now();
-    if (!force && now - lastFetchAt < 1200) return;
+    const minGap = (upStatus && upStatus.running) ? 1200 : 5000;
+    if (!force && now - lastFetchAt < minGap) return;
     fetchInFlight = true;
     try {
       do {
@@ -54,9 +78,12 @@
         if (pendingForce) continue;
         if (res.ok && res.data) {
           const prevRunning = wasRunning;
+          const prevUp = prevUploaded;
           upStatus = res.data;
           lastFetchAt = Date.now();
           wasRunning = !!upStatus.running;
+          const curUp = Number(((upStatus.stats || {}).uploaded) || 0);
+          prevUploaded = curUp;
           paintUpload();
           if (prevRunning && !wasRunning) {
             const phase = (upStatus.live && upStatus.live.phase) || upStatus.mode || 'done';
@@ -67,6 +94,8 @@
             } else {
               App.toast(upStatus.message || 'Готово', 'ok');
             }
+            loadUploadFiles();
+          } else if (wasRunning && prevUp !== null && curUp !== prevUp) {
             loadUploadFiles();
           }
         } else if (!res.ok) {
@@ -79,45 +108,62 @@
     }
   }
 
-  async function loadUploadFiles() {
-    // Фильтр поменяли, пока грузился прежний список: загрузить ещё раз, когда тот закончится
-    if (filesLoading) { filesAgain = true; return; }
-    filesLoading = true;
-    filesAgain = false;
-    try {
-      const params = new URLSearchParams({
-        status: filesFilter,
-        search: filesSearch,
-        offset: String(filesOffset),
-        limit: '50',
-      });
-      const res = await App.api.get(`/api/upload/files?${params.toString()}`);
-      const tbody = byId('up-files-tbody');
-      const countEl = byId('up-files-count');
-      if (!tbody || !countEl) return;
-      if (!res.ok || !res.data) {
-        App.text(countEl, res.error || 'Не удалось загрузить список файлов');
-        return;
-      }
-      const items = res.data.items || [];
-      const total = res.data.total || 0;
-      App.text(countEl, `Показано ${items.length} из ${fmt.num(total)}`);
-      if (!items.length) {
-        App.html(tbody, '<tr><td colspan="5" class="muted">Файлов по выбранному фильтру нет.</td></tr>');
-        return;
-      }
-      App.html(tbody, items.map((row) => `<tr>
-        <td class="name">${esc(row.rel_path || '')}</td>
-        <td>${row.media_kind === 'video' ? 'Видео' : 'Фото'}</td>
-        <td>${esc(fmt.bytes(row.size || 0))}</td>
-        <td>${statusPill(row.status)}</td>
-        <td class="tiny">${esc(row.error || row.remote_id || '')}</td>
-      </tr>`).join(''));
-    } finally {
-      filesLoading = false;
-      if (filesAgain) loadUploadFiles();
+  const loadUploadFiles = App.coalesce(async () => {
+    const params = new URLSearchParams({
+      status: filesFilter,
+      search: filesSearch,
+      offset: String(filesOffset),
+      limit: String(FILES_LIMIT),
+    });
+    const res = await App.api.get(`/api/upload/files?${params.toString()}`);
+    const tbody = byId('up-files-tbody');
+    const countEl = byId('up-files-count');
+    const pageInfoEl = byId('up-files-page-info');
+    const prevBtn = byId('up-files-prev');
+    const nextBtn = byId('up-files-next');
+    if (!tbody || !countEl) return;
+    if (!res.ok || !res.data) {
+      App.text(countEl, res.error || 'Не удалось загрузить список файлов');
+      if (prevBtn) prevBtn.disabled = true;
+      if (nextBtn) nextBtn.disabled = true;
+      return;
     }
-  }
+    const items = res.data.items || [];
+    const total = Number(res.data.total) || 0;
+    filesTotal = total;
+    if (filesOffset > 0 && filesOffset >= total) {
+      filesOffset = total > 0 ? Math.floor((total - 1) / FILES_LIMIT) * FILES_LIMIT : 0;
+      if (total > 0) {
+        loadUploadFiles();
+        return;
+      }
+    }
+    const from = total && items.length ? filesOffset + 1 : 0;
+    const to = Math.min(total, filesOffset + items.length);
+    App.text(countEl, total && items.length
+      ? `Показано ${fmt.num(from)}–${fmt.num(to)} из ${fmt.num(total)}`
+      : `Показано 0 из ${fmt.num(total)}`);
+    const page = Math.floor(filesOffset / FILES_LIMIT) + 1;
+    const pages = Math.max(1, Math.ceil(total / FILES_LIMIT));
+    if (pageInfoEl) {
+      App.text(pageInfoEl, total > FILES_LIMIT
+        ? `Стр. ${fmt.num(page)} из ${fmt.num(pages)}`
+        : `Всего: ${fmt.files(total)}`);
+    }
+    if (prevBtn) prevBtn.disabled = filesOffset <= 0;
+    if (nextBtn) nextBtn.disabled = filesOffset + items.length >= total;
+    if (!items.length) {
+      App.html(tbody, '<tr><td colspan="5" class="muted">Файлов по выбранному фильтру нет.</td></tr>');
+      return;
+    }
+    App.html(tbody, items.map((row) => `<tr>
+      <td class="name">${esc(row.rel_path || '')}</td>
+      <td>${row.media_kind === 'video' ? 'Видео' : 'Фото'}</td>
+      <td>${esc(fmt.bytes(row.size || 0))}</td>
+      <td>${statusPill(row.status)}</td>
+      <td class="tiny">${esc(row.error || row.remote_id || '')}</td>
+    </tr>`).join(''));
+  });
 
   function paintUpload() {
     const st = upStatus;
@@ -191,6 +237,7 @@
     byId('up-stop-btn').classList.toggle('hidden', !running);
     byId('up-retry-btn').disabled = running || !(stats.failed > 0);
     byId('up-reset-btn').disabled = running;
+    applyOfflineUpload(!!App.state.offline);
 
     // Прогресс и счётчики
     const phaseMap = {
@@ -230,6 +277,15 @@
           <span class="tiny">${esc(ev.at || '')}</span> <span>${esc(ev.text || '')}</span>
         </div>`).join('')
       : '<p class="tiny">События появятся после сканирования или запуска загрузки.</p>');
+
+    const whisperEl = byId('up-whisper');
+    if (whisperEl) {
+      const donePhase = (live.phase || st.mode || '') === 'done';
+      const uploadedCnt = Number(stats.uploaded || 0);
+      App.html(whisperEl, (!running && donePhase && uploadedCnt > 0 && App.quietWhisper)
+        ? App.quietWhisper(`Загружено в Безлимит: ${fmt.files(uploadedCnt)}.`)
+        : '');
+    }
   }
 
   App.uploadPrefillDir = (dirPath) => {
@@ -238,6 +294,7 @@
     if (inp && prefillPath) {
       inp.value = prefillPath;
       prefillPath = '';
+      dirtyFields.add('source_dir');
     }
   };
 
@@ -294,23 +351,24 @@
             <progress id="up-progress" class="bar-native" value="0" max="100"></progress>
             <div class="stats-grid" id="up-kpis" style="margin-top:14px"></div>
             <div class="feed-box" id="up-events" style="margin-top:14px"></div>
+            <div id="up-whisper"></div>
           </div>
 
           <div class="card">
             <div class="card-head">
               <span class="icon-box">${App.icon('list')}</span>
               <div class="grow"><h2>Очередь файлов</h2><p class="tiny" id="up-files-count">Нажмите «Обновить список»</p></div>
-              <a class="btn-link" href="/api/upload/export.csv" target="_blank" rel="noopener">Скачать CSV</a>
+              <a class="btn small" href="/api/upload/export.csv" target="_blank" rel="noopener">${App.icon('download')}Скачать CSV</a>
             </div>
             <div class="row" style="margin-bottom:10px">
-              <select id="up-filter-status">
+              <select id="up-filter-status" aria-label="Фильтр по статусу">
                 <option value="all">Все статусы</option>
                 <option value="pending">В очереди</option>
                 <option value="uploaded">Загружены</option>
                 <option value="skipped">Пропущены / уже в облаке</option>
                 <option value="failed">С ошибкой</option>
               </select>
-              <input type="text" id="up-filter-search" class="grow" placeholder="Поиск по имени файла…">
+              <div class="search-wrap grow">${App.icon('search')}<input type="search" id="up-filter-search" aria-label="Поиск по имени файла" placeholder="Поиск по имени файла…" autocomplete="off" spellcheck="false"></div>
               <button type="button" data-action="up-load-files" id="up-load-files-btn">${App.icon('refresh')}Обновить список</button>
             </div>
             <div class="table-wrap">
@@ -318,6 +376,13 @@
                 <thead><tr><th>Файл</th><th>Тип</th><th>Размер</th><th>Статус</th><th>Комментарий</th></tr></thead>
                 <tbody id="up-files-tbody"><tr><td colspan="5" class="muted">Список пока не загружен.</td></tr></tbody>
               </table>
+            </div>
+            <div class="pager" id="up-files-pager">
+              <span class="tiny" id="up-files-page-info"></span>
+              <div class="row" style="gap:6px">
+                <button type="button" class="small" id="up-files-prev" data-action="up-files-page" data-dir="prev" disabled>Назад</button>
+                <button type="button" class="small" id="up-files-next" data-action="up-files-page" data-dir="next" disabled>Далее</button>
+              </div>
             </div>
           </div>
         </div>`;
@@ -333,8 +398,18 @@
         filesOffset = 0;
         loadUploadFiles();
       });
-      byId('up-filter-search').addEventListener('keydown', (ev) => {
+      const searchInp = byId('up-filter-search');
+      if (App.FileTable && typeof App.FileTable.bindSearch === 'function') {
+        const bound = App.FileTable.bindSearch(searchInp, (q) => {
+          filesSearch = q;
+          filesOffset = 0;
+          loadUploadFiles();
+        }, 180);
+        cancelUpSearch = bound && typeof bound.cancel === 'function' ? bound.cancel : () => {};
+      }
+      searchInp.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter') {
+          cancelUpSearch();
           filesSearch = ev.target.value.trim();
           filesOffset = 0;
           loadUploadFiles();
@@ -345,8 +420,14 @@
       refreshUploadStatus(true);
       loadUploadFiles();
     },
+    hide() {
+      cancelUpSearch();
+    },
     update() {
+      const offline = !!App.state.offline;
+      if (!offline) applyOfflineUpload(false);
       refreshUploadStatus(false);
+      if (offline) applyOfflineUpload(true);
     },
   };
 
@@ -454,6 +535,22 @@
   App.action('up-load-files', () => {
     filesSearch = (byId('up-filter-search').value || '').trim();
     filesOffset = 0;
+    loadUploadFiles();
+  });
+
+  App.action('up-files-page', (btn) => {
+    const dir = btn.dataset.dir;
+    if (dir === 'prev') {
+      if (filesOffset <= 0) return;
+      filesOffset = Math.max(0, filesOffset - FILES_LIMIT);
+    } else if (dir === 'next') {
+      if (filesOffset + FILES_LIMIT >= filesTotal) return;
+      filesOffset += FILES_LIMIT;
+    } else {
+      const p = Number(btn.dataset.page);
+      if (!p || p < 1) return;
+      filesOffset = (p - 1) * FILES_LIMIT;
+    }
     loadUploadFiles();
   });
 })();

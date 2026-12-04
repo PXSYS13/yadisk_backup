@@ -94,3 +94,20 @@ def test_failed_thumb_leaves_no_temp_file(folder, monkeypatch):
     monkeypatch.setattr(webapp.gallery.os, "replace", busy)
     assert webapp.gallery._thumb(src, 320) is None
     assert list(webapp.paths.UNLIM_THUMBS_DIR.glob("*.tmp")) == []
+
+
+def test_windows_replace_race_returns_existing_thumb_and_cleans_tmp(folder, monkeypatch):
+    """Если параллельный запрос успел создать превью до os.replace, возвращаем готовый файл и удаляем .tmp."""
+    pytest.importorskip("PIL.Image")
+    src = folder / "_unlim" / "race.jpg"
+    _jpeg(src)
+
+    def race_replace(tmp_path, dst_path):
+        # Имитируем, что второй поток уже успел записать dst_path, а наш replace получил PermissionError
+        dst_path.write_bytes(b"READY_THUMB")
+        raise PermissionError("занято другим запросом")
+
+    monkeypatch.setattr(webapp.gallery.os, "replace", race_replace)
+    got = webapp.gallery._thumb(src, 320)
+    assert got is not None and got.read_bytes() == b"READY_THUMB"
+    assert list(webapp.paths.UNLIM_THUMBS_DIR.glob("*.tmp")) == []

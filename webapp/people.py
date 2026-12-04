@@ -16,7 +16,10 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from webapp.tasks import tm
+from webapp import control as control_mod
+from webapp import rescue as rescue_mod
+from webapp import tasks as tasks_mod
+from webapp.tasks import check_not_frozen
 
 log = logging.getLogger("webui.people")
 router = APIRouter(prefix="/api/people", tags=["people"])
@@ -71,6 +74,11 @@ except ImportError as _imp_exc:
 _studio_lock = threading.RLock()
 
 
+def _mgr() -> Any:
+    """Текущий менеджер задач сортировки по людям (учитывает подмену webapp.people.manager в тестах)."""
+    return manager if manager is not None else (mgr_mod.manager if mgr_mod is not None else None)
+
+
 def _require_people() -> None:
     if not PEOPLE_AVAILABLE:
         raise HTTPException(
@@ -80,10 +88,58 @@ def _require_people() -> None:
         )
 
 
-def _check_not_frozen() -> None:
-    frozen = tm.frozen()
-    if frozen:
-        raise HTTPException(status_code=409, detail=frozen)
+def _check_move_safe() -> None:
+    """Перенос файлов несовместим с активным скачиванием, проверкой, чисткой или другой сортировкой."""
+    if rescue_mod.rescue.is_running():
+        raise HTTPException(
+            status_code=409,
+            detail="Сначала остановите скачивание: перенос файлов во время загрузки перепутает их",
+        )
+    if tasks_mod.organize_moving():
+        raise HTTPException(
+            status_code=409,
+            detail="Сначала дождитесь конца сортировки по типам: она сейчас переносит файлы",
+        )
+    if control_mod.verify_running():
+        raise HTTPException(
+            status_code=409,
+            detail="Сейчас идёт проверка скачанных файлов: дождитесь её конца перед переносом",
+        )
+    if control_mod.clean_running():
+        raise HTTPException(
+            status_code=409,
+            detail="Сейчас идёт очистка дубликатов Безлимита: дождитесь её конца перед переносом",
+        )
+
+
+def people_moving() -> bool:
+    """True, если сейчас идёт сортировка по людям (перенос/копирование) или откат сортировки."""
+    if not PEOPLE_AVAILABLE:
+        return False
+    mgr = _mgr()
+    try:
+        with mgr._lock:
+            return bool(
+                mgr._running
+                and (mgr._task in ("sort", "rollback") or mgr._phase in ("sorting", "rollback"))
+            )
+    except AttributeError:
+        st = mgr.status_dict()
+        return bool(
+            st.get("running")
+            and (st.get("task") in ("sort", "rollback") or st.get("phase") in ("sorting", "rollback"))
+        )
+
+
+def _validate_person_name(raw_name: str | None) -> str:
+    """Проверяет имя профиля до записи/слияния: без управляющих символов и сверхдлинных строк."""
+    text = raw_name or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise HTTPException(status_code=400, detail="Имя профиля содержит недопустимые символы")
+    clean = text.strip()
+    if len(clean) > 200:
+        raise HTTPException(status_code=400, detail="Имя профиля слишком длинное (максимум 200 символов)")
+    return clean
 
 
 def _unavailable_status_dict() -> dict[str, Any]:
@@ -234,13 +290,16 @@ def _format_person_row(
 
 
 def _get_formatted_person(state: SorterState, person_id: int) -> dict[str, Any] | None:
-    for p in state.list_persons(include_ignored=True):
-        if int(p["id"]) == int(person_id):
-            protos = _serialize_prototypes(state.list_prototypes(person_id=person_id)).get(
-                int(person_id), []
-            )
-            return _format_person_row(p, protos)
-    return None
+    if hasattr(state, "get_person_with_stats"):
+        p = state.get_person_with_stats(person_id)
+    else:
+        p = next((row for row in state.list_persons(include_ignored=True) if int(row["id"]) == int(person_id)), None)
+    if p is None:
+        return None
+    protos = _serialize_prototypes(state.list_prototypes(person_id=person_id)).get(
+        int(person_id), []
+    )
+    return _format_person_row(p, protos)
 
 
 def _serialize_face_row(face: dict[str, Any]) -> dict[str, Any]:
@@ -325,7 +384,7 @@ def _build_sort_options_from_payload(payload: PlanPreviewPayload) -> SortOptions
 
 def _ensure_not_running_for_studio() -> None:
     _require_people()
-    if manager.is_running():
+    if _mgr().is_running():
         raise HTTPException(status_code=409, detail="Сначала остановите текущую операцию")
 
 
@@ -333,7 +392,7 @@ def _ensure_not_running_for_studio() -> None:
 def api_people_status():
     if not PEOPLE_AVAILABLE:
         return _unavailable_status_dict()
-    return {"available": True, **manager.status_dict()}
+    return {"available": True, **_mgr().status_dict()}
 
 
 @router.post("/settings")
@@ -369,7 +428,7 @@ def api_people_settings(payload: SettingsPayload):
 @router.post("/folder/pick")
 def api_people_pick_folder(payload: FolderPickPayload | None = None):
     _require_people()
-    if manager.is_running():
+    if _mgr().is_running():
         raise HTTPException(status_code=409, detail="Сначала остановите текущую операцию")
     field = payload.field if payload is not None else "source_dir"
     label = "исходная папка" if field == "source_dir" else "целевая папка"
@@ -402,38 +461,40 @@ def api_people_pick_folder(payload: FolderPickPayload | None = None):
 @router.post("/scan/start")
 def api_people_scan_start(payload: ScanStartPayload | None = None):
     _require_people()
-    _check_not_frozen()
     req = payload if payload is not None else ScanStartPayload()
-    src = (req.source_dir or "").strip() or str(cfg_mod.get_config().get("source_dir", ""))
-    try:
-        manager.start_scan(
-            src,
-            recluster=req.recluster,
-            model_pack=req.model_pack,
-            prefer_gpu=req.prefer_gpu,
-        )
-    except mgr_mod.TaskBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with _studio_lock:
+        check_not_frozen()
+        src = (req.source_dir or "").strip() or str(cfg_mod.get_config().get("source_dir", ""))
+        try:
+            _mgr().start_scan(
+                src,
+                recluster=req.recluster,
+                model_pack=req.model_pack,
+                prefer_gpu=req.prefer_gpu,
+            )
+        except mgr_mod.TaskBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @router.post("/cluster/run")
 def api_people_cluster_run():
     _require_people()
-    _check_not_frozen()
-    try:
-        manager.start_cluster()
-    except mgr_mod.TaskBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    with _studio_lock:
+        check_not_frozen()
+        try:
+            _mgr().start_cluster()
+        except mgr_mod.TaskBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @router.post("/task/stop")
 def api_people_task_stop():
     _require_people()
-    return {"ok": True, "stopping": manager.stop()}
+    return {"ok": True, "stopping": _mgr().stop()}
 
 
 @router.post("/reset")
@@ -444,8 +505,8 @@ def api_people_reset():
             state.clear_all()
         _clear_cache_dir_files(paths.CROPS_DIR)
         _clear_cache_dir_files(paths.THUMBS_DIR)
-        manager.invalidate_age_bridge_cache()
-        manager.add_event("info", "База индекса и кеш кропов очищены (исходные фото не затронуты)")
+        _mgr().invalidate_age_bridge_cache()
+        _mgr().add_event("info", "База индекса и кеш кропов очищены (исходные фото не затронуты)")
     return {"ok": True}
 
 
@@ -499,7 +560,7 @@ def api_people_patch_person(person_id: int, payload: PersonPatchPayload):
             active_pid = person_id
 
             if "name" in fields_set:
-                clean_name = (payload.name or "").strip()
+                clean_name = _validate_person_name(payload.name)
                 existing_match: dict[str, Any] | None = None
                 if clean_name:
                     target_key = clean_name.casefold()
@@ -573,7 +634,7 @@ def api_people_patch_person(person_id: int, payload: PersonPatchPayload):
                 state.update_person(active_pid, priority=int(payload.priority))
 
             updated = _get_formatted_person(state, active_pid)
-        manager.invalidate_age_bridge_cache()
+        _mgr().invalidate_age_bridge_cache()
     return {"ok": True, "person": updated, "merged_into": merged_into}
 
 
@@ -602,7 +663,7 @@ def api_people_merge_persons(payload: MergePersonsPayload):
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             person = _get_formatted_person(state, payload.target_person_id)
-        manager.invalidate_age_bridge_cache()
+        _mgr().invalidate_age_bridge_cache()
     return {
         "ok": True,
         "person": person,
@@ -613,16 +674,17 @@ def api_people_merge_persons(payload: MergePersonsPayload):
 @router.post("/persons/split")
 def api_people_split_persons(payload: SplitFacesPayload):
     _ensure_not_running_for_studio()
+    clean_name = _validate_person_name(payload.new_name)
     with _studio_lock:
         _ensure_not_running_for_studio()
         with SorterState(paths.DB_FILE) as state:
             try:
-                res = split_faces_action(state, payload.face_ids, new_name=payload.new_name)
+                res = split_faces_action(state, payload.face_ids, new_name=clean_name)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             new_pid = int(res["person"]["id"])
             new_person = _get_formatted_person(state, new_pid)
-        manager.invalidate_age_bridge_cache()
+        _mgr().invalidate_age_bridge_cache()
     return {"ok": True, "new_person": new_person}
 
 
@@ -639,7 +701,7 @@ def api_people_reject_face(face_id: int, payload: RejectFacePayload | None = Non
                 reject_face_action(state, face_id, rejected=rejected)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        manager.invalidate_age_bridge_cache()
+        _mgr().invalidate_age_bridge_cache()
     return {"ok": True}
 
 
@@ -659,13 +721,18 @@ def api_people_age_bridge_decision(payload: AgeBridgeDecisionPayload):
         raise HTTPException(status_code=400, detail="Указан один и тот же профиль")
 
     fields_set = payload.model_fields_set
-    # Валидируем birth_year ДО merge_persons_action, чтобы некорректный ввод не оставил частичный merge
+    # Валидируем birth_year и merged_name ДО merge_persons_action, чтобы некорректный ввод не оставил частичный merge
     if "birth_year" in fields_set and payload.birth_year is not None:
         if not (1850 <= payload.birth_year <= 2100):
             raise HTTPException(
                 status_code=400,
                 detail=f"Некорректный год рождения: {payload.birth_year} (допустимо 1850–2100)",
             )
+    merged_name = (
+        _validate_person_name(payload.merged_name)
+        if "merged_name" in fields_set and payload.merged_name is not None
+        else ""
+    )
 
     with _studio_lock:
         _ensure_not_running_for_studio()
@@ -681,7 +748,7 @@ def api_people_age_bridge_decision(payload: AgeBridgeDecisionPayload):
                     reject_age_pair_action(state, payload.person_a_id, payload.person_b_id)
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
-                manager.invalidate_age_bridge_cache()
+                _mgr().invalidate_age_bridge_cache()
                 return {"ok": True, "decision": "reject"}
 
             a_named = bool(int(p_a.get("is_named", 0))) and bool(str(p_a.get("name") or "").strip())
@@ -695,35 +762,23 @@ def api_people_age_bridge_decision(payload: AgeBridgeDecisionPayload):
             else:
                 target_id, source_id = payload.person_a_id, payload.person_b_id
 
+            has_birth_year = "birth_year" in fields_set
             try:
-                res = merge_persons_action(state, target_id, source_id, force=False)
+                res = merge_persons_action(
+                    state,
+                    target_id,
+                    source_id,
+                    force=False,
+                    merged_name=merged_name if merged_name else _STUDIO_UNSET,
+                    merged_birth_year=payload.birth_year if has_birth_year else _STUDIO_UNSET,
+                )
             except ValueError as exc:
                 if "cannot_link" in str(exc).lower():
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-            merged_name = (payload.merged_name or "").strip() if payload.merged_name else ""
-            has_birth_year = "birth_year" in fields_set
-            if merged_name or has_birth_year:
-                cur_person = state.get_person(target_id) or {}
-                cur_name = str(cur_person.get("name") or "")
-                cur_birth = cur_person.get("birth_year")
-                effective_name = merged_name or cur_name
-                name_changed = bool(merged_name) and effective_name != cur_name
-                birth_changed = has_birth_year and payload.birth_year != cur_birth
-                if name_changed or birth_changed:
-                    try:
-                        rename_person_action(
-                            state,
-                            target_id,
-                            effective_name,
-                            birth_year=payload.birth_year if has_birth_year else _STUDIO_UNSET,
-                        )
-                    except ValueError as exc:
-                        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
             final_person = _get_formatted_person(state, target_id)
-        manager.invalidate_age_bridge_cache()
+        _mgr().invalidate_age_bridge_cache()
     return {
         "ok": True,
         "decision": "merge",
@@ -739,7 +794,7 @@ def api_people_studio_undo():
         _ensure_not_running_for_studio()
         with SorterState(paths.DB_FILE) as state:
             undone = undo_last_action(state)
-        manager.invalidate_age_bridge_cache()
+        _mgr().invalidate_age_bridge_cache()
     return {"ok": True, "undone": undone}
 
 
@@ -787,15 +842,18 @@ def api_people_plan_preview(payload: PlanPreviewPayload | None = None):
 @router.post("/sort/start")
 def api_people_sort_start(payload: SortStartPayload | None = None):
     _require_people()
-    _check_not_frozen()
     req = payload if payload is not None else SortStartPayload()
-    try:
-        options = _build_sort_options_from_payload(req)
-        manager.start_sort(options, allow_move=req.allow_move)
-    except mgr_mod.TaskBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with _studio_lock:
+        check_not_frozen()
+        if req.allow_move:
+            _check_move_safe()
+        try:
+            options = _build_sort_options_from_payload(req)
+            _mgr().start_sort(options, allow_move=req.allow_move)
+        except mgr_mod.TaskBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 
 
@@ -804,7 +862,7 @@ def api_people_list_runs():
     if not PEOPLE_AVAILABLE:
         return {"items": []}
     with SorterState(paths.DB_FILE) as state:
-        manager.reconcile_stale_runs(state)
+        _mgr().reconcile_stale_runs(state)
         items = state.list_sort_runs(limit=30)
     return {"items": items}
 
@@ -812,29 +870,33 @@ def api_people_list_runs():
 @router.post("/runs/{run_id}/resume")
 def api_people_resume_run(run_id: int, payload: ResumeRunPayload | None = None):
     _require_people()
-    _check_not_frozen()
     req = payload if payload is not None else ResumeRunPayload()
-    try:
-        manager.start_resume(run_id, allow_move=req.allow_move)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except mgr_mod.TaskBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with _studio_lock:
+        check_not_frozen()
+        if req.allow_move:
+            _check_move_safe()
+        try:
+            _mgr().start_resume(run_id, allow_move=req.allow_move)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except mgr_mod.TaskBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @router.post("/runs/{run_id}/rollback")
 def api_people_rollback_run(run_id: int):
     _require_people()
-    _check_not_frozen()
-    try:
-        manager.start_rollback(run_id)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except mgr_mod.TaskBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with _studio_lock:
+        check_not_frozen()
+        try:
+            _mgr().start_rollback(run_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except mgr_mod.TaskBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}

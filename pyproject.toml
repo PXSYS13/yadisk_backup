@@ -1,6 +1,6 @@
 [project]
 name = "yadisk-backup"
-version = "3.4.0"
+version = "3.5.0"
 description = "Бесплатная программа: бэкап Яндекс.Диска, загрузка фото и видео в Безлимит и офлайн-сортировка по людям и датам"
 readme = "README.md"
 # Верхняя граница <3.14: у onnxruntime нет wheel для 3.15 (и для Intel macOS выше 3.13 / 1.23.2);
@@ -65,6 +65,7 @@ conflicts = [
 ]
 
 [tool.pytest.ini_options]
+pythonpath = ["core", "."]
 testpaths = ["tests"]
 filterwarnings = [
     "error::DeprecationWarning:state",
@@ -77,6 +78,7 @@ filterwarnings = [
 ]
 
 [tool.ruff]
+src = ["core", "."]
 line-length = 88
 target-version = "py310"
 

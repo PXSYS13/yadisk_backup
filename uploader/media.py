@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-import calendar
+from datetime import datetime, timezone
 import logging
 import math
 import mimetypes
@@ -104,6 +104,7 @@ SKIP_SUFFIXES = (".part", ".tmp", ".crdownload", ".download", ".db", ".db-wal", 
 MIN_PLAUSIBLE_TS = 315_532_800.0  # 1980-01-01 UTC
 MAX_AHEAD_SEC = 86_400.0
 _MP4_EPOCH_OFFSET = 2_082_844_800
+MAX_MP4_BOXES = 4096
 
 _MIME_OVERRIDES = {
     ".jpg": "image/jpeg",
@@ -259,9 +260,9 @@ def _parse_exif_dt(raw: bytes) -> float | None:
     if not m:
         return None
     try:
-        vals = [int(g) for g in m.groups()]
-        ts = float(calendar.timegm((vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])))
-    except (ValueError, OverflowError):
+        y, mo, d, hh, mm, ss = (int(g) for g in m.groups())
+        ts = datetime(y, mo, d, hh, mm, ss, tzinfo=timezone.utc).timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
     return plausible_ts(ts)
 
@@ -355,7 +356,11 @@ def _read_mp4_mvhd_time(local_path: str) -> float | None:
             file_size = f.tell()
             f.seek(0)
             pos = 0
+            boxes_seen = 0
             while pos + 8 <= file_size:
+                boxes_seen += 1
+                if boxes_seen > MAX_MP4_BOXES:
+                    return None
                 f.seek(pos)
                 hdr = f.read(8)
                 if len(hdr) < 8:
@@ -376,6 +381,9 @@ def _read_mp4_mvhd_time(local_path: str) -> float | None:
                     end_moov = min(file_size, pos + size)
                     sub = pos + hdr_len
                     while sub + 8 <= end_moov:
+                        boxes_seen += 1
+                        if boxes_seen > MAX_MP4_BOXES:
+                            return None
                         f.seek(sub)
                         sh = f.read(8)
                         if len(sh) < 8:
@@ -429,8 +437,8 @@ def _date_from_filename(name: str) -> float | None:
         if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
             hh, mm, ss = 12, 0, 0
         try:
-            ts = float(calendar.timegm((y, mo, d, hh, mm, ss)))
-        except (ValueError, OverflowError):
+            ts = datetime(y, mo, d, hh, mm, ss, tzinfo=timezone.utc).timestamp()
+        except (ValueError, OverflowError, OSError):
             continue
         valid = plausible_ts(ts)
         if valid is not None:

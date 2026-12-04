@@ -36,8 +36,13 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import requests
 from dotenv import load_dotenv
 
-from file_dates import set_file_time
-from public_db import (  # noqa: F401 — реэкспорт для обратной совместимости
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.append(_PROJECT_ROOT)
+
+import fs_helpers  # noqa: E402
+from file_dates import set_file_time  # noqa: E402
+from public_db import (  # noqa: E402, F401 — реэкспорт для обратной совместимости
     SCHEMA,
     _apply_link_folder_dates,
     _fallback_name,
@@ -56,9 +61,9 @@ from public_db import (  # noqa: F401 — реэкспорт для обратн
     remove_link,
     sweep_previews,
 )
-from state import DEFERRED_MARKER
-from storage_fetch import DeadHosts, FetchFailure, fetch_preview, fetch_to_file
-from utils import (
+from state import DEFERRED_MARKER  # noqa: E402
+from storage_fetch import DeadHosts, FetchFailure, fetch_preview, fetch_to_file  # noqa: E402
+from utils import (  # noqa: E402
     APP_VERSION,
     EXIT_DEFERRED,
     EXIT_DISK_FULL,
@@ -96,7 +101,7 @@ from utils import (
     under_webui,
 )
 
-PROJECT = Path(__file__).resolve().parent
+PROJECT = Path(__file__).resolve().parent.parent
 DB_FILE = PROJECT / "links_state.db"
 ENV_FILE = PROJECT / ".env"
 
@@ -626,14 +631,20 @@ def _thread_http() -> requests.Session:
 
 def connect_db(path: str | os.PathLike | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path or DB_FILE), timeout=30, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.row_factory = sqlite3.Row
-    ensure_schema(conn)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.row_factory = sqlite3.Row
+        ensure_schema(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
-def label(link) -> str:
+def label(link, link_id: int | None = None) -> str:
     """Как ссылка выглядит в журнале: без адреса."""
+    if link is None:
+        return f"#{link_id}" if link_id is not None else "#?"
     return f"#{link['id']} «{link['name'] or 'ссылка'}»"
 
 
@@ -864,7 +875,7 @@ def _download_file(job: Job, download_dir: str, dead: DeadHosts) -> Result:
                 host_is_dead=dead.is_dead, reject_pages=False,
             )
             if failure is None:
-                os.replace(part, to_long_path(local))
+                fs_helpers.replace_with_retry(part, to_long_path(local))
                 set_file_time(local, job.file_time, created=job.created)
                 return Result(job, "downloaded", local, written, api_ok=True)
             if failure.is_storage:
@@ -1059,7 +1070,7 @@ class Round:
                 until = next_limit_reset(time.time())
                 self.conn.execute("UPDATE links SET limit_until=? WHERE id=?", (until, job.link_id))
                 row = self.conn.execute("SELECT id, name FROM links WHERE id=?", (job.link_id,)).fetchone()
-                print(f"link_limit | {label(row)}: Яндекс ограничил скачивание по этой ссылке — "
+                print(f"link_limit | {label(row, job.link_id)}: Яндекс ограничил скачивание по этой ссылке — "
                       f"продолжу в {hhmm(until)}", flush=True)
         elif res.status == "held":
             c["held"] += 1  # файл не тронут: ждёт следующего раунда вместе со всей ссылкой
@@ -1084,6 +1095,11 @@ class Round:
         except LinkError as e:
             if e.link_level:
                 self._link_error(job.link_id, e.kind, e.text)
+                return
+            if e.hold:
+                self.counters["held"] += 1
+                self.counters["api_fail"] += 1
+                self._hold(job.link_id, e.kind, e.text)
                 return
             # Временный сбой (50x, сеть, 429) при проверке корня — не считаем файл удалённым
             self.counters["deferred"] += 1
@@ -1133,56 +1149,75 @@ class Round:
         active = self._active_ok()
         checked_at = time.monotonic()
         changed = False
+        pool = ThreadPoolExecutor(max_workers=self.workers)
+        interrupted = False
         try:
-            with ThreadPoolExecutor(max_workers=self.workers) as pool:
-                while pending or futures:
-                    if time.monotonic() - checked_at >= 10:
-                        checked_at = time.monotonic()
-                        active = self._active_ok()
-                        changed = changed or self._changed()
-                    while pending and len(futures) < self.workers * 2 and not self.aborted and not changed:
-                        job = pending.popleft()
-                        if job.link_id not in active:
-                            continue  # ссылку убрали, сломалась или упёрлась в лимит
-                        self.tried.add((job.link_id, job.path))
-                        futures[pool.submit(_download_file, job, self.download_dir, self.dead)] = job
-                    if not futures:
-                        break
-                    done, _ = wait(list(futures), timeout=WAKE_POLL_SEC, return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        futures.pop(fut)
-                        res = fut.result()
-                        self._apply(res)
-                        if res.status in ("held", "link_error") or (
-                                res.status == "limited" and self.limit_streak.get(res.job.link_id, 0) >= LIMIT_STREAK):
-                            active.discard(res.job.link_id)  # остальные файлы этой ссылки сейчас не пробуем
-                    self._progress()
+            while pending or futures:
+                if time.monotonic() - checked_at >= 10:
+                    checked_at = time.monotonic()
+                    active = self._active_ok()
+                    changed = changed or self._changed()
+                while pending and len(futures) < self.workers * 2 and not self.aborted and not changed:
+                    job = pending.popleft()
+                    if job.link_id not in active:
+                        continue  # ссылку убрали, сломалась или упёрлась в лимит
+                    self.tried.add((job.link_id, job.path))
+                    futures[pool.submit(_download_file, job, self.download_dir, self.dead)] = job
+                if not futures:
+                    break
+                done, _ = wait(list(futures), timeout=WAKE_POLL_SEC, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    futures.pop(fut)
+                    res = fut.result()
+                    self._apply(res)
+                    if (res.job.link_id in self.held or res.status in ("held", "link_error")
+                            or (res.status == "limited" and self.limit_streak.get(res.job.link_id, 0) >= LIMIT_STREAK)):
+                        active.discard(res.job.link_id)  # остальные файлы этой ссылки сейчас не пробуем
+                self._progress()
+        except KeyboardInterrupt:
+            interrupted = True
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
         finally:
-            _close_thread_sessions()
+            if not interrupted:
+                _close_thread_sessions()
         self._progress(force=True)
         return changed and not self.aborted
 
     def run(self, relist: bool = False) -> None:
         # Причины прошлого раунда (_note) устарели: ссылки пробуем снова — новые запишутся сами
         self.conn.execute("UPDATE links SET error=NULL WHERE error_kind IS NULL AND error IS NOT NULL")
-        while True:
-            was_changed = meta_get(self.conn, "changed") is not None
-            meta_set(self.conn, "changed", None)
-            if was_changed:
-                # По ходу раунда добавили/повторили ссылку — снимаем старые отметки tried/held
-                self.tried.clear()
-                self.held.clear()
-            self.list_links(relist)
-            relist = False
-            jobs = [j for j in _take_jobs(self.conn, time.time()) if (j.link_id, j.path) not in self.tried]
-            if not jobs:
-                if not self.aborted:
-                    _apply_link_folder_dates(self.conn, self.download_dir)
-                return
-            if not self.download(jobs) or self.aborted:
-                if not self.aborted:
-                    _apply_link_folder_dates(self.conn, self.download_dir)
-                return
+        interrupted = False
+        try:
+            while True:
+                was_changed = meta_get(self.conn, "changed") is not None
+                meta_set(self.conn, "changed", None)
+                if was_changed:
+                    # По ходу раунда добавили/повторили ссылку — снимаем старые отметки tried/held
+                    self.tried.clear()
+                    self.held.clear()
+                self.list_links(relist)
+                relist = False
+                jobs = [j for j in _take_jobs(self.conn, time.time()) if (j.link_id, j.path) not in self.tried]
+                if not jobs:
+                    if not self.aborted:
+                        _apply_link_folder_dates(self.conn, self.download_dir)
+                    return
+                if not self.download(jobs) or self.aborted:
+                    if not self.aborted:
+                        _apply_link_folder_dates(self.conn, self.download_dir)
+                    return
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
+        finally:
+            if not interrupted:
+                _close_thread_sessions()
 
     def waiting(self) -> tuple[int, int]:
         """(файлов ждут Яндекса, из них — лимита) по активным ссылкам после раунда."""
@@ -1311,7 +1346,7 @@ def cmd_add(conn: sqlite3.Connection, url: str) -> int:
     link_id, new = add_link(conn, public_url, sub, meta)
     poke(conn, wake=True)
     row = conn.execute("SELECT id, name FROM links WHERE id=?", (link_id,)).fetchone()
-    print(f"{'Добавил' if new else 'Уже в списке'}: {label(row)}")
+    print(f"{'Добавил' if new else 'Уже в списке'}: {label(row, link_id)}")
     return EXIT_OK
 
 

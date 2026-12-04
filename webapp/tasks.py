@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import re
@@ -57,7 +58,7 @@ def task_kind(cmd: list[str]) -> str:
 
 
 def _redact_cmd(cmd: list[str]) -> str:
-    """Скрывает имена выбранных папок Диска (--root=...) в журналах, уходящих в поддержку."""
+    """Скрывает пути папок (--root=..., --input=...) в журналах, уходящих в поддержку."""
     out: list[str] = []
     hide_next = False
     for arg in cmd:
@@ -66,7 +67,9 @@ def _redact_cmd(cmd: list[str]) -> str:
             hide_next = False
         elif arg.startswith("--root="):
             out.append("--root=<folder>")
-        elif arg == "--root":
+        elif arg.startswith("--input="):
+            out.append("--input=<folder>")
+        elif arg in ("--root", "--input"):
             out.append(arg)
             hide_next = True
         else:
@@ -95,6 +98,7 @@ class Task:
         self.was_stopped = False
         self._log_lock = threading.Lock()
         self.log: deque[str] = deque(maxlen=300)
+        self.last_summary: str | None = None
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
 
@@ -117,11 +121,14 @@ class Task:
             for line in self.proc.stdout:  # type: ignore
                 line = line.rstrip("\r\n")
                 if line:
+                    raw_body = line[10:] if re.match(r"^\d{2}:\d{2}:\d{2}\s{2}", line) else line
                     if not re.match(r"^\d{2}:\d{2}:\d{2}\b", line):
                         ts = time.strftime("%H:%M:%S")
                         line = f"{ts}  {line}"
                     with self._log_lock:
                         self.log.append(line)
+                        if raw_body.startswith("organize_summary | "):
+                            self.last_summary = line
                     self.last_line_at = time.time()
                     if f is not None:
                         try:
@@ -135,6 +142,7 @@ class Task:
         except Exception:
             pass
         finally:
+            self.close()
             # Забираем код возврата, иначе на Linux/macOS остаётся зомби-процесс
             try:
                 self.proc.wait(timeout=10)
@@ -163,6 +171,10 @@ class Task:
             self.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            try:
+                self.proc.wait(timeout=2.0)
+            except Exception:
+                pass
 
     def stop(self):
         self.terminate()
@@ -178,19 +190,26 @@ class Task:
             self.thread.join(timeout=1.0)
 
     def close(self) -> None:
-        """Закрывает pipe stdout — когда процесс уже мёртв."""
+        """Закрывает pipe stdout — когда процесс уже мёртв или чтение завершено."""
         try:
-            if self.proc.stdout:
-                self.proc.stdout.close()
+            stdout = getattr(self.proc, "stdout", None)
+            if stdout is not None and hasattr(stdout, "close"):
+                stdout.close()
         except Exception:
             pass
 
     def log_lines(self, limit: int | None = None) -> list[str]:
         with self._log_lock:
-            lines = list(self.log)
-        return lines[-limit:] if limit is not None else lines
+            if limit is None:
+                return list(self.log)
+            if limit <= 0:
+                return []
+            start = max(0, len(self.log) - limit)
+            return list(itertools.islice(self.log, start, None))
 
     def snapshot(self) -> dict:
+        with self._log_lock:
+            last_summary = self.last_summary
         return {
             "running": self.alive(),
             "started_at": self.started_at,
@@ -201,6 +220,7 @@ class Task:
             "finished_at": self.finished_at,
             "last_line_at": self.last_line_at,
             "log_tail": self.log_lines(80),
+            "last_summary": last_summary,
             "log_file": self.log_file.name if self.log_file else None,
         }
 
@@ -242,33 +262,57 @@ class TaskManager:
         """slot — логическое имя ('disk', 'unlim_collect', 'unlim_w1', ...).
         Можно одновременно несколько задач в разных слотах.
         """
+        old_to_reap: Task | None = None
         with self._lock:
             if self._frozen:
                 return False, self._frozen
             existing = self._tasks.get(slot)
             if existing and existing.alive():
                 return False, f"Уже идёт: {slot}"
-            # Чистка зомби — если предыдущая задача в слоте умерла, закроем pipe и забудем
             if existing:
-                existing.join(timeout=1.0)
-                existing.close()
+                old_to_reap = existing
                 del self._tasks[slot]
-            env = os.environ.copy()
-            env["PYTHONIOENCODING"] = "utf-8"
-            env["PYTHONUTF8"] = "1"
-            env["PYTHONUNBUFFERED"] = "1"
-            env[UNDER_WEBUI_ENV] = "1"  # консольные подсказки скриптам здесь не нужны
-            cmd = [sys.executable, "-u", script] + args
-            proc = subprocess.Popen(
-                cmd, cwd=str(paths.PROJECT),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-                env=env,
-            )
-            log.info("задача %s запущена: %s (pid %s)", slot, _redact_cmd([script, *args]), proc.pid)
-            self._tasks[slot] = Task(slot, proc, log_file=paths.TASK_LOG_DIR / f"{slot}.log",
-                                     cmd=[script, *args])
-            return True, f"Запущено: {slot}"
+            else:
+                return self._spawn_locked(slot, script, args)
+        # Чистка завершившейся задачи — вне self._lock, чтобы /api/status не ждал join()
+        old_to_reap.join(timeout=1.0)
+        old_to_reap.close()
+        with self._lock:
+            if self._frozen:
+                return False, self._frozen
+            existing = self._tasks.get(slot)
+            if existing and existing.alive():
+                return False, f"Уже идёт: {slot}"
+            return self._spawn_locked(slot, script, args)
+
+    def _spawn_locked(self, slot: str, script: str, args: list[str]) -> tuple[bool, str]:
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        env[UNDER_WEBUI_ENV] = "1"  # консольные подсказки скриптам здесь не нужны
+        root_str = str(paths.PROJECT)
+        core_dir = paths.PROJECT / "core"
+        py_parts = [str(core_dir), root_str]
+        if env.get("PYTHONPATH"):
+            py_parts.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(py_parts)
+        script_path = script
+        if not os.path.isabs(script):
+            cand = core_dir / script
+            if cand.is_file():
+                script_path = str(cand)
+        cmd = [sys.executable, "-u", script_path] + args
+        proc = subprocess.Popen(
+            cmd, cwd=root_str,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            env=env,
+        )
+        log.info("задача %s запущена: %s (pid %s)", slot, _redact_cmd([script, *args]), proc.pid)
+        self._tasks[slot] = Task(slot, proc, log_file=paths.TASK_LOG_DIR / f"{slot}.log",
+                                 cmd=[script, *args])
+        return True, f"Запущено: {slot}"
 
     def get(self, slot: str) -> Task | None:
         with self._lock:
@@ -282,6 +326,7 @@ class TaskManager:
             t.terminate()
         # Ждём уже без блокировки: иначе /api/status замирает, пока процесс выходит
         t.wait_or_kill()
+        t.join(timeout=2.0)
         log.info("задача %s остановлена пользователем", slot)
         return True, f"Остановлено: {slot}"
 
@@ -349,3 +394,12 @@ def stop_and_wait(tasks: list[Task]) -> None:
     """Дожидается остановленных задач и их reader-потоков."""
     for t in tasks:
         t.join(timeout=2.0)
+
+
+def check_not_frozen() -> None:
+    """Поднимает HTTP 409, если запуск новых задач заморожен (например, идёт обновление программы)."""
+    from fastapi import HTTPException
+
+    frozen = tm.frozen()
+    if frozen:
+        raise HTTPException(status_code=409, detail=frozen)
