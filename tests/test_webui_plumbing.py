@@ -514,7 +514,9 @@ def test_task_last_summary_and_local_disk_swr_and_gallery_long_path(monkeypatch,
     calls = []
     monkeypatch.setattr(webapp.local_disk, "_walk_size", lambda p, d, exclude_names=(): (calls.append(p) or (9, 99, False)))
     cache_key = (str(dl), ("_unlim",))
-    webapp.local_disk._local_size_cache[cache_key] = {"at": 0.0, "data": {"files": 1, "bytes": 42, "partial": False}}
+    # Час назад по тем же часам: на только что загруженной машине monotonic() меньше TTL, и at=0.0 был бы свежим
+    stale_at = time.monotonic() - 3600
+    webapp.local_disk._local_size_cache[cache_key] = {"at": stale_at, "data": {"files": 1, "bytes": 42, "partial": False}}
     stale = webapp.local_disk.local_size(str(dl), exclude_names=("_unlim",), sync=False)
     assert stale == {"files": 1, "bytes": 42, "partial": False}
     deadline = time.monotonic() + 2.0
