@@ -209,7 +209,7 @@
         <h3>Нужен вход в Яндекс.Диск (cookies.json)</h3>
         <p>${esc(ck.error || 'Добавьте куки в разделе «Настройки» — они общие для скачивания и загрузки в Безлимит.')}</p>
         <div class="row" style="margin-top:8px">
-          <button type="button" class="primary" data-action="up-open-settings">${App.icon('sliders')}Открыть Настройки</button>
+          <button type="button" class="primary" data-action="go-access" data-field="cookies">${App.icon('sliders')}Открыть Настройки</button>
           <button type="button" data-action="up-check-cookies">${App.icon('refresh')}Проверить вход</button>
         </div></div>`);
     } else if (acc) {
@@ -287,6 +287,8 @@
         : '');
     }
   }
+
+  App.uploadRunning = () => !!(upStatus && upStatus.running);
 
   App.uploadPrefillDir = (dirPath) => {
     prefillPath = String(dirPath || '').trim();

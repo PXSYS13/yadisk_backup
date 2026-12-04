@@ -21,7 +21,7 @@ from fastapi import APIRouter
 
 from utils import CATEGORY_LABELS, categorize
 from webapp import paths
-from webapp.db_predicates import connect_ro
+from webapp.db_predicates import connect_ro, db_wal_sig
 from webapp.demo import demo_on
 from webapp.texts import ru_bytes
 
@@ -49,22 +49,6 @@ _MIN_PLAUSIBLE_YEAR = 1990
 
 _SUMMARY_LOCK = threading.Lock()
 _SUMMARY_CACHE: dict[str, Any] = {"key": None, "data": None}
-
-
-def _db_wal_sig(db_file: Path) -> tuple[Any, ...]:
-    """Сигнатура файла БД и его WAL для инвалидации кеша при изменении."""
-    try:
-        st = db_file.stat()
-        main_sig: tuple[Any, ...] = (str(db_file), st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (str(db_file), None)
-    wal_path = Path(f"{db_file}-wal")
-    try:
-        wst = wal_path.stat()
-        wal_sig: tuple[Any, ...] | None = (wst.st_mtime_ns, wst.st_size)
-    except OSError:
-        wal_sig = None
-    return (main_sig, wal_sig)
 
 
 def _note_day(bounds: list[str | None], day: str | None) -> None:
@@ -182,6 +166,8 @@ def _scan_disk_db(
     cat_bytes: Counter[str],
     month_files: Counter[str],
     day_bounds: list[str | None],
+    *,
+    errors: list[bool] | None = None,
 ) -> tuple[int, int, int]:
     """Читает статистику скачанного из state.db (только чтение)."""
     if not db_file.exists():
@@ -211,6 +197,8 @@ def _scan_disk_db(
                 month_files[day[:7]] += 1
     except (sqlite3.Error, OSError) as exc:
         log.debug("year_summary: не удалось прочитать %s: %s", db_file.name, exc)
+        if errors is not None:
+            errors.append(True)
     finally:
         if conn is not None:
             conn.close()
@@ -224,6 +212,8 @@ def _scan_unlim_db(
     month_files: Counter[str],
     day_bounds: list[str | None],
     max_year: int,
+    *,
+    errors: list[bool] | None = None,
 ) -> tuple[int, int, int, int | None]:
     """Читает статистику скачанного из unlim_state.db (только чтение)."""
     if not db_file.exists():
@@ -263,6 +253,8 @@ def _scan_unlim_db(
                     oldest_year = y
     except (sqlite3.Error, OSError) as exc:
         log.debug("year_summary: не удалось прочитать %s: %s", db_file.name, exc)
+        if errors is not None:
+            errors.append(True)
     finally:
         if conn is not None:
             conn.close()
@@ -276,6 +268,8 @@ def _scan_links_db(
     month_files: Counter[str],
     day_bounds: list[str | None],
     max_year: int,
+    *,
+    errors: list[bool] | None = None,
 ) -> tuple[int, int, int, int, int | None]:
     """Читает статистику скачанного по публичным ссылкам (links_state.db)."""
     if not db_file.exists():
@@ -315,13 +309,20 @@ def _scan_links_db(
                     oldest_year = y
     except (sqlite3.Error, OSError) as exc:
         log.debug("year_summary: не удалось прочитать %s: %s", db_file.name, exc)
+        if errors is not None:
+            errors.append(True)
     finally:
         if conn is not None:
             conn.close()
     return len(link_ids), files_count, bytes_total, largest, oldest_year
 
 
-def _scan_upload_db(db_file: Path, day_bounds: list[str | None]) -> tuple[int, int]:
+def _scan_upload_db(
+    db_file: Path,
+    day_bounds: list[str | None],
+    *,
+    errors: list[bool] | None = None,
+) -> tuple[int, int]:
     """Читает статистику загруженного в Безлимит (upload_unlim_state.db)."""
     if not db_file.exists():
         return 0, 0
@@ -344,13 +345,20 @@ def _scan_upload_db(db_file: Path, day_bounds: list[str | None]) -> tuple[int, i
                     _note_day(day_bounds, day)
     except (sqlite3.Error, OSError) as exc:
         log.debug("year_summary: не удалось прочитать %s: %s", db_file.name, exc)
+        if errors is not None:
+            errors.append(True)
     finally:
         if conn is not None:
             conn.close()
     return files_count, bytes_total
 
 
-def _scan_people_db(db_file: Path, max_year: int) -> tuple[dict[str, int], int | None]:
+def _scan_people_db(
+    db_file: Path,
+    max_year: int,
+    *,
+    errors: list[bool] | None = None,
+) -> tuple[dict[str, int], int | None]:
     """Читает обезличенную статистику распознавания лиц (people_sorter.db)."""
     out = {"named": 0, "total_persons": 0, "faces": 0, "scanned_media": 0}
     oldest_year: int | None = None
@@ -372,15 +380,22 @@ def _scan_people_db(db_file: Path, max_year: int) -> tuple[dict[str, int], int |
         ).fetchone()
         if f_row:
             out["faces"] = int(f_row["n"] or 0)
+        min_ts_bound = datetime(_MIN_PLAUSIBLE_YEAR, 1, 1, tzinfo=timezone.utc).timestamp()
+        max_ts_bound = datetime(max_year, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc).timestamp()
         m_row = conn.execute(
-            "SELECT COUNT(*) AS n, MIN(shot_ts) AS min_ts "
-            "FROM media_files WHERE scan_status = 'done'"
+            "SELECT COUNT(*) AS n, "
+            "MIN(CASE WHEN typeof(shot_ts) IN ('integer', 'real') "
+            "AND shot_ts >= ? AND shot_ts <= ? THEN shot_ts END) AS min_ts "
+            "FROM media_files WHERE scan_status = 'done'",
+            (min_ts_bound, max_ts_bound),
         ).fetchone()
         if m_row:
             out["scanned_media"] = int(m_row["n"] or 0)
             oldest_year = _plausible_year_from_ts(m_row["min_ts"], max_year)
     except (sqlite3.Error, OSError) as exc:
         log.debug("year_summary: не удалось прочитать %s: %s", db_file.name, exc)
+        if errors is not None:
+            errors.append(True)
     finally:
         if conn is not None:
             conn.close()
@@ -461,7 +476,7 @@ def build_year_summary(demo: str | None = None, *, now: datetime | None = None) 
         paths.UPLOAD_DB_FILE,
         paths.PEOPLE_DB_FILE,
     )
-    cache_key = (year, next_year, max_year, tuple(_db_wal_sig(p) for p in db_files))
+    cache_key = (year, next_year, max_year, tuple((str(p), db_wal_sig(p)) for p in db_files))
     with _SUMMARY_LOCK:
         if _SUMMARY_CACHE["key"] == cache_key and _SUMMARY_CACHE["data"] is not None:
             return copy.deepcopy(_SUMMARY_CACHE["data"])
@@ -470,18 +485,19 @@ def build_year_summary(demo: str | None = None, *, now: datetime | None = None) 
     cat_bytes: Counter[str] = Counter()
     month_files: Counter[str] = Counter()
     day_bounds: list[str | None] = [None, None]
+    scan_errors: list[bool] = []
 
     disk_files, disk_bytes, disk_max = _scan_disk_db(
-        paths.DB_FILE, cat_files, cat_bytes, month_files, day_bounds
+        paths.DB_FILE, cat_files, cat_bytes, month_files, day_bounds, errors=scan_errors
     )
     unlim_files, unlim_bytes, unlim_max, unlim_oldest = _scan_unlim_db(
-        paths.UNLIM_DB_FILE, cat_files, cat_bytes, month_files, day_bounds, max_year
+        paths.UNLIM_DB_FILE, cat_files, cat_bytes, month_files, day_bounds, max_year, errors=scan_errors
     )
     links_count, links_files, links_bytes, links_max, links_oldest = _scan_links_db(
-        paths.LINKS_DB_FILE, cat_files, cat_bytes, month_files, day_bounds, max_year
+        paths.LINKS_DB_FILE, cat_files, cat_bytes, month_files, day_bounds, max_year, errors=scan_errors
     )
-    up_files, up_bytes = _scan_upload_db(paths.UPLOAD_DB_FILE, day_bounds)
-    people, people_oldest = _scan_people_db(paths.PEOPLE_DB_FILE, max_year)
+    up_files, up_bytes = _scan_upload_db(paths.UPLOAD_DB_FILE, day_bounds, errors=scan_errors)
+    people, people_oldest = _scan_people_db(paths.PEOPLE_DB_FILE, max_year, errors=scan_errors)
 
     total_files = disk_files + unlim_files + links_files
     total_bytes = disk_bytes + unlim_bytes + links_bytes
@@ -559,9 +575,10 @@ def build_year_summary(demo: str | None = None, *, now: datetime | None = None) 
             "last_backup_date": day_bounds[1],
         },
     }
-    with _SUMMARY_LOCK:
-        _SUMMARY_CACHE["key"] = cache_key
-        _SUMMARY_CACHE["data"] = copy.deepcopy(result)
+    if not scan_errors:
+        with _SUMMARY_LOCK:
+            _SUMMARY_CACHE["key"] = cache_key
+            _SUMMARY_CACHE["data"] = copy.deepcopy(result)
     return result
 
 

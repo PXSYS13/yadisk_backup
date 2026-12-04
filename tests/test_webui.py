@@ -912,6 +912,46 @@ def test_db_stats_detailed_breakdown(tmp_path):
     assert stats["bytes_selected_total"] == 1000
 
 
+def test_local_disk_cache_long_prefix_and_people_mutual_exclusion(tmp_path, monkeypatch):
+    """local_size снимает \\\\?\\ перед защитой корня, free_space кеширует и чистится, а busy_msg учитывает people_moving."""
+    import os
+    import shutil
+    from webapp import control as control_mod
+    from webapp import people as people_mod
+    from webapp import verify_routes as verify_mod
+
+    webapp.local_disk.clear_size_cache()
+    if os.name == "nt":
+        drive_root = os.path.splitdrive(str(tmp_path))[0] + "\\"
+        res = webapp.local_disk.local_size("\\\\?\\" + drive_root)
+        assert res.get("skipped") == "корень диска"
+
+    calls = 0
+    real_du = shutil.disk_usage
+
+    def count_du(p):
+        nonlocal calls
+        calls += 1
+        return real_du(p)
+
+    monkeypatch.setattr(shutil, "disk_usage", count_du)
+    webapp.local_disk.free_space(str(tmp_path))
+    webapp.local_disk.free_space(str(tmp_path))
+    assert calls == 1
+    webapp.local_disk.free_space(str(tmp_path), fresh=True)
+    assert calls == 2
+    webapp.local_disk.clear_size_cache()
+    webapp.local_disk.free_space(str(tmp_path))
+    assert calls == 3
+
+    monkeypatch.setattr(control_mod, "verify_running", lambda: False)
+    monkeypatch.setattr(control_mod, "clean_running", lambda: False)
+    monkeypatch.setattr(people_mod, "people_moving", lambda: True)
+    assert "сортировка по людям" in control_mod.busy_msg()
+    v_res = verify_mod.api_verify_requeue(verify_mod.RequeuePayload(source="disk", what="all"))
+    assert v_res["ok"] is False and "по людям" in v_res["msg"]
+
+
 
 
 

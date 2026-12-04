@@ -37,6 +37,8 @@
 <body>
 <canvas class="festive-canvas" id="festive-canvas" aria-hidden="true"></canvas>
 <canvas class="snowball-fx" id="snowball-canvas" aria-hidden="true"></canvas>
+<div class="festive-sky" id="festive-sky" aria-hidden="true"><i></i><i></i><i></i></div>
+<div class="festive-front" id="festive-front" aria-hidden="true"></div>
 <div class="app">
   <aside class="side">
     <a class="brand" href="#/home" aria-label="На главную">
@@ -87,9 +89,11 @@
     </div>
   </aside>
 
-  <main class="main">
-    <div class="garland" id="garland" aria-hidden="true"><canvas class="garland-canvas" id="garland-canvas"></canvas></div>
+  <div class="garland-band" id="garland-band">
+    <div class="garland" id="garland" aria-hidden="true"><div class="garland-glow" id="garland-glow"></div><div class="garland-drops" id="garland-drops"></div><svg class="garland-svg" id="garland-svg" aria-hidden="true" focusable="false"></svg></div>
     <button type="button" class="garland-sound" id="garland-sound" data-action="garland-sound" title="Звон гирлянды"></button>
+  </div>
+  <main class="main">
     <div class="home-festive-bar" id="home-festive-bar"></div>
     <section id="screen-home" class="screen hidden"></section>
     <section id="screen-setup" class="screen hidden"></section>

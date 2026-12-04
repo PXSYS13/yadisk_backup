@@ -17,7 +17,6 @@ from sorter.state import SorterState
 from sorter.utils import (
     CancelledError,
     compute_partial_hash,
-    is_path_inside,
     is_symlink_or_junction,
     path_key,
     plausible_ts,
@@ -477,6 +476,7 @@ def scan_directory(
         raise ValueError(f"Папка не найдена: {clean_root}")
 
     summary = ScanSummary(source_dir=clean_root)
+    root_real = path_key(os.path.realpath(to_long_path(clean_root)))
     visited_dirs: set[str] = set()
     stack: list[str] = [clean_root]
 
@@ -492,7 +492,10 @@ def scan_directory(
             continue
         if real_key in visited_dirs:
             continue
-        if not is_path_inside(cur_dir, clean_root):
+        try:
+            if os.path.commonpath([root_real, real_key]) != root_real:
+                continue
+        except ValueError:
             continue
         visited_dirs.add(real_key)
 
@@ -564,16 +567,6 @@ def scan_directory(
                 summary.photos += 1
             else:
                 summary.videos += 1
-
-            # Повторно не пересчитываем partial_hash и EXIF для неизменившихся pending/unchanged файлов
-            if (
-                existing is not None
-                and int(existing["size"]) == int(st.st_size)
-                and int(existing["mtime_ns"]) == int(st.st_mtime_ns)
-                and existing["scan_status"] == "scanned"
-            ):
-                summary.unchanged_skipped += 1
-                continue
 
             try:
                 p_hash = compute_partial_hash(full_path, size=st.st_size)

@@ -720,6 +720,7 @@
       await Promise.all([P.refreshStudio(), P.refreshPeopleStatus(true)]);
     } finally {
       if (btn) btn.disabled = false;
+      if (P.paintStatus) P.paintStatus();
     }
   };
 
@@ -805,10 +806,13 @@
       }
       P.invalidatePlan();
     } finally {
-      if (yesBtn) yesBtn.disabled = false;
-      if (noBtn) noBtn.disabled = false;
-      if (btn) btn.disabled = false;
-      await Promise.all([P.refreshStudio(), P.refreshPeopleStatus(true)]);
+      try {
+        await Promise.all([P.refreshStudio(), P.refreshPeopleStatus(true)]);
+      } finally {
+        if (yesBtn) yesBtn.disabled = false;
+        if (noBtn) noBtn.disabled = false;
+        if (btn) btn.disabled = false;
+      }
     }
   };
 
@@ -838,6 +842,7 @@
       }
     } finally {
       if (btn) btn.disabled = false;
+      if (P.paintStatus) P.paintStatus();
     }
   };
 
@@ -986,6 +991,7 @@
       await Promise.all([P.refreshStudio(), P.refreshPeopleStatus(true)]);
     } finally {
       btn.disabled = false;
+      if (P.updateInspectorSelectionUI) P.updateInspectorSelectionUI();
     }
   });
 
@@ -1045,6 +1051,7 @@
       }
     } finally {
       btn.disabled = false;
+      if (P.updateInspectorSelectionUI) P.updateInspectorSelectionUI();
     }
   });
 
@@ -1066,10 +1073,16 @@
       const pid = s.inspectorPersonId;
       await Promise.all([P.refreshStudio(), P.refreshPeopleStatus(true)]);
       if (pid != null) {
-        await P.openInspector(pid);
+        const stillExists = s.persons.some((p) => Number(p.id) === Number(pid) && Number(p.face_count || 0) > 0);
+        if (stillExists) {
+          await P.openInspector(pid);
+        } else {
+          P.closeInspector();
+        }
       }
     } finally {
       btn.disabled = false;
+      if (P.updateInspectorSelectionUI) P.updateInspectorSelectionUI();
     }
   });
 

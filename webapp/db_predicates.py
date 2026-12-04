@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 from unlim_common import DEFERRED_MARKER
 from utils import sqlite_ro_uri
@@ -34,6 +35,21 @@ def connect_ro(db_file: Path, *, timeout: float = 30) -> sqlite3.Connection:
     c.execute("PRAGMA cache_size=-16384")
     c.execute("PRAGMA temp_store=MEMORY")
     return c
+
+
+def db_wal_sig(db_file: Path) -> tuple[Any, ...] | None:
+    """Сигнатура файла БД и его WAL для инвалидации кешей чтения (или None, если БД нет)."""
+    try:
+        st = db_file.stat()
+    except OSError:
+        return None
+    wal_path = Path(f"{db_file}-wal")
+    try:
+        wst = wal_path.stat()
+        wal_sig: tuple[Any, ...] | None = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal_sig = None
+    return (str(db_file), st.st_ino, st.st_mtime_ns, st.st_size, wal_sig)
 
 
 def connect_rw(db_file: Path, *, timeout: float = 30) -> sqlite3.Connection:

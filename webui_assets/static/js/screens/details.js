@@ -311,7 +311,7 @@
   // Чистка Безлимита: отмеченные файлы (path из списка) живут, пока открыт этот экран, и не
   // сбрасываются при листании; clean — счётчики /api/unlim/clean и почему кнопки сейчас выключены
   const picked = new Set();
-  const clean = { data: null, at: 0, why: '', seen: null };
+  const clean = { data: null, at: 0, why: '', seen: null, seq: 0 };
   const canPick = () => source === 'unlim' && files.status === 'downloaded';
   // Скачанное Безлимита по умолчанию плитками: человек смотрит фото, прежде чем убрать их в Корзину
   const VIEW_KEY = 'yadisk-clean-view';
@@ -319,6 +319,7 @@
     try { return localStorage.getItem(VIEW_KEY); } catch (e) { return 'grid'; }
   })()) === 'list' ? 'list' : 'grid';
   let viewerAt = -1;
+  let viewerPath = null;
   let viewerTrap = null;
   const VIDEO_RE = /\.(mp4|mov|m4v|avi|mkv|3gp|webm|mts|m2ts|wmv)$/i;
   const thumbUrl = (x, size) =>
@@ -456,6 +457,15 @@
 
     App.html(pagerBox, FT.pagerHtml(d, items.length, 'files-page'));
     paintCleanBar();
+    if (viewerAt >= 0 && viewerPath) {
+      const idx = items.findIndex((it) => it.path === viewerPath);
+      if (idx >= 0) {
+        viewerAt = idx;
+        paintViewer();
+      } else {
+        closeViewer();
+      }
+    }
   }
 
   // ── Чистка Безлимита: скачанное — в Корзину Яндекса (unlim_clean.py в слоте unlim_collect) ──
@@ -472,10 +482,12 @@
   async function loadClean() {
     if (source !== 'unlim') return;
     clean.at = Date.now();
+    const want = source;
+    const seq = ++clean.seq;
     const res = await App.api.get(`/api/unlim/clean${App.demo ? `?demo=${encodeURIComponent(App.demo)}` : ''}`);
-    if (source !== 'unlim') return;
+    if (App.state.route !== 'details' || want !== source || seq !== clean.seq) return;
     clean.data = res && res.ok && res.data && res.data.ok !== false ? res.data : null;
-    App.render();
+    if (App.state.status) paintClean(App.state.status);
   }
 
   function paintCleanBar() {
@@ -638,7 +650,7 @@
           <div class="card" id="det-verify-card">${head('shield-check', 'info', 'Проверка скачанных файлов',
             'Все ли файлы на месте и совпадают ли они с теми, что на Яндексе')}
             <div id="det-verify"></div><div class="row verify-actions" id="det-verify-actions"></div><div id="det-verify-list"></div></div>
-          <div class="card"><details><summary>Для опытных: журнал и пересбор списка</summary><div class="body">
+          <div class="card"><details id="det-log-box"><summary>Для опытных: журнал и пересбор списка</summary><div class="body">
             <div class="row" style="margin-bottom:12px">
               <button type="button" data-action="details-relist" id="det-relist">${App.icon('refresh')}Собрать список файлов заново</button>
               <a class="btn" href="/api/logs/bundle">${App.icon('download')}Скачать отчёт для поддержки</a></div>
@@ -666,6 +678,12 @@
           else if (ev.key === 'ArrowRight') stepViewer(1);
         });
       }
+      const logBoxEl = byId('det-log-box');
+      if (logBoxEl && logBoxEl.addEventListener) {
+        logBoxEl.addEventListener('toggle', () => {
+          if (logBoxEl.open && App.state.status) App.text(byId('det-log'), taskLog(App.state.status));
+        });
+      }
       const bound = App.FileTable.bindSearch(byId('det-files-q'), (q) => {
         files.q = q;
         files.page = 1;
@@ -690,6 +708,7 @@
       picked.clear();
       clean.data = null;
       clean.seen = null;
+      ++clean.seq;
       files.status = 'not_downloaded';
       files.folder = '';
       files.q = '';
@@ -743,26 +762,30 @@
         ? `<table class="list"><tbody>${recent.map((x) => `<tr><td class="name">${esc(String(x.path).split('/').pop())}</td>
             <td>${fmt.bytes(x.size)}</td><td class="tiny">${x.at ? fmt.hhmm(x.at) : ''}</td></tr>`).join('')}</tbody></table>`
         : `<div class="empty">${App.icon('hourglass')}Пока ничего.</div>`);
+      const offline = !!App.state.offline;
+      const root = byId('screen-details');
+      const mutSel = '[data-action="verify-start"],[data-action="verify-stop"],[data-action="verify-requeue"],' +
+        '[data-action="clean-start"],[data-action="clean-stop"],[data-action="details-relist"],' +
+        '[data-action="retry-failed"],[data-action="rescue-start"]';
+      if (!offline && root && typeof root.querySelectorAll === 'function') {
+        for (const b of root.querySelectorAll(mutSel)) {
+          if (b.dataset && b.dataset.offDis === '1') {
+            delete b.dataset.offDis;
+            b.disabled = false;
+          }
+        }
+      }
       const slot = (s.tasks || {})[VERIFY[source].slot];
       byId('det-relist').disabled = !!(slot && slot.running && slot.kind === VERIFY[source].kind);
       paintVerify(s);
       paintClean(s);
-      App.text(byId('det-log'), taskLog(s));
-      const offline = !!App.state.offline;
-      const root = byId('screen-details');
-      if (root && typeof root.querySelectorAll === 'function') {
-        const mutSel = '[data-action="verify-start"],[data-action="verify-stop"],[data-action="verify-requeue"],' +
-          '[data-action="clean-start"],[data-action="clean-stop"],[data-action="details-relist"],' +
-          '[data-action="retry-failed"],[data-action="rescue-start"]';
+      const logBox = byId('det-log-box');
+      if (!logBox || logBox.open) App.text(byId('det-log'), taskLog(s));
+      if (offline && root && typeof root.querySelectorAll === 'function') {
         for (const b of root.querySelectorAll(mutSel)) {
-          if (offline) {
-            if (!b.disabled) {
-              b.disabled = true;
-              if (b.dataset) b.dataset.offDis = '1';
-            }
-          } else if (b.dataset && b.dataset.offDis === '1') {
-            delete b.dataset.offDis;
-            b.disabled = false;
+          if (!b.disabled) {
+            b.disabled = true;
+            if (b.dataset) b.dataset.offDis = '1';
           }
         }
       }
@@ -873,11 +896,29 @@
       if (path === undefined || el.dataset.path === path) { el.focus(); return; }
     }
   }
+  function syncGridPicked() {
+    const bodyBox = byId('det-files-body');
+    if (bodyBox && typeof bodyBox.querySelectorAll === 'function') {
+      for (const box of bodyBox.querySelectorAll('input[data-action="clean-pick"]')) {
+        const on = picked.has(box.dataset.path);
+        box.checked = on;
+        const tile = box.closest ? box.closest('.tile') : null;
+        if (tile && tile.classList) tile.classList.toggle('on', on);
+      }
+      const pageBox = bodyBox.querySelector('input[data-action="clean-pick-page"]');
+      if (pageBox) {
+        const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
+        pageBox.checked = !!(free.length && free.every((x) => picked.has(x.path)));
+      }
+    }
+    paintCleanBar();
+  }
+
   App.action('clean-pick-shown', () => {
     const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
     const all = free.every((x) => picked.has(x.path));
     for (const x of free) { if (all) picked.delete(x.path); else picked.add(x.path); }
-    paintFiles();
+    syncGridPicked();
   });
   App.action('files-view', (btn) => {
     view = btn.dataset.view === 'list' ? 'list' : 'grid';
@@ -893,9 +934,11 @@
     const box = byId('det-viewer');
     if (!box) return;
     if (!x) { closeViewer(); return; }
+    viewerPath = x.path || null;
     const wasHidden = box.classList && box.classList.contains ? box.classList.contains('hidden') : !viewerTrap;
     box.classList.remove('hidden');
-    App.text(byId('det-viewer-cap'), `${x.name} · ${x.size ? fmt.bytes(x.size) : ''} · ${viewerAt + 1} из ${items.length}`);
+    App.text(byId('det-viewer-cap'), [x.name, x.size ? fmt.bytes(x.size) : '', `${viewerAt + 1} из ${items.length}`]
+      .filter(Boolean).join(' · '));
     App.html(byId('det-viewer-pic'), VIDEO_RE.test(x.name)
       ? `<div class="empty">${App.icon('video')}Видео можно посмотреть в папке скачивания, в «_unlim».</div>`
       : `<img alt="${esc(x.name)}" src="${thumbUrl(x, 'big')}" data-thumb="1">`);
@@ -909,6 +952,7 @@
   }
   function closeViewer() {
     viewerAt = -1;
+    viewerPath = null;
     if (viewerTrap) {
       const release = viewerTrap;
       viewerTrap = null;
@@ -930,7 +974,7 @@
     const x = ((files.data || {}).items || [])[viewerAt];
     if (!x || x.trashed) return;
     if (picked.has(x.path)) picked.delete(x.path); else picked.add(x.path);
-    paintFiles();
+    syncGridPicked();
     paintViewer();
     const box = byId('det-viewer-actions');
     const pickBtn = box && typeof box.querySelector === 'function'
@@ -944,7 +988,7 @@
     paintFiles();
     refocus('clean-pick-page');
   });
-  App.action('clean-pick-none', () => { picked.clear(); paintFiles(); });
+  App.action('clean-pick-none', () => { picked.clear(); syncGridPicked(); });
   App.action('clean-choose', () => {
     files.status = 'downloaded';
     files.page = 1;

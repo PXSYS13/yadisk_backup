@@ -1,15 +1,15 @@
 """CLI для бэкапа Яндекс.Диска.
 
 Команды:
-    python main.py scan                 # обход дерева, заполнить state без скачивания
-    python main.py scan --root /Фото --root "/Работа/2024"   # только эти папки
-    python main.py download             # скачать всё pending
-    python main.py download --workers 4 # с заданным числом потоков
-    python main.py download --wait      # не выходить: отложенные повторять каждые 30 минут
-    python main.py retry-failed         # сбросить failed → pending и скачать
-    python main.py stats                # статистика по БД
-    python main.py verify               # все ли скачанные файлы на месте, размер и MD5
-    python main.py check                # проверить токен и доступ к диску
+    uv run core/main.py scan                 # обход дерева, заполнить state без скачивания
+    uv run core/main.py scan --root /Фото --root "/Работа/2024"   # только эти папки
+    uv run core/main.py download             # скачать всё pending
+    uv run core/main.py download --workers 4 # с заданным числом потоков
+    uv run core/main.py download --wait      # не выходить: отложенные повторять каждые 30 минут
+    uv run core/main.py retry-failed         # сбросить failed → pending и скачать
+    uv run core/main.py stats                # статистика по БД
+    uv run core/main.py verify               # все ли скачанные файлы на месте, размер и MD5
+    uv run core/main.py check                # проверить токен и доступ к диску
 """
 
 from __future__ import annotations
@@ -279,8 +279,8 @@ def _print_deferred_hint(state: State) -> None:
     В Web UI повторы каждые 30 минут ведёт интерфейс, поэтому там подсказка не печатается.
     """
     print(f"\n  Скачано всё, что Яндекс отдаёт сейчас. Ждут Яндекса: {_deferred_text(state)}.")
-    print("  Повторить их: python main.py download. С ключом --wait программа будет пробовать их сама")
-    print("  каждые 30 минут, пока не скачает всё: python main.py download --wait", flush=True)
+    print("  Повторить их: uv run core/main.py download. С ключом --wait программа будет пробовать их сама")
+    print("  каждые 30 минут, пока не скачает всё: uv run core/main.py download --wait", flush=True)
 
 
 class _ScanProgress:
@@ -317,7 +317,7 @@ def _print_summary(counters: dict, elapsed: float) -> None:
         f"отложено {counters.get('deferred', 0)} | время {human_duration(elapsed)}"
     )
     if counters.get("failed", 0) > 0:
-        print("  💡 Если файлы упали из-за сбоев серверов Яндекса (50x/429) — запустите: python main.py retry-failed")
+        print("  💡 Если файлы упали из-за сбоев серверов Яндекса (50x/429) — запустите: uv run core/main.py retry-failed")
         print(f"     Новости и статус работы серверов Яндекса: {TELEGRAM_CHANNEL}")
 
 
@@ -467,7 +467,7 @@ def _scan_if_empty(cfg: dict, state: State, args: argparse.Namespace) -> int | N
     """Пустая очередь — сначала собрать список, как `scan`. Код выхода, если сбор не удался."""
     if state.get_stats().get("pending", 0) != 0:
         return None
-    print("В БД нет pending-файлов. Сначала выполни: python main.py scan")
+    print("В БД нет pending-файлов. Сначала выполни: uv run core/main.py scan")
     # Но всё-равно попробуем — может пользователь сначала запустил download
     if args.no_scan:
         return None
@@ -605,7 +605,7 @@ def cmd_stats(cfg: dict, args: argparse.Namespace) -> int:
         # Ровно об этом спрашивают чаще всего: «упала доля успешных скачиваний — у всех так?»
         print("\n  Всё, что Яндекс отдаёт сейчас, уже скачано: в очереди только файлы, чьи серверы")
         print("  хранения молчат. Поэтому новые попытки почти все неудачные — это не поломка.")
-        print("  Пусть программа повторяет их сама: python main.py download --wait")
+        print("  Пусть программа повторяет их сама: uv run core/main.py download --wait")
     return 0
 
 

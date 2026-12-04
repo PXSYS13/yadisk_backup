@@ -1,7 +1,7 @@
 """Чистка Безлимита: скачанные файлы — в Корзину Яндекса, чтобы освободить место.
 
-  python unlim_clean.py --all            # всё, что уже скачано на компьютер
-  python unlim_clean.py --ids FILE       # выбранные: JSON-список file_id из unlim_state.db
+  uv run core/unlim_clean.py --all            # всё, что уже скачано на компьютер
+  uv run core/unlim_clean.py --ids FILE       # выбранные: JSON-список file_id из unlim_state.db
 
 В Корзину уходит только файл, который программа скачала и который сейчас лежит на компьютере
 с тем же размером, что у Яндекса (MD5 сверялся при скачивании), и у которого проверка
@@ -143,7 +143,14 @@ def pick(db_path: str, ids: list[str] | None) -> tuple[list[Target], Counter]:
         if ids is None:
             rows = c.execute(f"{cols} WHERE status = 'downloaded' AND trashed_at IS NULL ORDER BY rowid").fetchall()
         else:
-            rows = [c.execute(f"{cols} WHERE file_id = ?", (fid,)).fetchone() for fid in dict.fromkeys(ids)]
+            unique_ids = list(dict.fromkeys(ids))
+            by_id: dict[str, sqlite3.Row] = {}
+            for i in range(0, len(unique_ids), 500):
+                chunk = unique_ids[i:i + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in c.execute(f"{cols} WHERE file_id IN ({ph})", chunk):
+                    by_id[r["file_id"]] = r
+            rows = [by_id.get(fid) for fid in unique_ids]
     finally:
         c.close()
     ready: list[Target] = []

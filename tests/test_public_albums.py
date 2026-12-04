@@ -499,3 +499,38 @@ def test_long_cyrillic_album_names_keep_the_photo_id_and_fit_in_bytes(db, album,
     name = os.path.basename(pd.local_target("/dl", job))
     assert len(name.encode("utf-8")) <= utils.MAX_NAME_LEN and name.endswith(f"__{key}.jpg")
     assert name.startswith("Я" * 100)
+
+
+def test_apply_link_folder_dates_stamps_sanitized_folders_and_root_path(db, tmp_path):
+    """_apply_link_folder_dates санитизирует сегменты как remote_parts и ставит даты на base при root_path != '/'."""
+    import core.public_db as pdb
+    from core.public_db import sanitize_component
+
+    dl = tmp_path / "dl"
+    base = dl / "_ссылки" / "Альбом"
+    clean_root = sanitize_component("Фото: отпуск?")
+    clean_sub = sanitize_component("День 1?")
+    sub_dir = base / clean_root / clean_sub
+    sub_dir.mkdir(parents=True)
+
+    db.execute(
+        "INSERT INTO links (url, public_url, root_path, name, kind, local_dir, state) "
+        "VALUES ('https://disk.yandex.ru/d/abc', 'https://disk.yandex.ru/d/abc', '/Фото: отпуск?', 'Альбом', 'dir', '_ссылки/Альбом', 'active')"
+    )
+    lid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    ts_root = 1609459200.0
+    ts_sub = 1612137600.0
+    db.executemany(
+        "INSERT INTO link_folders (link_id, path, created, modified) VALUES (?, ?, ?, ?)",
+        [
+            (lid, "/Фото: отпуск?", ts_root, ts_root),
+            (lid, "/Фото: отпуск?/День 1?", ts_sub, ts_sub),
+        ],
+    )
+    db.commit()
+
+    stamped = pdb._apply_link_folder_dates(db, str(dl))
+    assert stamped >= 2
+    assert abs(sub_dir.stat().st_mtime - ts_sub) < 2.0
+    assert abs(base.stat().st_mtime - ts_root) < 2.0
+    assert abs((base / clean_root).stat().st_mtime - ts_root) < 2.0

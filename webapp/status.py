@@ -35,17 +35,18 @@ def api_status(demo: str | None = None):
         "token_masked": config.mask_token(cfg.get("token", "")),
     }
     settings = config.get_settings()
-    token = access.token_snapshot(cfg["token"])
-    cookies = access.check_cookies()
-    disk_db = disk_db_stats()
-    unlim_db = unlim_db_stats()
-    pipe_st = rescue_mod.rescue.status()
-    free = free_space(cfg["download_dir"])
     demo_data = demo_rescue(demo, cfg) if demo in DEMO_STATES and demo_on(demo) else None
     if demo_data:
         token, cookies = demo_data["token"], demo_data["cookies"]
         disk_db, unlim_db = demo_data["disk_db"], demo_data["unlim_db"]
         free = demo_data["free_space"]
+    else:
+        token = access.token_snapshot(cfg["token"])
+        cookies = access.check_cookies()
+        disk_db = disk_db_stats()
+        unlim_db = unlim_db_stats()
+        free = free_space(cfg["download_dir"])
+    pipe_st = rescue_mod.rescue.status()
     diag = diagnostics.diagnose_tasks()
     unlim_local = local_size(os.path.join(cfg["download_dir"], "_unlim"), sync=False)
     disk_local_base = local_size(cfg["download_dir"], exclude_names=("_unlim",), sync=False)

@@ -3,7 +3,7 @@
 Каждые 2 секунды читает state.db, перерисовывает экран:
 проценты, скорость, ETA, последние скачанные файлы.
 
-Запуск: двойной клик по watch.bat или `python watch.py` в терминале.
+Запуск: двойной клик по tools/watch.bat или `uv run core/watch.py` в терминале.
 Закрыть: Ctrl+C или просто закрыть окно.
 """
 
@@ -217,7 +217,7 @@ def main() -> int:
             if s["deferred"] and not untried:
                 print("\n  Всё, что Яндекс отдаёт сейчас, уже скачано. Остальные файлы лежат на серверах,")
                 print("  которые молчат, — новые попытки почти все неудачные, это не поломка.")
-                print("  Повторять их сам будет:  python main.py download --wait")
+                print("  Повторять их сам будет:  uv run core/main.py download --wait")
 
             # Если всё доделано — мигаем и выходим
             if total > 0 and s["pending"] == 0:
@@ -225,7 +225,7 @@ def main() -> int:
                 print("  ✅ ГОТОВО! Все файлы обработаны.")
                 if s["failed"] > 0:
                     print(f"  ⚠️  Недокачано файлов: {s['failed']} (обычно сбои узлов Яндекса).")
-                    print("     Запустите повтор:  python main.py retry-failed")
+                    print("     Запустите повтор:  uv run core/main.py retry-failed")
                     print(f"     Статус работы серверов и помощь:  {TELEGRAM_CHANNEL}")
                 print("=" * 70)
                 break

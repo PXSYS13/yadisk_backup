@@ -327,6 +327,8 @@ class UploadState:
                     if r["remote_name"]
                 }
 
+                update_rows: list[tuple] = []
+                insert_rows: list[tuple] = []
                 for rec in records:
                     pk = path_key(rec["local_path"])
                     seen_keys.add(pk)
@@ -366,46 +368,8 @@ class UploadState:
                             if accepted
                             else None
                         )
-                        c.execute(
-                            "UPDATE upload_files SET local_path=?, rel_path=?, name=?, media_kind=?, "
-                            "mime=?, size=?, mtime_ns=?, md5=NULL, sha256=NULL, shot_time=?, "
-                            "remote_name=?, remote_id=NULL, status=?, error=?, attempts=0, "
-                            "uploaded_at=NULL, updated_at=? WHERE id=?",
-                            (
-                                rec["local_path"],
-                                rec["rel_path"],
-                                rec["name"],
-                                rec.get("media_kind"),
-                                rec.get("mime"),
-                                size,
-                                mtime_ns,
-                                rec.get("shot_time"),
-                                rname,
-                                desired_status,
-                                rec.get("reason"),
-                                now,
-                                prev["id"],
-                            ),
-                        )
-                        if accepted:
-                            updated += 1
-                        else:
-                            unsupported += 1
-                        continue
-
-                    rname = (
-                        self._pick_unique_name(rec["name"], pk, used_remote_names)
-                        if accepted
-                        else None
-                    )
-                    c.execute(
-                        "INSERT INTO upload_files "
-                        "(local_path, path_key, rel_path, name, media_kind, mime, size, mtime_ns, "
-                        "shot_time, remote_name, status, error, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
+                        update_rows.append((
                             rec["local_path"],
-                            pk,
                             rec["rel_path"],
                             rec["name"],
                             rec.get("media_kind"),
@@ -417,12 +381,55 @@ class UploadState:
                             desired_status,
                             rec.get("reason"),
                             now,
-                        ),
+                            prev["id"],
+                        ))
+                        if accepted:
+                            updated += 1
+                        else:
+                            unsupported += 1
+                        continue
+
+                    rname = (
+                        self._pick_unique_name(rec["name"], pk, used_remote_names)
+                        if accepted
+                        else None
                     )
+                    insert_rows.append((
+                        rec["local_path"],
+                        pk,
+                        rec["rel_path"],
+                        rec["name"],
+                        rec.get("media_kind"),
+                        rec.get("mime"),
+                        size,
+                        mtime_ns,
+                        rec.get("shot_time"),
+                        rname,
+                        desired_status,
+                        rec.get("reason"),
+                        now,
+                    ))
                     if accepted:
                         added += 1
                     else:
                         unsupported += 1
+
+                if update_rows:
+                    c.executemany(
+                        "UPDATE upload_files SET local_path=?, rel_path=?, name=?, media_kind=?, "
+                        "mime=?, size=?, mtime_ns=?, md5=NULL, sha256=NULL, shot_time=?, "
+                        "remote_name=?, remote_id=NULL, status=?, error=?, attempts=0, "
+                        "uploaded_at=NULL, updated_at=? WHERE id=?",
+                        update_rows,
+                    )
+                if insert_rows:
+                    c.executemany(
+                        "INSERT INTO upload_files "
+                        "(local_path, path_key, rel_path, name, media_kind, mime, size, mtime_ns, "
+                        "shot_time, remote_name, status, error, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        insert_rows,
+                    )
 
                 if prune_missing:
                     stale_ids = [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -142,7 +143,7 @@ def save_face_crop(
     resized = cropped.resize((int(size), int(size)), Image.Resampling.LANCZOS)
 
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    os.makedirs(to_long_path(str(out_path.parent)), exist_ok=True)
     resized.save(to_long_path(str(out_path)), format="JPEG", quality=88)
 
 
@@ -156,5 +157,5 @@ def save_media_thumb(
     thumb.thumbnail((int(max_side), int(max_side)), Image.Resampling.LANCZOS)
 
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    os.makedirs(to_long_path(str(out_path.parent)), exist_ok=True)
     thumb.save(to_long_path(str(out_path)), format="JPEG", quality=82)

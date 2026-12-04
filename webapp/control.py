@@ -33,6 +33,7 @@ from utils import (
     to_long_path,
 )
 from webapp import access, config, folders, paths
+from webapp import people as people_mod
 from webapp import rescue as rescue_mod
 from webapp.clean_routes import (  # noqa: F401 — реэкспорт для обратной совместимости
     CLEAN_BUSY,
@@ -94,8 +95,14 @@ def _resp(t: tuple[bool, str]) -> dict:
 
 
 def busy_msg() -> str:
-    """Почему сейчас нельзя качать: идёт проверка скачанного или чистка Безлимита."""
-    return VERIFY_BUSY if verify_running() else CLEAN_BUSY if clean_running() else ""
+    """Почему сейчас нельзя качать: идёт проверка, чистка Безлимита или сортировка по людям."""
+    if verify_running():
+        return VERIFY_BUSY
+    if clean_running():
+        return CLEAN_BUSY
+    if people_mod.people_moving():
+        return "Сейчас идёт сортировка по людям (перенос файлов) — дождитесь её конца"
+    return ""
 
 
 # ── Настройки: что и как качать ──
@@ -185,6 +192,10 @@ def api_set_dir(payload: DownloadDirPayload):
         raise HTTPException(409, "Сначала остановите скачивание по ссылкам — потом можно сменить папку")
     if organize_moving():
         raise HTTPException(409, ORGANIZE_BUSY)
+    if busy := busy_msg():
+        raise HTTPException(409, busy)
+    if tm.any_alive(SLOT_DISK) or tm.any_alive(UNLIM_SLOT_PREFIX):
+        raise HTTPException(409, "Сначала дождитесь конца текущей операции — потом можно сменить папку")
     ok, msg = is_safe_download_dir(d)
     if ok and _inside_program(d):
         ok, msg = False, "Это папка самой программы: файлы с Диска легли бы поверх её файлов. Выберите другую"
@@ -193,7 +204,7 @@ def api_set_dir(payload: DownloadDirPayload):
         raise HTTPException(400, msg)
     config.env_set_verified("DOWNLOAD_DIR", d)
     log.info("папка скачивания сохранена: %s", d)
-    return {"ok": True, "download_dir": d, "free_space": free_space(d)}
+    return {"ok": True, "download_dir": d, "free_space": free_space(d, fresh=True)}
 
 
 # ── «Режим спасения»: запуск, повторы, остановка ──
@@ -242,10 +253,16 @@ def api_rescue_start():
         return {"ok": False, "msg": ORGANIZE_BUSY}
     if busy := busy_msg():
         return {"ok": False, "msg": busy}
+    cfg = config.get_config()
+    if do_disk and (r.waits_for("disk", "overdraft") or access.token_snapshot(cfg["token"]).get("overdraft")):
+        access.invalidate_token_cache()
     src = access.preflight_sources(do_disk, do_unlim)
     if src["error"]:
         return {"ok": False, "msg": src["error"]}
-    if do_disk and not src.get("run_unlim") and access.check_token(config.get_config()["token"]).get("overdraft"):
+    tok = src.get("token") if "token" in src else (
+        access.check_token(cfg["token"]) if do_disk and not src.get("run_unlim") else {}
+    )
+    if do_disk and not src.get("run_unlim") and (tok or {}).get("overdraft"):
         # Качать нечего: Диск переполнен, а Безлимит не выбран или не подключён. Запуск только
         # собрал бы список и снова остановился на «переполнен»
         return {"ok": False, "msg": STILL_FULL}

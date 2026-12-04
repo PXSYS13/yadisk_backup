@@ -211,6 +211,8 @@ def to_long_path(path: str) -> str:
 def path_key(path: str) -> str:
     """Ключ нормализованного пути для словарей и БД с учётом регистронезависимости ОС."""
     norm = os.path.normpath(strip_long_prefix(path))
+    if sys.platform == "darwin":
+        norm = unicodedata.normalize("NFC", norm)
     return norm.casefold() if CASE_INSENSITIVE_PATHS else norm
 
 

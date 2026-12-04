@@ -189,7 +189,7 @@
         return ['live', 'activity', 'Скачиваю файлы…'];
       case 'waiting':
         return ['wait', 'clock', `${src.wait_kind === 'deferred' || !src.reason ? 'Всё доступное скачано' : src.reason}. ` +
-          `Следующая попытка в ${fmt.hhmm(src.next_retry_at)}`];
+          (src.next_retry_at ? `Следующая попытка в ${fmt.hhmm(src.next_retry_at)}` : 'Скоро попробую снова')];
       case 'done': return ['ok', 'check', f.failed ? `Готово. Не скачались: ${fmt.files(f.failed)}` : 'Готово: все файлы сохранены'];
       case 'needs_action': case 'error': return ['err', 'alert', src.reason || 'Нужно ваше действие — подробности выше'];
       case 'stopped': return ['', 'stop', 'На паузе. Всё скачанное сохранено'];
@@ -892,10 +892,12 @@
           : tok.unreachable ? 'Яндекс сейчас не ответил на проверку — ключ, скорее всего, в порядке'
             : 'Не задан — без него обычный Диск не скачать');
         tone('token', tok.ok ? 'ok' : tok.overdraft ? 'err' : tok.unreachable ? 'wait' : actionId === 'token' ? 'err' : '');
+        const tokWrap = q('[data-wrap="token"]');
+        const tokOpen = !!(tokWrap && tokWrap.classList && !tokWrap.classList.contains('hidden'));
         App.html(q('[data-field="token-buttons"]'), !withButtons ? '' : tok.ok || tok.unreachable || tok.overdraft
-          ? '<button type="button" class="small" data-action="toggle-form" data-form-kind="token">Заменить ключ</button>' +
+          ? `<button type="button" class="small" data-action="toggle-form" data-form-kind="token" aria-expanded="${tokOpen}">Заменить ключ</button>` +
             '<button type="button" class="small danger" data-action="token-clear">Удалить ключ</button>'
-          : `<button type="button" class="small primary" data-action="toggle-form" data-form-kind="token">${icon('key')}Ввести ключ</button>`);
+          : `<button type="button" class="small primary" data-action="toggle-form" data-form-kind="token" aria-expanded="${tokOpen}">${icon('key')}Ввести ключ</button>`);
       }
       if (q('[data-row="folder"]')) {
         const cfg = s.config || {};
@@ -908,11 +910,20 @@
           `${esc(cfg.download_dir || '—')}${cfg.download_dir_set ? '' : ' (по умолчанию)'}${free}${short}${fat}`);
         tone('folder', actionId === 'free_space' ? 'err' : short || fat || !cfg.download_dir_set ? 'wait' : 'ok');
         const linksRunning = !!(s.links && s.links.running);
-        App.html(q('[data-field="folder-buttons"]'), !withButtons ? '' : running || linksRunning
+        const dirLocked = running || linksRunning;
+        const fWrap = q('[data-wrap="folder"]');
+        if (dirLocked && fWrap && fWrap.classList) fWrap.classList.add('hidden');
+        const fOpen = !!(fWrap && fWrap.classList && !fWrap.classList.contains('hidden'));
+        App.html(q('[data-field="folder-buttons"]'), !withButtons ? '' : dirLocked
           ? `<span class="tiny">Сменить папку можно после остановки скачивания${running ? '' : ' по ссылкам'}</span>`
-          : '<button type="button" class="small" data-action="toggle-form" data-form-kind="folder">Сменить папку</button>');
+          : `<button type="button" class="small" data-action="toggle-form" data-form-kind="folder" aria-expanded="${fOpen}">Сменить папку</button>`);
         const input = q('[data-field="folder-input"]');
-        if (input && !input.value && document.activeElement !== input) input.value = cfg.download_dir || '';
+        const fSave = q('[data-action="folder-save"]');
+        if (input) {
+          input.disabled = dirLocked;
+          if (( !fOpen || !input.value ) && document.activeElement !== input) input.value = cfg.download_dir || '';
+        }
+        if (fSave) fSave.disabled = dirLocked;
       }
       if (q('[data-row="cookies"]')) {
         const coo = s.cookies || {};
@@ -921,18 +932,22 @@
           : 'Не подключён — нужен, чтобы скачать фото, загруженные с телефона');
         const unlimAction = ((((s.rescue || {}).sources || {}).unlim) || {}).action;
         tone('cookies', unlimAction === 'cookies' ? 'err' : coo.ok ? 'ok' : '');
+        const cooWrap = q('[data-wrap="cookies"]');
+        const cooOpen = !!(cooWrap && cooWrap.classList && !cooWrap.classList.contains('hidden'));
         App.html(q('[data-field="cookies-buttons"]'), !withButtons ? '' : coo.ok
-          ? '<button type="button" class="small" data-action="toggle-form" data-form-kind="cookies">Обновить доступ</button>' +
+          ? `<button type="button" class="small" data-action="toggle-form" data-form-kind="cookies" aria-expanded="${cooOpen}">Обновить доступ</button>` +
             '<button type="button" class="small danger" data-action="cookies-clear">Удалить доступ</button>'
-          : `<button type="button" class="small primary" data-action="toggle-form" data-form-kind="cookies">${icon('image')}Подключить Безлимит</button>`);
+          : `<button type="button" class="small primary" data-action="toggle-form" data-form-kind="cookies" aria-expanded="${cooOpen}">${icon('image')}Подключить Безлимит</button>`);
       }
     },
     open(el, kind) {
       const wrap = el && el.querySelector(`[data-wrap="${kind}"]`);
       if (!wrap) return;
       wrap.classList.remove('hidden');
+      const toggle = el.querySelector(`[data-action="toggle-form"][data-form-kind="${kind}"]`);
+      if (toggle) toggle.setAttribute('aria-expanded', 'true');
       const input = wrap.querySelector('input,textarea');
-      if (input) input.focus();
+      if (input && !input.disabled) input.focus();
     },
   };
 
@@ -940,11 +955,14 @@
   const field = (root, name) => root.querySelector(`[data-field="${name}"]`);
 
   App.action('toggle-form', (btn) => {
-    const wrap = accessRoot(btn).querySelector(`[data-wrap="${btn.dataset.formKind}"]`);
+    const root = accessRoot(btn);
+    const wrap = root.querySelector(`[data-wrap="${btn.dataset.formKind}"]`);
     wrap.classList.toggle('hidden');
-    if (!wrap.classList.contains('hidden')) {
+    const isOpen = !wrap.classList.contains('hidden');
+    btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (isOpen) {
       const input = wrap.querySelector('input,textarea');
-      if (input) input.focus();
+      if (input && !input.disabled) input.focus();
     }
   });
 
@@ -973,7 +991,10 @@
   App.action('token-clear', async (btn) => {
     const yes = await App.confirm({ title: 'Удалить ключ доступа?', danger: true, ok: 'Удалить ключ',
       text: 'Обычный Диск перестанет скачиваться, пока вы не введёте ключ снова. Скачанные файлы останутся.' });
-    if (yes) App.run(btn, () => App.api.post('/api/config/token/clear'));
+    if (yes) {
+      const res = await App.run(btn, () => App.api.post('/api/config/token/clear'));
+      if (res && res.ok) App.text(field(accessRoot(btn), 'token-result'), '');
+    }
   });
 
   App.action('folder-save', (btn) => App.run(btn, async () => {
@@ -1020,7 +1041,10 @@
   App.action('cookies-clear', async (btn) => {
     const yes = await App.confirm({ title: 'Удалить доступ к Безлимиту?', danger: true, ok: 'Удалить доступ',
       text: 'Фото из Безлимита перестанут скачиваться, пока вы не подключите доступ снова. Скачанное останется.' });
-    if (yes) App.run(btn, () => App.api.post('/api/cookies/clear'));
+    if (yes) {
+      const res = await App.run(btn, () => App.api.post('/api/cookies/clear'));
+      if (res && res.ok) App.text(field(accessRoot(btn), 'cookies-result'), '');
+    }
   });
 
   // ── Общие действия ──

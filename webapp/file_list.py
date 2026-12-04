@@ -171,8 +171,9 @@ def _base_where(source: str, folder: str, link_id: int | None) -> tuple[list[str
     if source == "disk" and folder:
         _path, prefix = folder_split(folder)
         if prefix != "disk:/":
-            clauses.append("substr(f.remote_path, 1, ?) = ?")
-            params.extend([len(prefix), prefix])
+            hi = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+            clauses.append("(f.remote_path >= ? AND f.remote_path < ?)")
+            params.extend([prefix, hi])
     if source == "links":
         clauses.append("l.state = 'active'")
         clauses.append("f.status <> 'gone'")
@@ -406,15 +407,7 @@ def query_files(
 
 # ── Потоковый экспорт CSV / TXT ─────────────────────────────────────────────
 
-def _csv_safe(value: object) -> str:
-    """Нейтрализует формулы Excel, включая ведущие пробелы перед =/+/-/@ (поверх utils.csv_safe)."""
-    raw = "" if value is None else str(value)
-    out = csv_safe(raw)
-    if out == raw and raw:
-        stripped = raw.lstrip(" \t\r\n")
-        if stripped and stripped[0] in ("=", "+", "-", "@"):
-            return "'" + raw
-    return out
+_csv_safe = csv_safe
 
 
 def iter_files_for_export(

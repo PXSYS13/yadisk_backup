@@ -47,28 +47,33 @@
     let inFlight = false;
     let again = false;
     let nextArgs = null;
-    return async function coalesced(...args) {
-      if (inFlight) {
+    let activePromise = null;
+    return function coalesced(...args) {
+      if (inFlight && activePromise) {
         again = true;
         nextArgs = args;
-        return undefined;
+        return activePromise;
       }
       inFlight = true;
       let curArgs = args;
-      let result;
-      try {
-        do {
+      activePromise = (async () => {
+        let result;
+        try {
+          do {
+            again = false;
+            nextArgs = null;
+            result = await fn(...curArgs);
+            if (again && nextArgs) curArgs = nextArgs;
+          } while (again);
+        } finally {
+          inFlight = false;
           again = false;
           nextArgs = null;
-          result = await fn(...curArgs);
-          if (again && nextArgs) curArgs = nextArgs;
-        } while (again);
-      } finally {
-        inFlight = false;
-        again = false;
-        nextArgs = null;
-      }
-      return result;
+          activePromise = null;
+        }
+        return result;
+      })();
+      return activePromise;
     };
   };
 

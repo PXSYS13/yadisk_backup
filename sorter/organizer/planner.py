@@ -312,7 +312,7 @@ def check_hardlink_support(source_dir: str, target_dir: str) -> tuple[bool, str 
     fs_name = _get_windows_filesystem_name(dst_ancestor)
     if fs_name is not None:
         upper = fs_name.upper()
-        if upper in {"FAT", "FAT32", "EXFAT"} or upper not in {"NTFS", "UDF"}:
+        if upper not in {"NTFS", "UDF"}:
             return (
                 False,
                 f"Файловая система {fs_name} не поддерживает жёсткие ссылки — "
@@ -450,14 +450,23 @@ def _allocate_destination(
     base_filename: str,
     allocated_keys: set[str],
     media_id: int,
+    dir_exists_cache: dict[tuple[str, ...], bool] | None = None,
 ) -> tuple[str, str]:
     """Выбирает уникальный путь назначения с суффиксами _2, _3, ... при коллизиях."""
+    dir_key = tuple(rel_dir_parts)
+    if dir_exists_cache is not None:
+        dir_exists = dir_exists_cache.get(dir_key)
+        if dir_exists is None:
+            dir_exists = os.path.isdir(to_long_path(os.path.join(target_dir, *rel_dir_parts)))
+            dir_exists_cache[dir_key] = dir_exists
+    else:
+        dir_exists = True
     candidate = base_filename
     counter = 2
     for _attempt in range(_MAX_DEST_COLLISION_ATTEMPTS):
         dst_path = os.path.join(target_dir, *rel_dir_parts, candidate)
         key = path_key(dst_path)
-        if key not in allocated_keys and not _dst_exists_on_disk(dst_path):
+        if key not in allocated_keys and (not dir_exists or not _dst_exists_on_disk(dst_path)):
             allocated_keys.add(key)
             rel_dst = "/".join([*rel_dir_parts, candidate])
             return dst_path, rel_dst
@@ -586,13 +595,14 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
     persons_by_id: dict[int, dict[str, Any]] = {int(p["id"]): p for p in persons_list}
     person_folder_names = _build_person_folder_names(persons_by_id, warnings)
 
-    all_faces = state.list_faces(include_rejected=False)
+    all_faces = state.list_faces(include_rejected=False, include_embeddings=False)
     faces_by_media: dict[int, list[dict[str, Any]]] = {}
     for face in all_faces:
         faces_by_media.setdefault(int(face["media_id"]), []).append(face)
 
     all_media = state.list_media()
     allocated_keys: set[str] = set()
+    dir_exists_cache: dict[tuple[str, ...], bool] = {}
     ops: list[PlannedOp] = []
     summary_by_category: dict[str, int] = {
         "person": 0,
@@ -735,7 +745,8 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
                 op_type = effective_mode
 
             dst_path, rel_dst = _allocate_destination(
-                target_dir, rel_dir_parts, base_filename, allocated_keys, media_id
+                target_dir, rel_dir_parts, base_filename, allocated_keys, media_id,
+                dir_exists_cache=dir_exists_cache,
             )
             ops.append(
                 PlannedOp(

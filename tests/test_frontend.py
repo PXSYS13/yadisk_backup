@@ -1823,6 +1823,7 @@ def test_support_screen_renders_season_goal_and_wishes():
     assert g["heroFestive"] is True
     assert "Новогодний сбор" in g["heroTitle"]
     assert g["goalHidden"] is False and "2 400 ₽" in g["goalHtml"] and "20 000 ₽" in g["goalHtml"] and "12%" in g["goalHtml"]
+    assert 'role="progressbar"' in g["goalHtml"] and 'aria-valuenow="12"' in g["goalHtml"]
     assert g["previewHidden"] is False and g["seasonWrapHidden"] is False
     # В «Новогодние поздравления» записи с текстом идут первыми, осенняя запись не попадает
     assert g["seasonList"].index("С наступающим!") < g["seasonList"].index("Сергей")
@@ -1925,6 +1926,7 @@ def test_festive_css_moves_only_when_switched_on():
     # Снег поверх содержимого закрывал просмотр фото: canvas живёт под страницей, .app без z-index
     assert re.search(r"\.festive-canvas\{[^}]*z-index:-1", block)
     assert not re.search(r"\.app\{[^}]*z-index", block)
+    assert not re.search(r"\.main>\*[^{]*\{[^}]*z-index", block)
     assert "transition:all" not in block
 
 
@@ -3223,5 +3225,1316 @@ def test_ny_game_and_supporters_filter_search():
     assert "supporters-reset-filter" in out["searchEmptyHtml"]
 
 
+_UI_UPDATE_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '?festive=1', hash: '#/home', pathname: '/' };
+const nodes = {};
+const mkEl = (id) => {
+  const cls = new Set();
+  const attrs = {};
+  return {
+    id: id || '', innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, removeEventListener() {},
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 90 }),
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+};
+const rootEl = mkEl('html');
+const snowCtx = {
+  clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {},
+  stroke() {}, fill() {}, save() {}, restore() {}, translate() {}, rotate() {}, drawImage() {},
+  setTransform() {}, createRadialGradient: () => ({ addColorStop() {} }), getImageData: () => ({ data: [186, 230, 253, 255] }),
+};
+nodes['festive-canvas'] = Object.assign(mkEl('festive-canvas'), { width: 0, height: 0, getContext: () => snowCtx });
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: rootEl, body: mkEl('body'),
+  createElement: (tag) => Object.assign(mkEl(tag), { width: 0, height: 0, getContext: () => snowCtx }),
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'festive_gl.js', 'festive.js', 'screens/home.js', 'screens/support.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const RealDate = Date;
+global.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [2026, 11, 24, 12])); }
+};
+try {
+  App.festive.paint();
+  const garlandSvg = nodes['garland-svg'].innerHTML;
+  const garlandViewBox = nodes['garland-svg'].getAttribute('viewBox');
+  const sceneRunning = nodes['festive-scene'].getAttribute('data-running');
+  App.festive.ringGarland(false);
+  App.festiveGL.sync(true, true, false);
+  const isGl = App.festiveGL.isWebGL();
+
+  App.screens.home.mount(mkEl('screen-home'));
+  App.screens.home.update({
+    app_version: '3.5.1',
+    rescue: {
+      state: 'running', running: true, started_at: 100, last_activity_at: 100, now: 105,
+      summary: { selected_files: 100, downloaded_files: 40, left_files: 60 },
+      sources: { disk: { enabled: true, configured: true, state: 'downloading', files: { done: 40, selected: 100 } }, unlim: { enabled: false, configured: false } },
+    },
+    settings: { sources: ['disk'] },
+  });
+  const runningActions = nodes['home-actions'].innerHTML;
+
+  App.screens.home.update({
+    app_version: '3.5.1',
+    rescue: {
+      state: 'done', running: false, finished_at: 200,
+      summary: { complete: true, selected_files: 100, downloaded_files: 100 },
+      sources: { disk: { enabled: true, configured: true, state: 'done', files: { done: 100, selected: 100 } }, unlim: { enabled: false, configured: false } },
+    },
+    settings: { sources: ['disk'] },
+  });
+  const doneActions = nodes['home-actions'].innerHTML;
+
+  App.screens.support.mount(mkEl('screen-support'));
+  App.supporters = {
+    updated: '2026-12-24', people: 1, top_min_rub: 500,
+    season: { key: 'ny-2026', year: 2026, donations: 1, people: 1, wishes: 1, rub: 1000, goal_rub: 20000 },
+    top: [], supporters: [{ name: 'Анна', amount: 1000, currency: 'RUB', date: '2026-12-24', message: 'Удачи!' }],
+  };
+  App.screens.support.update({ app_version: '3.5.1', donation_url: 'https://dalink.to/davronsvv', telegram_url: 'https://t.me/davronsv' });
+  const supportArt = nodes['support-hero-art'].innerHTML;
+  const supportDonate = nodes['support-donate'].innerHTML;
+
+  process.stdout.write(JSON.stringify({
+    garlandSvg, garlandViewBox, sceneRunning, isGl, runningActions, doneActions, supportArt, supportDonate,
+  }));
+} finally {
+  global.Date = RealDate;
+}
+"""
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_svg_garland_2d_snowfall_and_updated_hero_support_ui():
+    res = subprocess.run(["node", "-e", _UI_UPDATE_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert 'class="garland-wire"' in out["garlandSvg"] and 'class="garland-glass"' in out["garlandSvg"]
+    assert 'class="garland-hook"' in out["garlandSvg"] and out["garlandViewBox"] == "0 0 960 90"
+    assert out["sceneRunning"] == "true" and out["isGl"] is False
+    assert 'data-action="open-folder"' in out["runningActions"] and "Итоги 2026 года" in out["runningActions"]
+    assert 'class="btn-festive-gold big"' in out["doneActions"] and "Итоги 2026 года" in out["doneActions"]
+    assert "fx-mini-tree" in out["supportArt"]
+    assert "Поддержать к Новому году" in out["supportDonate"]
+
+
+_FESTIVE_POLISH_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+const winListeners = {};
+const docListeners = {};
+global.addEventListener = (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); };
+global.removeEventListener = () => {};
+global.location = { search: '?festive=1', hash: '#/home', pathname: '/' };
+const nodes = {};
+let garlandRect = { left: 16, top: 100, bottom: 174, width: 734, height: 74 };
+const mkEl = (id) => {
+  const cls = new Set();
+  const attrs = {};
+  const listeners = {};
+  return {
+    id: id || '', innerHTML: '', textContent: '', value: '', disabled: false,
+    className: '', dataset: {}, style: {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => (id === 'garland' || id === 'garland-svg' ? garlandRect : { left: 0, top: 0, width: 560, height: 340 }),
+    focus() {},
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+};
+let drawImageCalls = 0;
+let crystalLineCalls = 0;
+const snowCtx = {
+  clearRect() {}, fillRect() {}, beginPath() {}, closePath() {},
+  moveTo() {}, lineTo() { crystalLineCalls++; }, arc() {}, arcTo() {}, ellipse() {},
+  stroke() {}, fill() {}, clip() {}, save() {}, restore() {},
+  translate() {}, rotate() {}, roundRect() {}, fillText() {},
+  measureText: () => ({ width: 20 }),
+  drawImage() { drawImageCalls++; },
+  setTransform() {},
+  createLinearGradient: () => ({ addColorStop() {} }),
+  createRadialGradient: () => ({ addColorStop() {} }),
+  getImageData: () => ({ data: [186, 230, 253, 255] }),
+};
+const rootEl = mkEl('html');
+nodes['festive-canvas'] = Object.assign(mkEl('festive-canvas'), { width: 0, height: 0, getContext: () => snowCtx });
+nodes['snowball-canvas'] = Object.assign(mkEl('snowball-canvas'), { width: 0, height: 0, getContext: () => snowCtx });
+global.document = Object.assign(mkEl('doc'), {
+  hidden: false,
+  documentElement: rootEl, body: mkEl('body'),
+  createElement: (tag) => Object.assign(mkEl(tag), { width: 0, height: 0, getContext: () => snowCtx }),
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+  addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+  removeEventListener: () => {},
+});
+const store = { 'yadisk-festive': 'plain' };
+global.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+let nextRafId = 1;
+const rafQueue = new Map();
+global.requestAnimationFrame = (fn) => {
+  const id = nextRafId++;
+  rafQueue.set(id, fn);
+  return id;
+};
+global.cancelAnimationFrame = (id) => { rafQueue.delete(id); };
+global.innerWidth = 1920;
+global.innerHeight = 1080;
+
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'festive_gl.js', 'festive.js', 'ny_game.js', 'screens/home.js', 'screens/support.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const RealDate = Date;
+global.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [2026, 11, 24, 12])); }
+};
+try {
+  // 1. plain mode на Главной скрывает золотую звезду
+  App.festive.paint();
+  App.screens.home.mount(mkEl('screen-home'));
+  App.screens.home.update({
+    app_version: '3.5.1',
+    rescue: {
+      state: 'done', running: false, finished_at: 200,
+      summary: { complete: true, selected_files: 10, downloaded_files: 10 },
+      sources: { disk: { enabled: true, configured: true, state: 'done', files: { done: 10, selected: 10 } }, unlim: { enabled: false, configured: false } },
+    },
+    settings: { sources: ['disk'] },
+  });
+  const plainVisual = nodes['home-visual'].innerHTML;
+
+  // Включаем полный праздничный режим
+  store['yadisk-festive'] = 'on';
+  App.festive.paint();
+
+  // 2. Support wish-builder текст кнопки + обновление #support-game-cta после рекорда
+  App.state.route = 'support';
+  let renderCalls = 0;
+  App.render = () => {
+    renderCalls++;
+    App.screens.support.update({ app_version: '3.5.1', donation_url: 'https://dalink.to/davronsvv' });
+  };
+  nodes['screen-support'] = mkEl('screen-support');
+  App.screens.support.mount(nodes['screen-support']);
+  App.supporters = {
+    updated: '2026-12-24', people: 1, top_min_rub: 500,
+    season: { key: 'ny-2026', year: 2026, donations: 1, people: 1, wishes: 1, rub: 1000, goal_rub: 20000 },
+    top: [], supporters: [{ name: 'Анна', amount: 1000, currency: 'RUB', date: '2026-12-24', message: 'Удачи!' }],
+  };
+  App.screens.support.update({ app_version: '3.5.1', donation_url: 'https://dalink.to/davronsvv' });
+  const wishPreviewHtml = nodes['support-wish-preview'].innerHTML;
+  const gameCtaBefore = nodes['support-game-cta'].innerHTML;
+  App.nyGame.open();
+  App.nyGame.finishRound();
+  App.screens.support.update({ app_version: '3.5.1', donation_url: 'https://dalink.to/davronsvv' });
+  const gameCtaAfter = nodes['support-game-cta'].innerHTML;
+  // Меняем рекорд в хранилище и проверяем, что обновление экрана перерисует CTA
+  store['yadisk-ny-game-best'] = '1500';
+  App.screens.support.update({ app_version: '3.5.1', donation_url: 'https://dalink.to/davronsvv' });
+  const gameCtaAfterBest = nodes['support-game-cta'].innerHTML;
+
+  // 3. Snowball resume после document.hidden = true -> false
+  App.festive.throwSnowball(320, 240);
+  const hasSbBeforeHide = [...rafQueue.values()].some((fn) => fn.name === 'sbFrame');
+  document.hidden = true;
+  App.festive.syncCanvas();
+  const hasSbWhileHidden = [...rafQueue.values()].some((fn) => fn.name === 'sbFrame');
+  document.hidden = false;
+  App.festive.syncCanvas();
+  const hasSbAfterShow = [...rafQueue.values()].some((fn) => fn.name === 'sbFrame');
+
+  // 4. Garland hover на узком экране (vpW = 800, garland.top = 100, pointer at clientY = 128)
+  global.innerWidth = 800;
+  global.innerHeight = 900;
+  for (const fn of (winListeners.resize || [])) fn();
+  App.festive.syncCanvas();
+  // Выполняем начальный кадр гирлянды, чтобы gRaf сбросился перед проверкой реакции на pointermove
+  for (const [id, fn] of [...rafQueue.entries()]) {
+    if (fn.name === 'garlandFrame') { rafQueue.delete(id); fn(16); }
+  }
+  rafQueue.clear();
+  for (const fn of (winListeners.pointermove || [])) fn({ clientX: 300, clientY: 128 });
+  for (const fn of (winListeners.pointermove || [])) fn({ clientX: 315, clientY: 128 });
+  const hasGarlandAfterNarrowMove = [...rafQueue.values()].some((fn) => fn.name === 'garlandFrame');
+
+  // 5. Snowfall 2D layer-2 сохраняется при уменьшении окна с 1920x1080 до 800x600
+  global.innerWidth = 1920;
+  global.innerHeight = 1080;
+  App.festiveGL.resize();
+  global.innerWidth = 800;
+  global.innerHeight = 600;
+  drawImageCalls = 0;
+  crystalLineCalls = 0;
+  App.festiveGL.sync(true, true, false);
+  // Гасим таймеры перед завершением Node-скрипта
+  document.hidden = true;
+  App.festive.syncCanvas();
+
+  process.stdout.write(JSON.stringify({
+    plainHasStar: plainVisual.includes('festive-star'),
+    wishHasNewYearLabel: wishPreviewHtml.includes('«Поддержать к Новому году»') && !wishPreviewHtml.includes('«Поддержать на DonationAlerts»'),
+    gameCtaUpdated: gameCtaAfterBest.includes('1') && gameCtaAfterBest.includes('500') && gameCtaAfterBest !== gameCtaBefore,
+    hasSbBeforeHide,
+    hasSbWhileHidden,
+    hasSbAfterShow,
+    hasGarlandAfterNarrowMove,
+    layer2DrawnAfterShrink: (drawImageCalls + crystalLineCalls) > 0,
+    drawImageCalls,
+    crystalLineCalls,
+  }));
+} finally {
+  global.Date = RealDate;
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_festive_design_polish_regressions():
+    res = subprocess.run(["node", "-e", _FESTIVE_POLISH_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["plainHasStar"] is False
+    assert out["wishHasNewYearLabel"] is True
+    assert out["gameCtaUpdated"] is True
+    assert out["hasSbBeforeHide"] is True
+    assert out["hasSbWhileHidden"] is False
+    assert out["hasSbAfterShow"] is True
+    assert out["hasGarlandAfterNarrowMove"] is True
+    assert out["layer2DrawnAfterShrink"] is True and out["drawImageCalls"] > 0 and out["crystalLineCalls"] > 0
+
+
+_SORT_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.location = { search: '', hash: '#/sort', pathname: '/' };
+const nodes = {};
+const mkEl = (id) => {
+  const cls = new Set();
+  const listeners = {};
+  return {
+    id: id || '', innerHTML: '', textContent: '', value: '', disabled: false,
+    dataset: {}, style: {},
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    trigger(type, ev = {}) { for (const fn of listeners[type] || []) fn(Object.assign({ target: this }, ev)); },
+    setAttribute() {}, removeAttribute() {},
+    querySelector: () => null, querySelectorAll: () => [],
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+};
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: mkEl('html'), body: mkEl('body'), activeElement: null,
+  createElement: (tag) => mkEl(tag), querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+for (const f of ['core.js', 'shared.js', 'components.js', 'screens/sort.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+
+// 1. Вкладка проснулась/перезагрузилась после долгого сканирования: отчёт в last_summary, log_tail пустой,
+//    а папка отличалась от download_dir по умолчанию
+App.screens.sort.mount(mkEl('screen-sort'));
+const sumPayload = {
+  action: 'report-only',
+  root: 'E:\\Сборник фото',
+  total: 500,
+  total_bytes: 1048576,
+  duplicates: 12,
+  duplicates_bytes: 4096,
+  shelves: { 'Фото': { count: 488, bytes: 1044480 } },
+  folders: 5,
+  examples: [],
+};
+App.screens.sort.update({
+  config: { download_dir: 'D:\\Default' },
+  pipeline: { running: false },
+  tasks: {
+    organize: {
+      running: false,
+      started_at: 1700000000,
+      finished_at: 1700000600,
+      was_stopped: false,
+      log_tail: [],
+      last_summary: '14:20:00  organize_summary | ' + JSON.stringify(sumPayload),
+    },
+  },
+});
+const restored = {
+  path: nodes['sort-path'].value,
+  applyDisabled: nodes['sort-apply-btn'].disabled,
+  note: nodes['sort-note'].textContent,
+  outTitle: nodes['sort-out-title'].textContent,
+};
+
+// 2. Разный регистр/слеш на Windows не должен отключать кнопку
+nodes['sort-path'].value = 'e:/сборник фото/';
+nodes['sort-path'].trigger('input');
+const sameNorm = {
+  applyDisabled: nodes['sort-apply-btn'].disabled,
+  note: nodes['sort-note'].textContent,
+};
+
+// 3. Ввод другой папки сразу отключает кнопку и объясняет причину; возврат пути включает её обратно
+nodes['sort-path'].value = 'E:\\Другая папка';
+nodes['sort-path'].trigger('input');
+const changed = {
+  applyDisabled: nodes['sort-apply-btn'].disabled,
+  note: nodes['sort-note'].textContent,
+};
+nodes['sort-path'].value = 'E:\\Сборник фото';
+nodes['sort-path'].trigger('input');
+const restoredAgain = {
+  applyDisabled: nodes['sort-apply-btn'].disabled,
+  note: nodes['sort-note'].textContent,
+};
+
+// 4. Завершённый move-запуск показывает «Готово» и держит «Разложить файлы» выключенной
+App.screens.sort.mount(mkEl('screen-sort'));
+App.screens.sort.update({
+  config: { download_dir: 'D:\\Default' },
+  pipeline: { running: false },
+  tasks: {
+    organize: {
+      running: false,
+      started_at: 1700001000,
+      finished_at: 1700001100,
+      was_stopped: false,
+      log_tail: [
+        'organize_summary | ' + JSON.stringify(Object.assign({}, sumPayload, { action: 'move' })),
+        'organize_result | {"moved":488,"errors":0,"cleaned":5}',
+      ],
+      last_summary: '14:30:00  organize_summary | ' + JSON.stringify(Object.assign({}, sumPayload, { action: 'move' })),
+    },
+  },
+});
+const afterMove = {
+  applyDisabled: nodes['sort-apply-btn'].disabled,
+  outTitle: nodes['sort-out-title'].textContent,
+  outHtml: nodes['sort-out'].innerHTML,
+};
+
+process.stdout.write(JSON.stringify({ restored, sameNorm, changed, restoredAgain, afterMove }));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_sort_keeps_apply_enabled_after_reload_and_long_wait():
+    res = subprocess.run(["node", "-e", _SORT_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["restored"]["path"] == "E:\\Сборник фото"
+    assert out["restored"]["applyDisabled"] is False
+    assert "Отчёт готов" in out["restored"]["note"] and "в любой момент" in out["restored"]["note"]
+    assert out["restored"]["outTitle"] == "Что получится"
+    assert out["sameNorm"]["applyDisabled"] is False
+    assert out["changed"]["applyDisabled"] is True and "Папка изменилась" in out["changed"]["note"]
+    assert out["restoredAgain"]["applyDisabled"] is False
+    assert out["afterMove"]["applyDisabled"] is True and out["afterMove"]["outTitle"] == "Готово"
+    assert "488" in out["afterMove"]["outHtml"]
+
+
+
+
+
+
+_FESTIVE_MOTION_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.removeEventListener = () => {};
+global.location = { search: '?festive=1', hash: '#/home', pathname: '/' };
+const nodes = {};
+const mkEl = (id) => {
+  const cls = new Set();
+  const attrs = {};
+  return {
+    id: id || '', innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, removeEventListener() {},
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 90, width: 960, height: 90 }),
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+};
+const snowCtx = {
+  clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {},
+  stroke() {}, fill() {}, save() {}, restore() {}, translate() {}, rotate() {}, drawImage() {},
+  setTransform() {}, createRadialGradient: () => ({ addColorStop() {} }),
+};
+nodes['festive-canvas'] = Object.assign(mkEl('festive-canvas'), { width: 0, height: 0, getContext: () => snowCtx });
+global.document = Object.assign(mkEl('doc'), {
+  hidden: false, documentElement: mkEl('html'), body: mkEl('body'),
+  createElement: (tag) => Object.assign(mkEl(tag), { width: 0, height: 0, getContext: () => snowCtx }),
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+// Система просит «меньше движения» — как Windows с выключенными эффектами анимации
+global.matchMedia = () => ({ matches: true, addEventListener() {} });
+const rafQueue = new Map();
+let rafId = 1;
+global.requestAnimationFrame = (fn) => { rafQueue.set(rafId, fn); return rafId++; };
+global.cancelAnimationFrame = (id) => { rafQueue.delete(id); };
+global.innerWidth = 1440;
+global.innerHeight = 900;
+
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'festive_gl.js', 'festive.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const toasts = [];
+App.toast = (msg) => { toasts.push(msg); };
+App.festive.paint();
+const queued = [...rafQueue.values()].map((fn) => fn.name);
+
+// Цветомузыка: яркость в границах и каждый узор действительно меняет лампочки
+const n = 18;
+let lo = 1;
+let hi = 0;
+let flat = 0;
+const total = App.festive._patterns * App.festive._beatSec;
+for (let p = 0; p < App.festive._patterns / 8; p++) {
+  let min = 1;
+  let max = 0;
+  for (let k = 0; k < 80; k++) {
+    const t = (p * 8 + (k / 80) * 8) * App.festive._beatSec;
+    for (let i = 0; i < n; i++) {
+      const v = App.festive._showLevel(i, n, t);
+      min = Math.min(min, v);
+      max = Math.max(max, v);
+    }
+  }
+  lo = Math.min(lo, min);
+  hi = Math.max(hi, max);
+  if (max - min < 0.3) flat++;
+}
+const tunes = App.festive._tunes.map((tune) => ({
+  name: tune.name,
+  sec: tune.notes.reduce((sum, nt) => sum + nt[1] * tune.beat, 0),
+  ok: tune.notes.every((nt) => nt[0] >= 60 && nt[0] <= 96 && nt[1] > 0),
+}));
+
+App.festive.toggleTune();
+const playing = App.festive.tunePlaying();
+App.festive.toggleTune();
+const stopped = !App.festive.tunePlaying();
+const front = nodes['festive-front'].innerHTML;
+
+document.hidden = true;
+App.festive.syncCanvas();
+process.stdout.write(JSON.stringify({
+  mode: document.documentElement.getAttribute('data-festive'),
+  queued, lo, hi, flat, total, beat: App.festive._beatSec, tunes, playing, stopped, toasts,
+  frontFlakes: (front.match(/<i /g) || []).length, frontCrystals: front.includes('class="c"'),
+  hasPulse: typeof App.festiveGL.pulse === 'function',
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_festive_moves_under_reduced_motion_and_plays_colour_music():
+    """Украшения двигаются и при системном «меньше движения»: ими управляет только кнопка в программе."""
+    res = subprocess.run(["node", "-e", _FESTIVE_MOTION_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["mode"] == "on"
+    # Небо и гирлянда запустили свои кадры, хотя matchMedia отвечает «reduce»
+    assert "garlandFrame" in out["queued"] and "frame" in out["queued"]
+    assert 8 <= out["frontFlakes"] <= 26 and out["frontCrystals"] is True
+    # Узоры: яркость 0…1, ни один не стоит на месте, шаг не чаще трёх раз в секунду (без резких вспышек)
+    assert 0 <= out["lo"] < 0.2 and 0.95 <= out["hi"] <= 1 and out["flat"] == 0
+    assert out["beat"] >= 0.34 and out["total"] > 30
+    # Мелодии: ноты в верхнем регистре колокольчиков, длина 6–14 секунд
+    assert len(out["tunes"]) == 3 and all(t["ok"] and 6 <= t["sec"] <= 14 for t in out["tunes"])
+    # Без звука (в тестовой среде нет AudioContext) огни играют мелодию молча; второе нажатие останавливает
+    assert out["playing"] is True and out["stopped"] is True
+    assert len(out["toasts"]) == 1 and "Цветомузыка без звука" in out["toasts"][0]
+    assert out["hasPulse"] is True
+    js = (ASSETS / "static" / "js" / "festive.js").read_text(encoding="utf-8")
+    assert "prefers-reduced-motion" not in js
+
+    # Общее правило «меньше движения» гасит анимации через !important: праздничные должны его перебивать
+    css = (ASSETS / "static" / "app.css").read_text(encoding="utf-8")
+    block = css[css.index("Новогоднее оформление"):css.index("Донаты и «Поддержать» в сезон")]
+    rules = re.sub(r"@keyframes[^{]+\{(?:[^{}]*\{[^{}]*\})*\s*\}", "", block)
+    checked = 0
+    for _sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", rules):
+        for decl in body.split(";"):
+            if decl.strip().startswith("animation"):
+                checked += 1
+                assert "!important" in decl, decl
+    assert checked >= 20
+    # Снег поверх страницы не ловит мышь и лежит ниже просмотра фото (z-index 1020 и выше)
+    front = re.search(r"\.festive-front\{([^}]*)\}", block).group(1)
+    assert "pointer-events:none" in front and int(re.search(r"z-index:(\d+)", front).group(1)) < 1000
+
+
+_SETTINGS_NAV_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+const winListeners = {};
+global.addEventListener = (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); };
+global.removeEventListener = (t, fn) => {
+  if (!winListeners[t]) return;
+  winListeners[t] = winListeners[t].filter((f) => f !== fn);
+};
+global.innerHeight = 900;
+global.scrollY = 0;
+const scrolledTo = [];
+const scrolledIntoView = [];
+global.scrollTo = (opts) => { scrolledTo.push(opts); };
+global.location = { search: '', hash: '#/settings', pathname: '/' };
+
+const nodes = {};
+const navButtons = [];
+const cards = {};
+function mkEl(id, extra = {}) {
+  const cls = new Set();
+  const listeners = {};
+  const attrs = {};
+  const el = {
+    id: id || '', innerHTML: '', textContent: '', value: '', disabled: false, checked: false,
+    dataset: {}, style: {}, scrollHeight: 0,
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    removeEventListener() {},
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector(sel) {
+      if (sel === '.card') return (cards[id] = cards[id] || mkEl(id + '-card'));
+      return mkEl(id + ':' + sel);
+    },
+    querySelectorAll() { return []; },
+    scrollIntoView(opts) { scrolledIntoView.push({ id, opts }); },
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+    ...extra,
+  };
+  if (id) nodes[id] = el;
+  return el;
+}
+
+const rootDocEl = mkEl('html', { scrollHeight: 2000 });
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: rootDocEl,
+  body: mkEl('body'),
+  activeElement: null,
+  createElement: (tag) => mkEl(tag),
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+  querySelector: () => null,
+  querySelectorAll: (sel) => (sel === '#set-nav button' ? navButtons : []),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+global.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+let ioCb = null;
+const observedIds = [];
+global.IntersectionObserver = class {
+  constructor(cb) { ioCb = cb; }
+  observe(el) { if (el && el.id) observedIds.push(el.id); }
+  disconnect() {}
+};
+
+for (const f of ['core.js', 'shared.js', 'components.js', 'screens/settings.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+const RealDate = Date;
+let fakeNow = 1000000;
+Date.now = () => fakeNow;
+
+const tick = () => new Promise((r) => setTimeout(r, 15));
+
+(async () => {
+  try {
+    App.state.route = 'settings';
+    const screen = mkEl('screen-settings');
+    App.screens.settings.mount(screen);
+    for (const [id, active] of [['set-sec-access', true], ['set-sec-what', false], ['set-sec-extra', false], ['set-sec-danger', false]]) {
+      const btn = mkEl('nav-' + id, { dataset: { target: id } });
+      if (active) btn.classList.add('active');
+      navButtons.push(btn);
+      mkEl(id);
+    }
+    App.screens.settings.show();
+    await tick();
+
+    // 1. Вьюпорт на «Дополнительно»
+    ioCb([{ target: nodes['set-sec-extra'], isIntersecting: true }]);
+    const activeAfterExtra = navButtons.find((b) => b.classList.contains('active')).dataset.target;
+
+    // 2. Нажатие на «Если что-то не так» (последний короткий раздел)
+    const dangerBtn = navButtons.find((b) => b.dataset.target === 'set-sec-danger');
+    App.actions['settings-jump'](dangerBtn);
+    const activeAfterJump = navButtons.filter((b) => b.classList.contains('active')).map((b) => b.dataset.target);
+    const dangerHiOnJump = cards['set-sec-danger'].classList.contains('jump-hi');
+
+    // 3. Во время блокировки (через 200 мс) IntersectionObserver от соседа не сбрасывает выбор
+    fakeNow += 200;
+    ioCb([{ target: nodes['set-sec-extra'], isIntersecting: true }]);
+    const activeDuringLock = navButtons.filter((b) => b.classList.contains('active')).map((b) => b.dataset.target);
+
+    // 4. После снятия блокировки прокрутка до низа держит активным последний раздел,
+    //    а прокрутка вверх возвращает «Дополнительно» из visibleSections
+    fakeNow += 800;
+    global.scrollY = 1100;
+    for (const fn of (winListeners.scroll || [])) fn();
+    const activeAtBottom = navButtons.filter((b) => b.classList.contains('active')).map((b) => b.dataset.target);
+
+    global.scrollY = 600;
+    for (const fn of (winListeners.scroll || [])) fn();
+    const activeAfterScrollUp = navButtons.filter((b) => b.classList.contains('active')).map((b) => b.dataset.target);
+
+    // 5. hide() снимает слушатель scroll и гасит подсветку карточки
+    App.screens.settings.hide();
+    const scrollListenersLeft = (winListeners.scroll || []).length;
+    const dangerHiAfterHide = cards['set-sec-danger'].classList.contains('jump-hi');
+
+    process.stdout.write(JSON.stringify({
+      observedIds,
+      activeAfterExtra,
+      scrolledTo,
+      scrolledIntoView,
+      activeAfterJump,
+      dangerHiOnJump,
+      activeDuringLock,
+      activeAtBottom,
+      activeAfterScrollUp,
+      scrollListenersLeft,
+      dangerHiAfterHide,
+    }));
+  } finally {
+    Date.now = RealDate.now;
+  }
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_settings_nav_jump_and_bottom_section_activation():
+    res = subprocess.run(["node", "-e", _SETTINGS_NAV_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["observedIds"] == ["set-sec-access", "set-sec-what", "set-sec-extra", "set-sec-danger"]
+    assert out["activeAfterExtra"] == "set-sec-extra"
+    assert out["activeAfterJump"] == ["set-sec-danger"]
+    assert out["dangerHiOnJump"] is True
+    assert out["scrolledTo"] == [{"top": 1100, "behavior": "smooth"}]
+    assert out["scrolledIntoView"] == []
+    assert out["activeDuringLock"] == ["set-sec-danger"]
+    assert out["activeAtBottom"] == ["set-sec-danger"]
+    assert out["activeAfterScrollUp"] == ["set-sec-extra"]
+    assert out["scrollListenersLeft"] == 0
+    assert out["dangerHiAfterHide"] is False
+
+_FESTIVE_WIDE_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+const winListeners = {};
+const docListeners = {};
+global.addEventListener = (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); };
+global.removeEventListener = () => {};
+global.location = { search: '?festive=1', hash: '#/home', pathname: '/' };
+const nodes = {};
+// Монитор 2560 px: меню 272 px, полоса гирлянды 2288 px, колонка с содержимым 1180 px посередине
+let hostRect = { left: 272, top: 0, bottom: 90, width: 2288, height: 90 };
+let mainRect = { left: 826, top: 0, width: 1180, height: 2000 };
+const mkEl = (id) => {
+  const cls = new Set();
+  const attrs = {};
+  return {
+    id: id || '', innerHTML: '', textContent: '', className: '', dataset: {}, style: {},
+    addEventListener() {}, removeEventListener() {},
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => {
+      if (id === 'garland' || id === 'garland-svg') return hostRect;
+      if (id === 'festive-scene') return { left: hostRect.left, top: 1800, width: hostRect.width, height: 206 };
+      return { left: 0, top: 0, width: 560, height: 340 };
+    },
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+};
+const snowCtx = {
+  clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {},
+  stroke() {}, fill() {}, save() {}, restore() {}, translate() {}, rotate() {}, drawImage() {},
+  setTransform() {}, createRadialGradient: () => ({ addColorStop() {} }),
+};
+nodes['festive-canvas'] = Object.assign(mkEl('festive-canvas'), { width: 0, height: 0, getContext: () => snowCtx });
+// Шары на нитях: скрипту нужны их элементы, чтобы качать
+const ornEls = Array.from({ length: 12 }, (_, i) => mkEl('orn' + i));
+nodes['garland-drops'] = Object.assign(mkEl('garland-drops'), { querySelectorAll: () => ornEls });
+const mainEl = Object.assign(mkEl('main'), { getBoundingClientRect: () => mainRect });
+global.document = Object.assign(mkEl('doc'), {
+  hidden: false, documentElement: mkEl('html'), body: mkEl('body'),
+  createElement: (tag) => Object.assign(mkEl(tag), { width: 0, height: 0, getContext: () => snowCtx }),
+  querySelectorAll: () => [], querySelector: (sel) => (sel === '.main' ? mainEl : null),
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+  addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+  removeEventListener: () => {},
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+const rafQueue = new Map();
+let rafId = 1;
+global.requestAnimationFrame = (fn) => { rafQueue.set(rafId, fn); return rafId++; };
+global.cancelAnimationFrame = (id) => { rafQueue.delete(id); };
+global.innerWidth = 2560;
+global.innerHeight = 1300;
+
+for (const f of ['core.js', 'shared.js', 'components.js', 'flag.js', 'festive_gl.js', 'festive.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+App.toast = () => {};
+const queuedNames = () => [...rafQueue.values()].map((fn) => fn.name);
+const snapshot = () => {
+  const svg = nodes['garland-svg'].innerHTML;
+  const decor = nodes['garland-drops'].innerHTML;
+  const items = [...decor.matchAll(/class="(gd|go)"[^>]*?style="left:([\d.]+)px/g)].map((m) => ({ kind: m[1], x: Number(m[2]) }));
+  const scene = nodes['festive-scene'].innerHTML;
+  return {
+    viewBox: nodes['garland-svg'].getAttribute('viewBox'),
+    bulbs: (svg.match(/class="garland-glass"/g) || []).length,
+    hooks: (svg.match(/class="garland-hook"/g) || []).length,
+    drops: items.filter((d) => d.kind === 'gd').length,
+    orns: items.filter((d) => d.kind === 'go').length,
+    xs: items.map((d) => d.x),
+    sceneViewBox: (scene.match(/viewBox="([^"]+)"/) || [])[1],
+    sceneLights: (scene.match(/class="fx-l /g) || []).length,
+  };
+};
+
+App.festive.paint();
+const wide = snapshot();
+const before = queuedNames();
+
+// Окно потеряло фокус (щелчок по другому окну или второму монитору): снег и гирлянда идут дальше
+for (const fn of (winListeners.blur || [])) fn();
+App.festive.syncCanvas();
+const afterBlur = queuedNames();
+
+// Щелчок по шару в боковом поле: шар качается
+for (const fn of (docListeners.click || [])) {
+  fn({ clientX: 300, clientY: 200, target: { closest: (sel) => (sel === '[data-g-orn]' ? { getAttribute: () => '0' } : null) } });
+}
+let ts = 1000;
+for (let k = 0; k < 6; k++) {
+  ts += 33;
+  for (const [id, fn] of [...rafQueue.entries()]) {
+    if (fn.name === 'garlandFrame') { rafQueue.delete(id); fn(ts); }
+  }
+}
+const ornTurn = ornEls[0].style.transform || '';
+
+// Обычный экран 1440 px: колонка занимает всю полосу — боковых украшений нет
+hostRect = { left: 272, top: 0, bottom: 90, width: 1168, height: 90 };
+mainRect = { left: 272, top: 0, width: 1168, height: 2000 };
+global.innerWidth = 1440;
+global.innerHeight = 900;
+App.festive.syncCanvas();
+const narrow = snapshot();
+const geom = App.festive._garlandGeometry(960, 90);
+
+document.hidden = true;
+App.festive.syncCanvas();
+process.stdout.write(JSON.stringify({
+  wide, narrow, before, afterBlur, ornTurn,
+  lastBulb: Math.max(...geom.bulbs.map((b) => b.x)), plainDrops: geom.drops.length + geom.orns.length,
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_festive_spans_wide_screens_and_keeps_moving_without_focus():
+    """2K-монитор: гирлянда и опушка на всю ширину правее меню, украшения в боковых полях, снег без паузы."""
+    res = subprocess.run(["node", "-e", _FESTIVE_WIDE_HARNESS], capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    wide, narrow = out["wide"], out["narrow"]
+    # Гирлянда во всю полосу 2288 px: лампочек вдвое больше, чем над колонкой, крючки через каждые ~290 px
+    assert wide["viewBox"] == "0 0 2288 90" and wide["bulbs"] >= 36 and wide["hooks"] == 9
+    # В каждом поле по 554 px висят нити с огоньками и шары, и ни одно украшение не заходит на колонку
+    assert wide["drops"] >= 8 and wide["orns"] >= 4
+    assert all(x < 554 - 30 or x > 2288 - 554 + 30 for x in wide["xs"]), wide["xs"]
+    assert any(x < 554 for x in wide["xs"]) and any(x > 1734 for x in wide["xs"])
+    # Справа в углу кнопка звука: под ней ничего не висит
+    assert max(wide["xs"]) < 2288 - 44
+    # Опушка построена под ту же ширину: ельник повторяется, по краям две большие ели с огоньками
+    assert wide["sceneViewBox"] == "0 0 2288 150" and wide["sceneLights"] >= 40
+    # Потеря фокуса не останавливает ни небо, ни гирлянду (раньше снег замирал)
+    assert "garlandFrame" in out["before"] and "frame" in out["before"]
+    assert "garlandFrame" in out["afterBlur"] and "frame" in out["afterBlur"]
+    assert re.match(r"rotate\(-?\d+\.\d+deg\)", out["ornTurn"]) and out["ornTurn"] != "rotate(0.00deg)"
+    # На обычном экране полей нет: только гирлянда
+    assert narrow["viewBox"] == "0 0 1168 90" and narrow["drops"] == 0 and narrow["orns"] == 0
+    assert narrow["sceneViewBox"] == "0 0 1168 150"
+    assert out["plainDrops"] == 0 and out["lastBulb"] <= 960 - 60
+
+    js = (ASSETS / "static" / "js" / "festive.js").read_text(encoding="utf-8")
+    assert "gBlurred" not in js
+    html = (ASSETS / "app.html").read_text(encoding="utf-8")
+    # Полоса гирлянды — отдельный блок перед колонкой: её ширина не зависит от ширины содержимого
+    assert html.index('class="garland-band"') < html.index('id="garland"') < html.index('<main class="main">')
+    assert 'id="garland-drops"' in html and html.index('id="garland-sound"') < html.index('<main class="main">')
+    css = (ASSETS / "static" / "app.css").read_text(encoding="utf-8")
+    block = css[css.index("Новогоднее оформление"):]
+    band = re.search(r'data-festive="on"\] \.garland-band\{([^}]*)\}', block).group(1)
+    assert "grid-column:2" in band and "grid-row:1" in band
+    # Фон под колонкой приглушён отдельным слоем под содержимым, а не затемнением всего неба
+    scrim = re.search(r'data-festive="on"\] \.main::before\{([^}]*)\}', block).group(1)
+    assert "var(--fx-scrim)" in scrim and "z-index:-1" in scrim and "pointer-events:none" in scrim
+    assert block.count("--fx-scrim:") == 2
+    # Широкие слои не дают горизонтальной прокрутки
+    assert re.search(r'data-festive="on"\] \.app,[^{]*\{overflow-x:clip\}', block)
+    scene = re.search(r'\.festive-scene\{\s*margin-top:auto;([^}]*)\}', block).group(1)
+    assert "100vw" in scene
+
+
+_ROUTE_TRANSITIONS_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.removeEventListener = () => {};
+global.scrollTo = () => {};
+global.location = { search: '', hash: '#/home', pathname: '/' };
+
+const nodes = {};
+const tabLinks = [];
+const screenEls = [];
+let prependedPill = null;
+
+function mkEl(id, extra = {}) {
+  const cls = new Set();
+  const attrs = {};
+  const el = {
+    id: id || '', innerHTML: '', textContent: '', value: '', disabled: false,
+    className: '', dataset: {}, style: {}, offsetHeight: 0, offsetTop: 0,
+    addEventListener() {}, removeEventListener() {},
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector(sel) {
+      if (id === 'tabs' && sel === '.nav-pill') return prependedPill;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    prepend(child) { prependedPill = child; },
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+    ...extra,
+  };
+  if (id) nodes[id] = el;
+  return el;
+}
+
+const tabsNav = mkEl('tabs');
+const routes = ['home', 'upload', 'people', 'settings', 'links', 'sort', 'help', 'support'];
+routes.forEach((r, idx) => {
+  const a = mkEl('tab-' + r, { dataset: { route: r }, offsetHeight: 36, offsetTop: idx * 38 });
+  tabLinks.push(a);
+});
+for (const r of [...routes, 'details', 'setup']) {
+  const s = mkEl('screen-' + r);
+  screenEls.push(s);
+}
+for (let i = 1; i <= 4; i++) {
+  mkEl('ppl-panel-' + i);
+  mkEl('ppl-tab-' + i);
+}
+
+let rafCbs = [];
+global.requestAnimationFrame = (fn) => { rafCbs.push(fn); return rafCbs.length; };
+global.cancelAnimationFrame = () => {};
+
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: mkEl('html'),
+  body: mkEl('body'),
+  createElement: (tag) => mkEl('dyn-' + tag),
+  getElementById: (id) => nodes[id] || null,
+  querySelector: (sel) => (sel === '#tabs a.active' ? tabLinks.find((a) => a.classList.contains('active')) || null : null),
+  querySelectorAll: (sel) => {
+    if (sel === '#tabs a') return tabLinks;
+    if (sel === '.screen') return screenEls;
+    return [];
+  },
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+
+for (const f of ['core.js', 'screens/people/state.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+const App = window.App;
+for (const r of [...routes, 'details', 'setup']) {
+  App.screens[r] = { mount() {}, show() {}, hide() {}, update() {} };
+}
+
+(async () => {
+  // 1. Первичная отрисовка: без анимации экрана, но pill создан и поставлен на home
+  App.route();
+  const firstHomeEnter = nodes['screen-home'].classList.contains('screen-enter');
+  const navHasPill = tabsNav.classList.contains('has-pill');
+  const pillCreated = !!prependedPill;
+  const pillInitTransform = prependedPill.style.transform;
+  const pillInitHeight = prependedPill.style.height;
+  const pillNoAnimInit = prependedPill.classList.contains('no-anim');
+  while (rafCbs.length) rafCbs.shift()();
+  const pillNoAnimAfterRaf = prependedPill.classList.contains('no-anim');
+
+  // 2. Переход вниз (#/home -> #/settings)
+  location.hash = '#/settings';
+  App.route();
+  const settingsEnter = nodes['screen-settings'].classList.contains('screen-enter');
+  const settingsDir = nodes['screen-settings'].dataset.enter;
+  const pillSettingsTransform = prependedPill.style.transform;
+  const pillHasNoAnimOnMove = prependedPill.classList.contains('no-anim');
+
+  // 3. Переход вверх (#/settings -> #/upload)
+  location.hash = '#/upload';
+  App.route();
+  const uploadDir = nodes['screen-upload'].dataset.enter;
+
+  // 4. Вглубь в детали (#/upload -> #/details/disk) и возврат (#/details/disk -> #/home)
+  location.hash = '#/details/disk';
+  App.route();
+  const detailsDir = nodes['screen-details'].dataset.enter;
+  location.hash = '#/home';
+  App.route();
+  const backHomeDir = nodes['screen-home'].dataset.enter;
+
+  // 5. После окончания анимации (380 мс) screen-enter снимается, чтобы не оставлять transform
+  await new Promise((r) => setTimeout(r, 390));
+  const homeEnterCleared = !nodes['screen-home'].classList.contains('screen-enter') && !nodes['screen-home'].dataset.enter;
+
+  // 6. Переключение шагов в «По людям»: вперёд и назад + автоснятие через 340 мс
+  App.People.setActiveStep(2);
+  const step2Enter = nodes['ppl-panel-2'].classList.contains('pane-enter');
+  const step2Dir = nodes['ppl-panel-2'].dataset.enter;
+  App.People.setActiveStep(1);
+  const step1Enter = nodes['ppl-panel-1'].classList.contains('pane-enter');
+  const step1Dir = nodes['ppl-panel-1'].dataset.enter;
+  await new Promise((r) => setTimeout(r, 350));
+  const step1Cleared = !nodes['ppl-panel-1'].classList.contains('pane-enter') && !nodes['ppl-panel-1'].dataset.enter;
+
+  process.stdout.write(JSON.stringify({
+    firstHomeEnter, navHasPill, pillCreated, pillInitTransform, pillInitHeight,
+    pillNoAnimInit, pillNoAnimAfterRaf,
+    settingsEnter, settingsDir, pillSettingsTransform, pillHasNoAnimOnMove,
+    uploadDir, detailsDir, backHomeDir, homeEnterCleared,
+    step2Enter, step2Dir, step1Enter, step1Dir, step1Cleared,
+  }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_route_transitions_and_nav_pill():
+    res = subprocess.run(["node", "-e", _ROUTE_TRANSITIONS_HARNESS], capture_output=True, text=True,
+                         encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["firstHomeEnter"] is False
+    assert out["navHasPill"] is True and out["pillCreated"] is True
+    assert out["pillInitTransform"] == "translate3d(0,0px,0)" and out["pillInitHeight"] == "36px"
+    assert out["pillNoAnimInit"] is True and out["pillNoAnimAfterRaf"] is False
+    assert out["settingsEnter"] is True and out["settingsDir"] == "down"
+    assert out["pillSettingsTransform"] == "translate3d(0,114px,0)" and out["pillHasNoAnimOnMove"] is False
+    assert out["uploadDir"] == "up"
+    assert out["detailsDir"] == "in"
+    assert out["backHomeDir"] == "back"
+    assert out["homeEnterCleared"] is True
+    assert out["step2Enter"] is True and out["step2Dir"] == "in"
+    assert out["step1Enter"] is True and out["step1Dir"] == "back"
+    assert out["step1Cleared"] is True
+
+
+def test_screen_switch_fades_under_reduced_motion():
+    """При системном «меньше движения» смена экрана не пропадает: экран проявляется, но не сдвигается."""
+    css = (ASSETS / "static" / "app.css").read_text(encoding="utf-8")
+    block = re.search(r"@media \(prefers-reduced-motion:reduce\)\{(.*?)\n\}", css, re.S).group(1)
+    # Общее правило на месте: всё остальное по-прежнему стоит
+    assert "*,*::before,*::after{animation:none !important;transition:none !important}" in block
+    screen = re.search(r"\.screen\.screen-enter,\.pane-enter\{([^}]*)\}", block).group(1)
+    blocks = re.search(r"\.screen\.screen-enter>\*\{([^}]*)\}", block).group(1)
+    for rule in (screen, blocks):
+        # !important перебивает общее правило, а кадры fade меняют только прозрачность
+        assert rule.startswith("animation:fade ") and rule.endswith("!important")
+    assert re.search(r"@keyframes fade\{from\{opacity:0\}\}", css)
+    assert "transform" not in block
+    # Каскад блоков заканчивается раньше, чем core.js снимает класс screen-enter: иначе блок мигнул бы
+    length = float(re.search(r"animation:fade (\.\d+)s", blocks).group(1))
+    delays = [float(d) for d in re.findall(r"animation-delay:(\.\d+)s !important", block)]
+    core = (ASSETS / "static" / "js" / "core.js").read_text(encoding="utf-8")
+    hold = int(re.search(r"delete el\.dataset\.enter;\s*\}, (\d+)\);", core).group(1))
+    assert len(delays) == 3 and (max(delays) + length) * 1000 < hold
+
+
+_REGRESSIONS_360_HARNESS = r"""
+const path = require('path');
+const fs = require('fs');
+const vm = require('vm');
+global.window = globalThis;
+global.location = { hash: '#/links', search: '' };
+global.sessionStorage = { getItem: () => '', setItem() {} };
+global.localStorage = { getItem: () => null, setItem() {} };
+
+const nodes = {};
+function mkEl(id, extra = {}) {
+  const cls = new Set();
+  const children = [];
+  const el = {
+    id, value: '', disabled: false, innerHTML: '', textContent: '', href: '',
+    dataset: {}, style: { setProperty() {}, removeProperty() {} },
+    children,
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    addEventListener() {}, removeEventListener() {},
+    focus() {}, scrollIntoView() {},
+    prepend() {}, appendChild(c) { children.push(c); return c; },
+    insertBefore(c, ref) { if (!children.includes(c)) children.push(c); return c; },
+    remove() {},
+    querySelector(sel) { return null; },
+    querySelectorAll(sel) {
+      if (id === 'links-list' || id === 'links-actions' || id === 'links-problem' || id === 'links-where') {
+        if (sel === 'button') return extra._buttons || [];
+      }
+      return [];
+    },
+    classList: {
+      add(...xs) { xs.forEach((c) => cls.add(c)); },
+      remove(...xs) { xs.forEach((c) => cls.delete(c)); },
+      toggle(c, f) { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+    ...extra,
+  };
+  if (id) nodes[id] = el;
+  return el;
+}
+
+const linksCopyBtn = mkEl('links-copy', { dataset: { action: 'copy-path' } });
+const linksOpenBtn = mkEl('links-where-open', { dataset: { action: 'links-open' } });
+mkEl('links-where', { _buttons: [linksOpenBtn, linksCopyBtn] });
+mkEl('links-actions', { _buttons: [] });
+mkEl('links-list', { _buttons: [] });
+mkEl('links-problem', { _buttons: [] });
+mkEl('links-form');
+mkEl('links-url');
+mkEl('links-add-btn');
+mkEl('links-empty');
+mkEl('links-beat');
+mkEl('links-whisper');
+mkEl('links-folder');
+mkEl('links-files-q');
+mkEl('links-files-card');
+mkEl('setup-stepper');
+mkEl('setup-step');
+mkEl('sort-path');
+mkEl('sort-report-btn');
+mkEl('sort-apply-btn');
+mkEl('sort-stop-btn');
+mkEl('sort-note');
+mkEl('sort-out-card');
+mkEl('sort-out-title');
+mkEl('sort-out');
+
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: mkEl('html'),
+  body: mkEl('body'),
+  createElement: (tag) => mkEl('dyn-' + tag),
+  getElementById: (id) => nodes[id] || null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+});
+global.window.addEventListener = () => {};
+global.window.removeEventListener = () => {};
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+
+window.App = {
+  state: { route: 'links', params: {}, status: null, offline: false },
+  screens: {},
+  actions: {},
+  icon: (n) => `<i-${n}/>`,
+  esc: (s) => String(s == null ? '' : s),
+  byId: (id) => nodes[id] || null,
+  text: (el, t) => { if (el) el.textContent = String(t == null ? '' : t); },
+  html: (el, h) => { if (el) el.innerHTML = String(h == null ? '' : h); },
+  heartbeatHtml: () => '',
+  quietWhisper: () => '',
+  toast() {},
+  confirm: async () => true,
+  run: async (btn, fn) => await fn(),
+  api: { get: async () => ({ ok: true, data: {} }), post: async () => ({ ok: true, data: {} }) },
+  action(name, fn) { this.actions[name] = fn; },
+  fmt: { num: (n) => String(n), bytes: (n) => String(n), files: (n) => String(n), filesOf: (n) => String(n), plural: (n, a) => a, hhmm: () => '12:00' },
+  FileTable: { bindSearch: () => ({ cancel: () => {} }), syncExports() {} },
+  Access: { mount() {}, update() {} },
+};
+
+require(path.join(process.env.JS_DIR, 'screens/links.js'));
+require(path.join(process.env.JS_DIR, 'screens/setup.js'));
+require(path.join(process.env.JS_DIR, 'screens/sort.js'));
+
+// 1. links.js offline disable/restore + copy-path kept enabled
+App.screens.links.mount(mkEl('screen-links'));
+App.state.offline = true;
+App.screens.links.update({ links: { items: [], state: 'idle', folder: 'D:\\dl' }, rescue: {} });
+const addDisOffline = nodes['links-add-btn'].disabled;
+const openDisOffline = linksOpenBtn.disabled;
+const copyDisOffline = linksCopyBtn.disabled;
+App.state.offline = false;
+App.screens.links.update({ links: { items: [], state: 'idle', folder: 'D:\\dl' }, rescue: {} });
+const addDisRestored = nodes['links-add-btn'].disabled;
+const openDisRestored = linksOpenBtn.disabled;
+
+// 2. setup.js step 3 omits skip when token missing
+App.state.route = 'setup';
+App.state.status = { token: { ok: false }, config: { download_dir_set: true }, cookies: { ok: false } };
+App.screens.setup.mount(mkEl('screen-setup'));
+App.screens.setup.show();
+const setupStep = nodes['setup-step'];
+const setupHasSkipWithoutToken = setupStep.innerHTML.includes('Пропустить — качать только Диск');
+App.state.status = { token: { ok: true }, config: { download_dir_set: true }, cookies: { ok: false } };
+App.screens.setup.show();
+const setupHasSkipWithToken = setupStep.innerHTML.includes('Пропустить — качать только Диск');
+
+// 3. sort.js clears stale lastSummary if move run stopped without organize_result
+App.state.route = 'sort';
+App.screens.sort.mount(mkEl('screen-sort'));
+nodes['sort-path'].value = 'D:\\Archive';
+App.screens.sort.update({
+  config: { download_dir: 'D:\\Archive' },
+  pipeline: { running: false },
+  tasks: {
+    organize: {
+      running: false,
+      started_at: 100,
+      last_summary: 'organize_summary | ' + JSON.stringify({ root: 'D:\\Archive', total: 5, duplicates: 0, folders: 1, shelves: {} }),
+      log_tail: [],
+    },
+  },
+});
+const canApplyBeforeStop = !nodes['sort-apply-btn'].disabled;
+App.screens.sort.update({
+  config: { download_dir: 'D:\\Archive' },
+  pipeline: { running: false },
+  tasks: {
+    organize: {
+      running: false,
+      was_stopped: true,
+      started_at: 200,
+      last_summary: 'organize_summary | ' + JSON.stringify({ action: 'move', root: 'D:\\Archive', total: 5, duplicates: 0, folders: 1, shelves: {} }),
+      log_tail: [],
+    },
+  },
+});
+const canApplyAfterStoppedMove = !nodes['sort-apply-btn'].disabled;
+const sortNoteAfterStoppedMove = nodes['sort-note'].textContent;
+
+// 4. year_summary.js wrapText fills line 2 before truncating with …
+const ysSrc = fs.readFileSync(path.join(process.env.JS_DIR, 'year_summary.js'), 'utf8');
+const mWrap = ysSrc.match(/function wrapText\([\s\S]*?\n  \}/);
+const wrapCtx = {};
+vm.runInNewContext(mWrap[0] + '\nthis.wrapText = wrapText;', wrapCtx);
+const drawnLines = [];
+const fakeCanvasCtx = {
+  measureText: (s) => ({ width: s.length * 10 }),
+  fillText: (line) => drawnLines.push(line),
+};
+wrapCtx.wrapText(fakeCanvasCtx, 'alpha beta gamma delta epsilon zeta', 0, 0, 120, 20, 2);
+
+process.stdout.write(JSON.stringify({
+  addDisOffline, openDisOffline, copyDisOffline, addDisRestored, openDisRestored,
+  setupHasSkipWithoutToken, setupHasSkipWithToken,
+  canApplyBeforeStop, canApplyAfterStoppedMove, sortNoteAfterStoppedMove,
+  drawnLines,
+}));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_regressions_360_links_setup_sort_and_wrap_text():
+    res = subprocess.run(["node", "-e", _REGRESSIONS_360_HARNESS], capture_output=True, text=True,
+                         encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["addDisOffline"] is True and out["openDisOffline"] is True and out["copyDisOffline"] is False
+    assert out["addDisRestored"] is False and out["openDisRestored"] is False
+    assert out["setupHasSkipWithoutToken"] is False and out["setupHasSkipWithToken"] is True
+    assert out["canApplyBeforeStop"] is True
+    assert out["canApplyAfterStoppedMove"] is False
+    assert "Посмотреть, что получится" in out["sortNoteAfterStoppedMove"]
+    assert len(out["drawnLines"]) == 2
+    assert out["drawnLines"][0] == "alpha beta"
+    assert out["drawnLines"][1].startswith("gamma delta") and out["drawnLines"][1].endswith("…")

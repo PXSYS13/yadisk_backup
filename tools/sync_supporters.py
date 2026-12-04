@@ -565,7 +565,11 @@ def get_token() -> int:
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 — имя задаёт http.server
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/callback":
+                self.send_error(404)
+                return
+            query = urllib.parse.parse_qs(parsed.query)
             if query.get("state", [""])[0] == state and query.get("code"):
                 got["code"] = query["code"][0]
                 text = "Готово. Вернитесь в окно терминала — ключ уже там."
@@ -587,11 +591,16 @@ def get_token() -> int:
         "scope": SCOPE, "state": state})
     url = f"{AUTHORIZE_URL}?{params}"
     with http.server.HTTPServer(("127.0.0.1", REDIRECT_PORT), Handler) as server:
-        server.timeout = 300
+        deadline = time.monotonic() + 300
         print("\nОткрываю браузер. Войдите в DonationAlerts и нажмите «Разрешить».")
         print(f"Если браузер не открылся, откройте ссылку вручную:\n{url}\n")
         webbrowser.open(url)
-        server.handle_request()
+        while "code" not in got and "error" not in got:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            server.timeout = left
+            server.handle_request()
     if "code" not in got:
         print(f"Авторизация не прошла: {got.get('error', 'истекло 5 минут')}")
         return 1

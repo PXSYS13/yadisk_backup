@@ -475,10 +475,23 @@ def find_age_bridge_candidates(
         )
         prefilter_ok = max_sim >= PREFILTER_CENTROID_SIM
 
+    # Предвычисляем пересечения с якорными членами семьи за O(P × A), чтобы не пересекать в цикле P²×A
+    co_map: list[dict[int, int]] = []
+    for prof in profiles:
+        counts: dict[int, int] = {}
+        for idx_anc, anc in enumerate(anchors):
+            if anc.person_id == prof.person_id:
+                continue
+            cnt = len(prof.media_ids & anc.media_ids)
+            if cnt > 0:
+                counts[idx_anc] = cnt
+        co_map.append(counts)
+
     candidates: list[AgeBridgeCandidate] = []
 
     for i in range(n_prof):
         prof_a = profiles[i]
+        co_a_map = co_map[i]
         for j in range(i + 1, n_prof):
             prof_b = profiles[j]
             if prefilter_ok is not None and not bool(prefilter_ok[i, j]):
@@ -522,16 +535,10 @@ def find_age_bridge_candidates(
             # Контекст совместных фото с якорными членами семьи
             shared_co = 0
             shared_anchors: list[tuple[bool, int, str]] = []
-            for anc in anchors:
-                if anc.person_id == prof_a.person_id or anc.person_id == prof_b.person_id:
-                    continue
-                co_a = len(prof_a.media_ids & anc.media_ids)
-                if co_a == 0:
-                    continue
-                co_b = len(prof_b.media_ids & anc.media_ids)
-                if co_b == 0:
-                    continue
-                shared = min(co_a, co_b)
+            co_b_map = co_map[j]
+            for idx_anc in co_a_map.keys() & co_b_map.keys():
+                anc = anchors[idx_anc]
+                shared = min(co_a_map[idx_anc], co_b_map[idx_anc])
                 shared_co += shared
                 label = anc.name if anc.name else f"Человек #{anc.person_id}"
                 shared_anchors.append((anc.is_named and bool(anc.name), shared, label))

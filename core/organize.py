@@ -19,8 +19,8 @@
   (report-only) заранее показывает, сколько папок исчезнет, и примеры переносов.
 
 Запуск:
-  python organize.py --input "E:/папка" --action report-only
-  python organize.py --input "E:/папка" --action move
+  uv run core/organize.py --input "E:/папка" --action report-only
+  uv run core/organize.py --input "E:/папка" --action move
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ from utils import (  # noqa: E402
     MAX_NAME_LEN,
     PREVIEW_DIRNAME,
     SET_ASIDE_DIRNAME,
+    VIDEO_EXTS,
     _strip_long_prefix,
     classify_dir,
     compute_md5,
@@ -87,7 +88,6 @@ SKIP_DIRS = {DIR_PHOTO, DIR_VIDEO, DIR_DOC, DIR_ARCHIVE, DIR_PROGRAM,
 _SKIP_DIRS_KEYS = {d.casefold() for d in SKIP_DIRS} if CASE_INSENSITIVE_PATHS else set(SKIP_DIRS)
 # Недокачанные файлы и БД состояния — не трогаем
 SKIP_SUFFIXES = (".part", ".db", ".db-wal", ".db-shm")
-_VIDEO_EXTS = frozenset({".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp", ".mts", ".m2ts"})
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -176,33 +176,58 @@ def _first_exif_date(values: dict) -> tuple[int, int] | None:
     return None
 
 
-def _get_exif_date_jpeg(path: str) -> tuple[int, int] | None:
-    """Извлекает дату съёмки из APP1 сегмента JPEG без внешних зависимостей."""
+def _get_exif_date_jpeg_ex(path: str) -> tuple[bool, tuple[int, int] | None]:
+    """Извлекает дату съёмки из APP1 сегмента JPEG без внешних зависимостей.
+
+    Возвращает (разобран_как_JPEG, дата). Если файл валидный JPEG, но EXIF-даты
+    в нём нет — возвращает (True, None), чтобы не открывать файл второй раз через PIL.
+    """
     try:
         with open(to_long_path(path), "rb") as f:
-            header = f.read(2)
-            if header != b"\xff\xd8":
-                return None
+            if f.read(2) != b"\xff\xd8":
+                return False, None
             while True:
-                marker = f.read(2)
-                if len(marker) < 2 or marker[0] != 0xff or marker in (b"\xff\xd9", b"\xff\xda"):
-                    break
+                b = f.read(1)
+                if not b:
+                    return True, None
+                if b[0] != 0xFF:
+                    return False, None
+                while b[0] == 0xFF:
+                    b = f.read(1)
+                    if not b:
+                        return True, None
+                code = b[0]
+                if code in (0xD9, 0xDA):  # EOI или SOS (дальше сжатые данные без APP1)
+                    return True, None
+                if code == 0x00 or code == 0x01 or (0xD0 <= code <= 0xD8):
+                    continue
                 length_bytes = f.read(2)
                 if len(length_bytes) < 2:
-                    break
+                    return False, None
                 length = int.from_bytes(length_bytes, "big") - 2
-                if length <= 0:
-                    continue
-                if marker == b"\xff\xe1":  # APP1 (Exif или XMP — ищем именно Exif)
+                if length < 0:
+                    return False, None
+                if code == 0xE1:  # APP1 (Exif или XMP — ищем именно Exif)
                     data = f.read(length)
+                    if len(data) < length:
+                        log.debug("EXIF JPEG %s: усечённый сегмент APP1", path)
+                        return False, None
                     if data.startswith(b"Exif\x00\x00"):
-                        return _first_exif_date(_exif_tiff_dates(data[6:]))
+                        tiff = data[6:]
+                        if len(tiff) < 8 or tiff[:2] not in (b"II", b"MM"):
+                            log.debug("EXIF JPEG %s: повреждённый заголовок TIFF", path)
+                            return False, None
+                        return True, _first_exif_date(_exif_tiff_dates(tiff))
                     continue
-                else:
-                    f.seek(length, os.SEEK_CUR)
+                f.seek(length, os.SEEK_CUR)
     except Exception as e:
         log.debug("EXIF JPEG %s: %s", path, e)
-    return None
+        return False, None
+
+
+def _get_exif_date_jpeg(path: str) -> tuple[int, int] | None:
+    """Извлекает дату съёмки из APP1 сегмента JPEG без внешних зависимостей."""
+    return _get_exif_date_jpeg_ex(path)[1]
 
 
 def _get_exif_date_pil(path: str) -> tuple[int, int] | None:
@@ -229,11 +254,11 @@ def _get_exif_date_pil(path: str) -> tuple[int, int] | None:
 def get_exif_date(path: str) -> tuple[int, int] | None:
     """Извлекает дату съёмки из метаданных изображения (EXIF)."""
     ext = os.path.splitext(path)[1].lower()
-    if ext in _VIDEO_EXTS:
+    if ext in VIDEO_EXTS:
         return None
     if ext in (".jpg", ".jpeg"):
-        d = _get_exif_date_jpeg(path)
-        if d:
+        is_jpeg, d = _get_exif_date_jpeg_ex(path)
+        if is_jpeg:
             return d
     return _get_exif_date_pil(path)
 
@@ -415,17 +440,20 @@ def doomed_dirs(root: str, tree: list, moving: set[str], targets) -> list[str]:
     что-то переедет (на Windows «фото» и «Фото» — одна папка), остаётся. Не угадывает только
     сбои перемещения и удаления (файл занят, нет прав).
     """
-    root_key = os.path.normcase(root)
+    root_key = path_key(root)
     alive: set[str] = set()
     for t in targets:
-        d = os.path.normcase(os.path.dirname(t))
+        d = path_key(os.path.dirname(t))
         while len(d) > len(root_key) and d not in alive:
             alive.add(d)
-            d = os.path.dirname(d)
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
     gone: set[str] = set()
     # os.walk идёт сверху вниз — задом наперёд подпапки проверяются раньше родителей
     for dp, dirs, fns in reversed(tree):
-        if dp == root or os.path.normcase(dp) in alive:
+        if path_key(dp) == root_key or path_key(dp) in alive:
             continue
         if (all(os.path.join(dp, f) in moving for f in fns)
                 and all(os.path.join(dp, d) in gone for d in dirs)):
@@ -765,19 +793,24 @@ def _run_organize(root: str, action: str) -> int:
         print(f"  Обновлено путей в базе: {db_updated}")
 
     cleaned = 0
+    root_k = path_key(root)
     walked = []  # сверху вниз, без ссылок и junction; убираем снизу вверх
     for raw_dp, dirs, _fns in os.walk(to_long_path(root)):
         dp = _strip_long_prefix(raw_dp)
-        dirs[:] = [d for d in dirs if not _is_link_or_mount(os.path.join(dp, d))]
+        is_root = path_key(dp) == root_k
+        dirs[:] = [
+            d for d in dirs
+            if not (is_root and _is_skip_dir_name(d)) and not _is_link_or_mount(os.path.join(dp, d))
+        ]
         walked.append(dp)
     for dp in reversed(walked):
-        rel = os.path.relpath(dp, root)
-        first = rel.split(os.sep)[0] if rel != "." else ""
-        if _is_skip_dir_name(first):
+        if path_key(dp) == root_k:
             continue
         try:
             lp = to_long_path(dp)
-            if not os.listdir(lp) and path_key(dp) != path_key(root):
+            with os.scandir(lp) as it:
+                empty = next(it, None) is None
+            if empty:
                 os.rmdir(lp)
                 cleaned += 1
         except OSError as e:

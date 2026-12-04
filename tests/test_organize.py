@@ -328,3 +328,38 @@ def test_organize_logs_debug_on_corrupt_exif(tmp_path, caplog):
     with caplog.at_level(logging.DEBUG, logger="organize"):
         assert organize.get_exif_date(str(bad)) is None
     assert any("EXIF" in r.getMessage() and r.levelno == logging.DEBUG for r in caplog.records)
+
+
+def test_jpeg_exif_handles_ff_fill_bytes_and_skips_pil_fallback(tmp_path, monkeypatch):
+    """Повторяющиеся байты 0xFF и standalone-маркеры не сбивают EXIF-парсер, а валидный JPEG без EXIF не зовёт PIL."""
+    dt_bytes = b"2021:07:14 12:30:00\x00"  # 20 bytes
+    # TIFF BE header (8) + IFD0 (2 + 12 + 4 = 18) + value at offset 26
+    tiff = (
+        b"MM\x00*"
+        + (8).to_bytes(4, "big")
+        + (1).to_bytes(2, "big")
+        + (0x9003).to_bytes(2, "big")
+        + (2).to_bytes(2, "big")
+        + len(dt_bytes).to_bytes(4, "big")
+        + (26).to_bytes(4, "big")
+        + (0).to_bytes(4, "big")
+        + dt_bytes
+    )
+    app1_payload = b"Exif\x00\x00" + tiff
+    app1 = b"\xff\xff\xff\x01\xff\xff\xe1" + (len(app1_payload) + 2).to_bytes(2, "big") + app1_payload
+    with_exif = tmp_path / "padded.jpg"
+    with_exif.write_bytes(b"\xff\xd8" + app1 + b"\xff\xd9")
+    assert organize.get_exif_date(str(with_exif)) == (2021, 7)
+
+    no_exif = tmp_path / "plain.jpg"
+    no_exif.write_bytes(b"\xff\xd8\xff\xd0\xff\xda\x00\x02\xff\xd9")
+    pil_calls = 0
+
+    def fail_if_called(p):
+        nonlocal pil_calls
+        pil_calls += 1
+        return None
+
+    monkeypatch.setattr(organize, "_get_exif_date_pil", fail_if_called)
+    assert organize.get_exif_date(str(no_exif)) is None
+    assert pil_calls == 0

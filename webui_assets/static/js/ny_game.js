@@ -93,6 +93,10 @@
   let shieldX = GAME_W / 2;
   let targetX = null;
   let keyDir = 0;
+  let leftHeld = false;
+  let rightHeld = false;
+  let hudNodes = null;
+  let hudLast = { score: '', combo: '', streak: '', time: '' };
   let items = [];
   let sparks = [];
   let floatTexts = [];
@@ -218,12 +222,24 @@
   }
 
   function updateHud() {
+    if (!hudNodes) {
+      hudNodes = {
+        score: byId('nyg-score'),
+        combo: byId('nyg-combo'),
+        streak: byId('nyg-streak'),
+        time: byId('nyg-time'),
+      };
+    }
     const mult = rules.multiplier(st.streak);
-    App.text(byId('nyg-score'), fmt ? fmt.num(st.score) : String(st.score));
-    App.text(byId('nyg-combo'), `×${mult}`);
-    App.text(byId('nyg-streak'), mult >= MAX_MULT ? 'Множитель: предел' : `Серия ${st.streak % STREAK_STEP} из ${STREAK_STEP}`);
+    const nextScore = fmt ? fmt.num(st.score) : String(st.score);
+    const nextCombo = `×${mult}`;
+    const nextStreak = mult >= MAX_MULT ? 'Множитель: предел' : `Серия ${st.streak % STREAK_STEP} из ${STREAK_STEP}`;
     const sec = Math.max(0, Math.ceil(timeLeft));
-    App.text(byId('nyg-time'), `${sec} с`);
+    const nextTime = `${sec} с`;
+    if (hudLast.score !== nextScore) { hudLast.score = nextScore; App.text(hudNodes.score, nextScore); }
+    if (hudLast.combo !== nextCombo) { hudLast.combo = nextCombo; App.text(hudNodes.combo, nextCombo); }
+    if (hudLast.streak !== nextStreak) { hudLast.streak = nextStreak; App.text(hudNodes.streak, nextStreak); }
+    if (hudLast.time !== nextTime) { hudLast.time = nextTime; App.text(hudNodes.time, nextTime); }
   }
 
   function catchItem(it) {
@@ -619,6 +635,8 @@
   function pause() {
     if (!isOpen || phase !== 'play' || hold) return;
     hold = 'pause';
+    leftHeld = false;
+    rightHeld = false;
     keyDir = 0;
     stopLoop();
     drawGame();
@@ -654,6 +672,13 @@
 
     const canvas = byId('nyg-canvas');
     canvasRect = null;
+    hudNodes = {
+      score: byId('nyg-score'),
+      combo: byId('nyg-combo'),
+      streak: byId('nyg-streak'),
+      time: byId('nyg-time'),
+    };
+    hudLast = { score: '0', combo: '×1', streak: '', time: `${ROUND_SEC} с` };
     if (canvas && typeof canvas.addEventListener === 'function') {
       const movePointer = (ev) => {
         if (!ev || typeof ev.clientX !== 'number' || typeof canvas.getBoundingClientRect !== 'function') return;
@@ -663,7 +688,13 @@
         // С паузы снимает только нажатие: мышь над окном без фокуса тоже шлёт движения
         if (hold === 'start' || ev.type === 'pointerdown') resume();
       };
-      canvas.addEventListener('pointerdown', (ev) => { canvasRect = null; movePointer(ev); });
+      canvas.addEventListener('pointerdown', (ev) => {
+        canvasRect = null;
+        if (ev && ev.pointerId != null && typeof canvas.setPointerCapture === 'function') {
+          try { canvas.setPointerCapture(ev.pointerId); } catch (e) { /* игнор */ }
+        }
+        movePointer(ev);
+      });
       canvas.addEventListener('pointermove', movePointer);
     }
     updateHud();
@@ -709,6 +740,7 @@
       saveBest(best);
     }
     if (App.festive && typeof App.festive.paint === 'function') App.festive.paint();
+    if (isNewRecord && App.render && App.state && App.state.route === 'support') App.render();
     renderDoneView();
     if (App.festive && typeof App.festive.burst === 'function' && st.score >= RANKS[2].min) App.festive.burst();
     if (prev > 0 && isNewRecord) App.toast(`Новый рекорд: ${points(best)}!`, 'ok', 3500);
@@ -725,7 +757,10 @@
     best = loadBest();
     shieldX = GAME_W / 2;
     targetX = null;
+    leftHeld = false;
+    rightHeld = false;
     keyDir = 0;
+    hudNodes = null;
     items = [];
     sparks = [];
     floatTexts = [];
@@ -753,13 +788,22 @@
     renderPlayView();
   }
 
+  function syncKeyDir() {
+    keyDir = (rightHeld ? 1 : 0) - (leftHeld ? 1 : 0);
+  }
+
   function onKeyDown(e) {
     if (!isOpen || phase !== 'play' || !e) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+    }
     if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A' || e.key === 'ф' || e.key === 'Ф') {
-      keyDir = -1;
+      leftHeld = true;
+      syncKeyDir();
       resume();
     } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D' || e.key === 'в' || e.key === 'В') {
-      keyDir = 1;
+      rightHeld = true;
+      syncKeyDir();
       resume();
     }
   }
@@ -767,9 +811,11 @@
   function onKeyUp(e) {
     if (!e) return;
     if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A' || e.key === 'ф' || e.key === 'Ф') {
-      if (keyDir < 0) keyDir = 0;
+      leftHeld = false;
+      syncKeyDir();
     } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D' || e.key === 'в' || e.key === 'В') {
-      if (keyDir > 0) keyDir = 0;
+      rightHeld = false;
+      syncKeyDir();
     }
   }
 
@@ -788,6 +834,10 @@
       window.removeEventListener('resize', dropRect);
       window.removeEventListener('scroll', dropRect, true);
     }
+    hudNodes = null;
+    leftHeld = false;
+    rightHeld = false;
+    keyDir = 0;
     const root = byId('ny-game-root');
     if (root) {
       root.classList.add('hidden');
@@ -800,6 +850,10 @@
   }
 
   function openModal() {
+    hudNodes = null;
+    leftHeld = false;
+    rightHeld = false;
+    keyDir = 0;
     const root = byId('ny-game-root');
     if (!root) return;
     isOpen = true;
@@ -826,12 +880,13 @@
 
   function buildWishFromResult() {
     const r = rankForScore(st.score);
-    return `С наступающим! Набрал(а) ${st.score} очков (${r.title}) в новогодней игре — спасибо за программу!`;
+    const greet = new Date().getMonth() === 0 ? 'С Новым годом!' : 'С наступающим!';
+    return `${greet} Набрал(а) ${points(st.score)} (${r.title}) в новогодней игре — спасибо за программу!`;
   }
 
   async function copyResultText() {
     const r = rankForScore(st.score);
-    const text = `Я набрал(а) ${st.score} очков (${r.title}) в мини-игре «Спаси архив в метель» — Бэкап Яндекс.Диска!`;
+    const text = `Я набрал(а) ${points(st.score)} (${r.title}) в мини-игре «Спаси архив в метель» — Бэкап Яндекс.Диска!`;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
@@ -863,6 +918,7 @@
     const msg = buildWishFromResult();
     closeModal();
     if (typeof App.supportDraftWish === 'function') App.supportDraftWish(msg);
+    App.pendingWishScroll = true;
     App.go('#/support');
   });
 })();

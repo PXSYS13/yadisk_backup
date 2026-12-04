@@ -27,21 +27,12 @@ from uploader.state import UploadState
 from uploader.utils import validate_source_dir_safe
 from uploader.webapp import config as up_cfg
 from uploader.webapp import manager as up_mgr
-from utils import csv_safe
+from utils import csv_safe, to_long_path
+from webapp.db_predicates import connect_ro
 from webapp.tasks import check_not_frozen
 
 log = logging.getLogger("webui.upload_unlim")
 router = APIRouter(prefix="/api/upload", tags=["upload_unlim"])
-
-def _csv_safe_cell(val: object) -> str:
-    """Нейтрализует формулы Excel, включая ведущие пробелы перед =/+/-/@ (поверх utils.csv_safe)."""
-    raw = "" if val is None else str(val)
-    out = csv_safe(raw)
-    if out == raw and raw:
-        stripped = raw.lstrip(" \t\r\n")
-        if stripped and stripped[0] in ("=", "+", "-", "@"):
-            return "'" + raw
-    return out
 
 FileStatusFilter = Literal[
     "all",
@@ -112,7 +103,7 @@ def api_upload_settings(payload: UploadSettingsPayload):
                 clean_src = validate_source_dir_safe(raw_src)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            if not os.path.isdir(clean_src):
+            if not os.path.isdir(to_long_path(clean_src)):
                 raise HTTPException(status_code=400, detail=f"Папка не найдена: {clean_src}")
             updates["source_dir"] = clean_src
         else:
@@ -192,24 +183,17 @@ def api_upload_retry_failed():
     mgr = up_mgr.manager
     if mgr.is_running():
         raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
-    if hasattr(mgr, "retry_failed"):
-        try:
-            raw = mgr.retry_failed()
-        except RuntimeError as e:
-            raise HTTPException(status_code=409, detail=str(e)) from e
-        if isinstance(raw, tuple):
-            ok, res = raw
-            if not ok:
-                raise HTTPException(status_code=409, detail=str(res))
-            count = int(res)
-        else:
-            count = int(raw)
+    try:
+        raw = mgr.retry_failed()
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if isinstance(raw, tuple):
+        ok, res = raw
+        if not ok:
+            raise HTTPException(status_code=409, detail=str(res))
+        count = int(res)
     else:
-        with mgr._lock:
-            if mgr._running:
-                raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
-            count = UploadState(up_paths.DB_FILE).retry_failed() if up_paths.DB_FILE.exists() else 0
-        mgr.add_event("info", f"Возвращено в очередь для повтора: {count}")
+        count = int(raw)
     return {"ok": True, "requeued": count}
 
 
@@ -218,26 +202,17 @@ def api_upload_reset():
     mgr = up_mgr.manager
     if mgr.is_running():
         raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
-    if hasattr(mgr, "clear_queue"):
-        try:
-            raw = mgr.clear_queue()
-        except RuntimeError as e:
-            raise HTTPException(status_code=409, detail=str(e)) from e
-        if isinstance(raw, tuple):
-            ok, res = raw
-            if not ok:
-                raise HTTPException(status_code=409, detail=str(res))
-            msg = str(res)
-        else:
-            msg = str(raw) if raw is not None else ""
+    try:
+        raw = mgr.clear_queue()
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if isinstance(raw, tuple):
+        ok, res = raw
+        if not ok:
+            raise HTTPException(status_code=409, detail=str(res))
+        msg = str(res)
     else:
-        with mgr._lock:
-            if mgr._running:
-                raise HTTPException(status_code=409, detail="Сначала остановите текущую загрузку")
-            if up_paths.DB_FILE.exists():
-                UploadState(up_paths.DB_FILE).clear_queue()
-        msg = "Локальная очередь загрузки очищена (оригиналы на диске и облако не затронуты)"
-        mgr.add_event("info", msg)
+        msg = str(raw) if raw is not None else ""
     return {"ok": True, "msg": msg}
 
 
@@ -250,10 +225,13 @@ def api_upload_files(
 ):
     if not up_paths.DB_FILE.exists():
         return {"items": [], "total": 0, "offset": offset, "limit": limit}
-    state = UploadState(up_paths.DB_FILE)
-    items, total = state.list_files(
-        status=status, search=search.strip() or None, offset=offset, limit=limit
-    )
+    try:
+        state = UploadState(up_paths.DB_FILE)
+        items, total = state.list_files(
+            status=status, search=search.strip() or None, offset=offset, limit=limit
+        )
+    except sqlite3.Error as e:
+        raise HTTPException(status_code=503, detail=f"База очереди загрузки занята: {e}") from e
     return {"items": items, "total": total, "offset": offset, "limit": limit}
 
 
@@ -262,12 +240,13 @@ def api_upload_export_csv(status: Annotated[FileStatusFilter, Query()] = "all"):
     state: UploadState | None = None
     if up_paths.DB_FILE.exists():
         try:
+            with connect_ro(up_paths.DB_FILE) as probe_conn:
+                probe_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             state = UploadState(up_paths.DB_FILE)
-            state.stats()
         except sqlite3.Error as e:
             log.exception("Не удалось открыть базу очереди загрузки для экспорта CSV")
             raise HTTPException(
-                status_code=500, detail=f"Не удалось прочитать базу очереди: {e}"
+                status_code=503, detail=f"Не удалось прочитать базу очереди: {e}"
             ) from e
 
     def _gen():
@@ -293,12 +272,12 @@ def api_upload_export_csv(status: Annotated[FileStatusFilter, Query()] = "all"):
             for row in state.iter_files_for_csv(status=status, batch_size=1000):
                 writer.writerow(
                     [
-                        _csv_safe_cell(row.get("rel_path") or ""),
-                        _csv_safe_cell(row.get("media_kind") or ""),
+                        csv_safe(row.get("rel_path") or ""),
+                        csv_safe(row.get("media_kind") or ""),
                         int(row.get("size") or 0),
-                        _csv_safe_cell(row.get("status") or ""),
-                        _csv_safe_cell(row.get("remote_id") or ""),
-                        _csv_safe_cell(row.get("error") or ""),
+                        csv_safe(row.get("status") or ""),
+                        csv_safe(row.get("remote_id") or ""),
+                        csv_safe(row.get("error") or ""),
                     ]
                 )
                 yield buf.getvalue()

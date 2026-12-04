@@ -1,30 +1,37 @@
 /* Новогодние интерактивные слои:
-   - фон (#festive-canvas) делегирован WebGL2-движку App.festiveGL;
-   - верхняя гирлянда (#garland-canvas): физика Verlet-провода, лампы накаливания и Web Audio звон;
+   - фон (#festive-canvas) рисует App.festiveGL (шейдер неба и снега) — здесь только запуск и остановка;
+   - редкий снег поверх страницы (#festive-front): CSS-анимации без работы скрипта;
+   - верхняя гирлянда (#garland-svg) на всю ширину правее меню: цветные SVG-лампочки и цветомузыка —
+     десять узоров в такт, пружинное покачивание, а по нажатию мелодия колокольчиками (Web Audio)
+     с огнями под каждую ноту;
+   - на широких экранах в свободных полях по бокам от колонки (#garland-drops) висят нити с бегущими
+     огоньками и стеклянные шары: шар качается от курсора и звенит по нажатию;
    - снежки (#snowball-canvas): 3D-дуга, осколки, морозные трещины-дендриты на стекле;
-   - архитектурная зимняя SVG-графика для футера, сайдбара и ёлки сообщества в «Поддержать». */
+   - зимняя SVG-графика: сугробы и ельник в конце экрана, звезда в сайдбаре, ёлка сообщества в «Поддержать».
+   Украшения двигаются всегда, когда включены кнопкой в программе: системная настройка
+   «меньше движения» их не останавливает (иначе на Windows с выключенными эффектами анимации
+   праздник выглядел застывшей картинкой). Остановить всё можно кнопкой «Убрать снег и гирлянду». */
 (function () {
   'use strict';
   const App = window.App;
   if (!App || !App.festive) return;
   const { esc, fmt, byId } = App;
 
-  const motionQuery = window.matchMedia ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   const festiveOn = () => {
     const root = document.documentElement;
     return !!(root && typeof root.getAttribute === 'function' && root.getAttribute('data-festive') === 'on');
   };
-  const still = () => !!(motionQuery && motionQuery.matches);
 
   // ── Звук гирлянды (Web Audio API, без внешних файлов) ──
   const SOUND_KEY = 'yadisk-garland-sound';
   const CHIME_NOTES = [1046.5, 1174.7, 1318.5, 1568.0, 1760.0, 2093.0];
   let audioCtx = null;
   let audioUnlocked = false;
+  let soundMem = null;
 
   function garlandSoundOn() {
     try { return localStorage.getItem(SOUND_KEY) !== 'off'; }
-    catch { return true; }
+    catch { return soundMem !== 'off'; }
   }
 
   function syncGarlandSoundBtn() {
@@ -88,10 +95,33 @@
     } catch { /* игнор в окружении без AudioContext */ }
   }
 
+  // Нота мелодии: основной тон и три обертона с быстрым затуханием — звук музыкальной шкатулки
+  function bell(ctx, out, when, freq, len) {
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, when);
+    g.gain.exponentialRampToValueAtTime(0.085, when + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + len);
+    g.connect(out);
+    for (const [mult, vol, part] of [[1, 1, 1], [2, 0.38, 0.6], [3.01, 0.13, 0.35], [5.4, 0.05, 0.18]]) {
+      const pg = ctx.createGain();
+      pg.gain.setValueAtTime(vol, when);
+      pg.gain.exponentialRampToValueAtTime(0.0001, when + len * part);
+      pg.connect(g);
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq * mult, when);
+      osc.connect(pg);
+      osc.start(when);
+      osc.stop(when + len * part + 0.02);
+    }
+  }
+
   function toggleGarlandSound() {
     const next = !garlandSoundOn();
+    soundMem = next ? 'on' : 'off';
     try { localStorage.setItem(SOUND_KEY, next ? 'on' : 'off'); } catch { /* игнор */ }
     syncGarlandSoundBtn();
+    if (!next) stopTune();
     if (next) {
       unlockAudio();
       playChime(2, 0.75, true);
@@ -101,422 +131,307 @@
     }
   }
 
-  // ── Verlet-гирлянда на #garland-canvas с тёплыми лампами накаливания ──
-  const EDISON_PALETTE = [
-    { core: '#fff4d6', glow: '#f7dfa8', halo: 'rgba(247,223,168,', glass: 'rgba(255,244,214,0.22)' },
-    { core: '#ffe8b6', glow: '#eab965', halo: 'rgba(234,185,101,', glass: 'rgba(255,232,182,0.22)' },
-    { core: '#fff9ea', glow: '#fff1d0', halo: 'rgba(255,241,208,', glass: 'rgba(255,249,234,0.20)' },
-    { core: '#f0f8ff', glow: '#dceeff', halo: 'rgba(220,238,255,', glass: 'rgba(220,238,255,0.20)' },
+  // ── SVG-гирлянда (#garland-svg): цветные лампочки, режимы мигания, пружинное качание и бегущая волна ──
+  // core — раскалённая середина, glow — цвет стекла и ореола, deep — тёмный край стекла
+  const BULB_PALETTE = [
+    { core: '#fff6d8', glow: '#ffc24d', deep: '#b9781a', rgb: '255,194,77' },
+    { core: '#ffe1dc', glow: '#ff5f6d', deep: '#9c1b31', rgb: '255,95,109' },
+    { core: '#ffffff', glow: '#ffeec9', deep: '#c9a45c', rgb: '255,238,201' },
+    { core: '#dcffee', glow: '#35d69a', deep: '#0e7353', rgb: '53,214,154' },
+    { core: '#e6f5ff', glow: '#5fb4ff', deep: '#1d68b8', rgb: '95,180,255' },
   ];
 
-  let gCtx = null;
+  // Стеклянные шары в боковых полях: c1 — блик, c2 — цвет стекла, c3 — тень, glow — отсвет вокруг
+  const ORN_PALETTE = [
+    { c1: '#ffa3ad', c2: '#d42a48', c3: '#6d0f24', glow: '255,95,109' },
+    { c1: '#ffeab0', c2: '#e0a437', c3: '#7a4c0c', glow: '255,194,77' },
+    { c1: '#a8f5d6', c2: '#1fa87a', c3: '#0a4a37', glow: '53,214,154' },
+    { c1: '#c4e2ff', c2: '#3d8fe6', c3: '#12407c', glow: '95,180,255' },
+    { c1: '#ffffff', c2: '#d5deec', c3: '#7b89a1', glow: '226,236,250' },
+  ];
+  const DROP_PATTERN = [1, 0.52, 0.8, 0.4, 0.92, 0.62]; // длины соседних нитей, как у «сосулек»
+  const MIN_GUTTER = 96; // поле уже этого остаётся пустым
+
   let gRaf = 0;
   let gW = 0;
   let gH = 90;
-  let gDpr = 1;
-  let gPoints = [];
-  let gSticks = [];
   let gBulbs = [];
-  let gDewdrops = [];
+  let gSprings = [];
+  let gSwingEls = [];
+  let gHaloEls = [];
+  let gOffEls = [];
+  let gShown = [];
+  let gTurn = [];
+  let gFrameNo = 0;
+  let gEnergy = 0;
+  let gLit = [];
+  let gFlashLvl = [];
+  let gTune = null;
+  let gTuneIdx = 0;
+  let gNextGust = 12;
   let gClock = 0;
   let gLastTs = 0;
-  let gBlurred = false;
-  let gCalm = 0;  // сколько кадров подряд гирлянда почти неподвижна
-  const CALM_FRAMES = 20;
+  let gWave = null;
   let gWelcomed = false;
   let gTimer = 0;
   let gInView = true;
   let gObs = null;
+  let gSceneObs = null;
+  let sceneInView = true;
   let gRect = null;
+  let gKey = '';
+  let gSizeObs = null;
+  let gOrns = [];
+  let gOrnSprings = [];
+  let gOrnEls = [];
+  let gOrnReach = 0;
+  let gDropsEl = null;
+  let gDropPulse = 0;
+  let gDropLevel = 1;
+  let gDropShown = { level: -1 };
   let vpW = window.innerWidth || 1280;
   let vpH = window.innerHeight || 800;
-  const gMouse = { x: -9999, y: -9999, prevX: -9999, prevY: -9999, vx: 0, vy: 0, inside: false, moving: false };
-  const bulbSpriteCache = { key: '', items: [] };
+  const gPointer = { prevX: null, lastChimeAt: 0 };
 
   function updateGarlandRect() {
-    const canvas = byId('garland-canvas');
-    if (canvas && typeof canvas.getBoundingClientRect === 'function') {
-      gRect = canvas.getBoundingClientRect();
+    const svg = byId('garland-svg');
+    if (svg && typeof svg.getBoundingClientRect === 'function') {
+      gRect = svg.getBoundingClientRect();
     } else {
       gRect = null;
     }
     return gRect;
   }
 
-  function makeOffscreen(w, h, dpr) {
-    if (typeof document.createElement !== 'function') return null;
-    const c = document.createElement('canvas');
-    if (!c || typeof c.getContext !== 'function') return null;
-    c.width = Math.max(1, Math.round(w * dpr));
-    c.height = Math.max(1, Math.round(h * dpr));
-    const ctx = c.getContext('2d');
-    if (!ctx) return null;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { canvas: c, ctx };
+  // Высота провода в точке x: он провисает дугами между крючками
+  function wireY(x, padL, span, swags, sag) {
+    const t = Math.max(0, Math.min(swags - 0.000001, (x - padL) / span)) % 1;
+    return 5 + 4 * sag * t * (1 - t);
   }
 
-  function ensureBulbSprites(dark, dpr) {
-    const key = `${dark ? 'd' : 'l'}@${dpr}`;
-    if (bulbSpriteCache.key === key && bulbSpriteCache.items.length === EDISON_PALETTE.length) {
-      return bulbSpriteCache.items;
-    }
-    const items = EDISON_PALETTE.map((pal) => {
-      const haloBox = makeOffscreen(112, 112, dpr);
-      if (haloBox) {
-        const hctx = haloBox.ctx;
-        const r = dark ? 50 : 32;
-        const grad = hctx.createRadialGradient(56, 56, 2, 56, 56, r);
-        if (dark) {
-          grad.addColorStop(0, `${pal.halo}0.50)`);
-          grad.addColorStop(0.38, `${pal.halo}0.17)`);
-          grad.addColorStop(1, `${pal.halo}0)`);
-        } else {
-          grad.addColorStop(0, `${pal.halo}0.34)`);
-          grad.addColorStop(1, `${pal.halo}0)`);
-        }
-        hctx.fillStyle = grad;
-        hctx.beginPath();
-        hctx.arc(56, 56, r, 0, 6.2832);
-        hctx.fill();
-      }
-
-      const baseBox = makeOffscreen(28, 38, dpr);
-      if (baseBox) {
-        const ctx = baseBox.ctx;
-        ctx.translate(14, 3);
-
-        const capGrad = ctx.createLinearGradient(-3.5, -1, 3.5, 8);
-        capGrad.addColorStop(0, '#4c3f35');
-        capGrad.addColorStop(0.5, '#2b2420');
-        capGrad.addColorStop(1, '#1a1512');
-        ctx.fillStyle = capGrad;
-        ctx.beginPath();
-        if (typeof ctx.roundRect === 'function') ctx.roundRect(-3.6, -1, 7.2, 8.5, 1.5);
-        else ctx.rect(-3.6, -1, 7.2, 8.5);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(230,204,146,0.32)';
-        ctx.lineWidth = 0.7;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(-3.1, 7.5);
-        ctx.bezierCurveTo(-4.2, 11.5, -7.8, 16, -7.3, 22.5);
-        ctx.bezierCurveTo(-6.9, 27.8, -3.2, 31, 0, 31);
-        ctx.bezierCurveTo(3.2, 31, 6.9, 27.8, 7.3, 22.5);
-        ctx.bezierCurveTo(7.8, 16, 4.2, 11.5, 3.1, 7.5);
-        ctx.closePath();
-
-        const glassGrad = ctx.createRadialGradient(-2, 17, 1, 0, 20, 12);
-        glassGrad.addColorStop(0, dark ? pal.core : '#fffdf6');
-        glassGrad.addColorStop(0.55, pal.glow);
-        glassGrad.addColorStop(1, dark ? 'rgba(180,136,68,0.45)' : 'rgba(212,175,95,0.68)');
-        ctx.globalAlpha = dark ? 0.88 : 0.92;
-        ctx.fillStyle = glassGrad;
-        ctx.fill();
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = dark ? 'rgba(255,242,212,0.42)' : 'rgba(140,99,32,0.45)';
-        ctx.lineWidth = 0.9;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(-2, 11.5);
-        ctx.lineTo(-1.1, 21);
-        ctx.lineTo(0, 17.5);
-        ctx.lineTo(1.1, 21);
-        ctx.lineTo(2, 11.5);
-        ctx.strokeStyle = dark ? '#ffffff' : '#fff8e1';
-        ctx.lineWidth = 1.15;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(-4.6, 15.5);
-        ctx.quadraticCurveTo(-5.6, 20.5, -3.5, 25.5);
-        ctx.strokeStyle = 'rgba(255,255,255,0.62)';
-        ctx.lineWidth = 1.15;
-        ctx.lineCap = 'round';
-        ctx.stroke();
-      }
-      return { halo: haloBox ? haloBox.canvas : null, base: baseBox ? baseBox.canvas : null };
+  // gutterL и gutterR — свободные поля слева и справа от колонки с содержимым (0 на обычном экране)
+  function makeGarlandGeometry(width, height, gutterL = 0, gutterR = 0) {
+    const spacing = 58;
+    const swags = Math.max(2, Math.min(12, Math.round(width / 290)));
+    const padL = Math.min(6, width / 12);
+    const padR = padL + 38; // в правом углу кнопка звука: провод кончается до неё
+    const usable = Math.max(1, width - padL - padR);
+    const span = usable / swags;
+    const sag = height < 80 ? 20 : 31;
+    const anchors = Array.from({ length: swags + 1 }, (_, i) => padL + i * span);
+    const wire = anchors.slice(0, -1).map((x) =>
+      `M${x.toFixed(2)} 5Q${(x + span / 2).toFixed(2)} ${5 + sag * 2} ${(x + span).toFixed(2)} 5`
+    ).join(' ');
+    const samples = Math.max(1, Math.ceil(usable / 3));
+    const strand = Array.from({ length: samples + 1 }, (_, i) => {
+      const x = padL + (usable * i) / samples;
+      const y = wireY(x, padL, span, swags, sag) + Math.sin((x * Math.PI) / 9) * 0.65;
+      return `${i === 0 ? 'M' : 'L'}${x.toFixed(2)} ${y.toFixed(2)}`;
+    }).join(' ');
+    const count = Math.max(1, Math.floor(usable / spacing));
+    const offset = padL + (usable - (count - 1) * spacing) / 2;
+    const bulbs = Array.from({ length: count }, (_, i) => {
+      const x = offset + i * spacing;
+      return { x, y: wireY(x, padL, span, swags, sag), lead: 5 + (i % 3) * 2 };
     });
-    bulbSpriteCache.key = key;
-    bulbSpriteCache.items = items;
-    return items;
+
+    // Боковые поля: между лампочками висят нити с огоньками, каждая третья — шар.
+    // Чем дальше от колонки, тем длиннее: по краям окна получается занавес
+    const drops = [];
+    const orns = [];
+    const maxLen = Math.max(120, Math.min(300, vpH * 0.34));
+    const zones = [];
+    if (gutterL >= MIN_GUTTER) zones.push({ lo: 18, hi: gutterL - 34, edge: gutterL, size: gutterL, side: -1 });
+    if (gutterR >= MIN_GUTTER) zones.push({ lo: width - gutterR + 34, hi: width - padR - 10, edge: width - gutterR, size: gutterR, side: 1 });
+    for (const zone of zones) {
+      const slots = [];
+      for (let i = 0; i + 1 < bulbs.length; i++) {
+        const x = (bulbs[i].x + bulbs[i + 1].x) / 2;
+        if (x >= zone.lo && x <= zone.hi) slots.push(x);
+      }
+      if (zone.side < 0) slots.reverse(); // счёт идёт от колонки наружу
+      slots.forEach((x, j) => {
+        const u = Math.min(1, Math.abs(x - zone.edge) / zone.size);
+        const env = 0.3 + 0.7 * Math.pow(u, 1.15);
+        const y = wireY(x, padL, span, swags, sag);
+        if (j % 3 === 1) {
+          const k = orns.length;
+          orns.push({
+            x, y,
+            len: Math.round(46 + maxLen * 0.5 * env * (0.7 + (0.3 * ((k * 3) % 4)) / 3)),
+            size: 24 + ((k * 5) % 4) * 3,
+            tone: (k * 2 + (zone.side > 0 ? 1 : 0)) % ORN_PALETTE.length,
+          });
+        } else {
+          const raw = 30 + maxLen * env * DROP_PATTERN[(j + (zone.side > 0 ? 2 : 0)) % DROP_PATTERN.length];
+          // Длина кратна шагу огоньков: последний не обрезается пополам
+          drops.push({ x, y, len: 10 + 19 * Math.max(2, Math.round((raw - 10) / 19)) });
+        }
+      });
+    }
+    return { wire, strand, anchors, bulbs, drops, orns };
   }
 
-  function buildGarlandGeometry(width) {
-    gPoints = [];
-    gSticks = [];
-    gBulbs = [];
-    gDewdrops = [];
-    const spans = width < 680 ? 1 : (width <= 1120 ? 2 : 3);
-    const segsPerSpan = 14;
-    const totalPts = spans * segsPerSpan + 1;
-    const padX = spans === 1 ? 14 : 18;
-    const spanW = (width - padX * 2) / spans;
-    const sag = spans === 1 ? 26 : (spans === 2 ? 33 : 38);
+  function buildGarlandSvg(width, height, gutterL = 0, gutterR = 0) {
+    const svg = byId('garland-svg');
+    if (!svg) return false;
+    const geom = makeGarlandGeometry(width, height, gutterL, gutterR);
+    gBulbs = geom.bulbs;
+    gSprings = gBulbs.map(() => ({ angle: 0, velocity: 0, boost: 0 }));
 
-    for (let i = 0; i < totalPts; i++) {
-      const spanIdx = Math.min(spans - 1, Math.floor(i / segsPerSpan));
-      const localIdx = i - spanIdx * segsPerSpan;
-      const t = localIdx / segsPerSpan;
-      const x = padX + spanIdx * spanW + t * spanW;
-      const y = 3 + Math.sin(t * Math.PI) * sag;
-      const pinned = (i % segsPerSpan === 0);
-      gPoints.push({ x, y, oldX: x, oldY: y, pinned, ax: 0 });
+    if (typeof svg.setAttribute === 'function') {
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      svg.setAttribute('preserveAspectRatio', 'none');
     }
 
-    for (let i = 0; i < gPoints.length - 1; i++) {
-      const a = gPoints[i];
-      const b = gPoints[i + 1];
-      const len = Math.hypot(b.x - a.x, b.y - a.y) * 1.015;
-      gSticks.push({ a, b, len });
-    }
+    const defs =
+      '<defs>' +
+      '<linearGradient id="g-cap" x1="0" y1="0" x2="1" y2="1">' +
+      '<stop offset="0" stop-color="#4c3f35"/><stop offset=".5" stop-color="#2b2420"/><stop offset="1" stop-color="#1a1512"/>' +
+      '</linearGradient>' +
+      BULB_PALETTE.map((c, i) =>
+        `<radialGradient id="g-glass-${i}" gradientUnits="userSpaceOnUse" cx="-1.5" cy="18" r="13" fx="-1.5" fy="17">` +
+        `<stop offset="0" stop-color="${c.core}"/><stop offset=".5" stop-color="${c.glow}"/><stop offset="1" stop-color="${c.deep}"/>` +
+        '</radialGradient>'
+      ).join('') +
+      '</defs>';
 
-    // Шаг узлов внутри каждого пролёта (~9–10 основных ламп + микрозвёзды «роса»)
-    const bulbNodes = spans === 1 ? [2, 5, 7, 9, 12] : (spans === 2 ? [3, 6, 9, 12] : [3, 7, 11]);
-    const bulbSet = new Set();
-    let bIdx = 0;
-    for (let s = 0; s < spans; s++) {
-      for (const local of bulbNodes) {
-        const nodeIdx = s * segsPerSpan + local;
-        bulbSet.add(nodeIdx);
-        gBulbs.push({
-          idx: nodeIdx,
-          paletteIdx: bIdx % EDISON_PALETTE.length,
-          theta: 0,
-          omega: 0,
-          glowBoost: 0,
-          phase: Math.random() * 6.2832,
-          speed: 0.7 + Math.random() * 0.65,
-          chimeAt: 0,
-        });
-        bIdx += 1;
-      }
-      for (let local = 1; local < segsPerSpan; local++) {
-        const nodeIdx = s * segsPerSpan + local;
-        if (!bulbSet.has(nodeIdx) && local % 2 === 1) {
-          gDewdrops.push({
-            idx: nodeIdx,
-            phase: Math.random() * 6.2832,
-            speed: 1.1 + Math.random() * 1.3,
-          });
-        }
-      }
+    const hooks = geom.anchors.map((x) =>
+      `<path class="garland-hook" d="M${(x - 2.5).toFixed(2)} 1v3a2.5 2.5 0 0 0 5 0V1"/>`
+    ).join('');
+
+    const GLASS = 'M-3.1 7.5C-4.2 11.5-7.8 16-7.3 22.5C-6.9 27.8-3.2 31 0 31C3.2 31 6.9 27.8 7.3 22.5C7.8 16 4.2 11.5 3.1 7.5Z';
+    const bulbsMarkup = gBulbs.map((b, i) => {
+      const pIdx = i % BULB_PALETTE.length;
+      return `<g transform="translate(${b.x.toFixed(2)} ${b.y.toFixed(2)})">` +
+        `<g data-g-swing="${i}" class="garland-swing">` +
+        `<path class="garland-lead" d="M0 0v${b.lead}"/>` +
+        `<g transform="translate(0 ${b.lead})">` +
+        '<rect class="garland-cap" x="-3.6" y="-1" width="7.2" height="8.5" rx="1.5" fill="url(#g-cap)"/>' +
+        '<path class="garland-cap-thread" d="M-2.8 1h5.6M-2.8 3h5.6M-2.8 5h5.6"/>' +
+        `<path class="garland-glass" d="${GLASS}" fill="url(#g-glass-${pIdx})" stroke="${BULB_PALETTE[pIdx].deep}"/>` +
+        '<path class="garland-filament" d="M-2 11.5-1.1 21 0 17.5 1.1 21 2 11.5"/>' +
+        `<path data-g-off="${i}" class="garland-off" d="${GLASS}"/>` +
+        '<path class="garland-specular" d="M-4.6 15.5Q-5.6 20.5-3.5 25.5"/>' +
+        '<ellipse class="garland-bulb-hit" cx="0" cy="17" rx="22" ry="24"><title>Нажмите — гирлянда сыграет мелодию</title></ellipse>' +
+        '</g></g></g>';
+    }).join('');
+
+    svg.innerHTML = defs +
+      `<path class="garland-wire" d="${geom.wire}"/>` +
+      `<path class="garland-strand" d="${geom.strand}"/>` +
+      `<path class="garland-wire-hit" d="${geom.wire}"/>` +
+      hooks + bulbsMarkup;
+
+    gSwingEls = typeof svg.querySelectorAll === 'function' ? Array.from(svg.querySelectorAll('[data-g-swing]')) : [];
+    // Ореолы — отдельные HTML-слои под лампочками: их прозрачность меняет видеокарта без перерисовки гирлянды
+    const glow = byId('garland-glow');
+    gHaloEls = [];
+    if (glow) {
+      glow.innerHTML = gBulbs.map((b, i) => {
+        const rgb = BULB_PALETTE[i % BULB_PALETTE.length].rgb;
+        return `<i style="left:${b.x.toFixed(1)}px;top:${(b.y + b.lead + 20).toFixed(1)}px;` +
+          `background:radial-gradient(closest-side,rgba(${rgb},.62),rgba(${rgb},.2) 36%,rgba(${rgb},0))"></i>`;
+      }).join('');
+      if (typeof glow.querySelectorAll === 'function') gHaloEls = Array.from(glow.querySelectorAll('i'));
     }
-    // Предварительное успокоение провода в равновесную цепную линию, чтобы в покое не было лишних кадров
-    for (let step = 0; step < 50; step++) stepGarland(0.016);
-    for (let i = 0; i < gPoints.length; i++) {
-      gPoints[i].oldX = gPoints[i].x;
-      gPoints[i].oldY = gPoints[i].y;
-      gPoints[i].ax = 0;
+    gOffEls = typeof svg.querySelectorAll === 'function' ? Array.from(svg.querySelectorAll('[data-g-off]')) : [];
+    gShown = gBulbs.map(() => ({ halo: -1, off: -1 }));
+    gTurn = [];
+    gLit = gBulbs.map(() => 0.6);
+    gFlashLvl = gBulbs.map(() => 0);
+
+    // Украшения боковых полей — HTML-слои: бег огоньков и лёгкое покачивание ведёт сам браузер
+    const decor = byId('garland-drops');
+    gOrns = geom.orns;
+    gOrnSprings = gOrns.map((o) => ({ angle: 0, velocity: 0, live: false, stiff: 2400 / Math.max(60, o.len) }));
+    gOrnEls = [];
+    gOrnReach = gOrns.reduce((max, o) => Math.max(max, o.y + o.len + o.size + 24), 0);
+    gDropsEl = decor || null;
+    gDropShown = { level: -1 };
+    gDropLevel = 1;
+    if (decor) {
+      if (decor.style) decor.style.opacity = '';
+      decor.innerHTML = geom.drops.map((d, i) => {
+        const run = 2.4 + ((i * 37) % 10) * 0.19 + d.len / 170;
+        return `<i class="gd" style="left:${d.x.toFixed(1)}px;top:${d.y.toFixed(1)}px;height:${d.len}px;--h:${d.len - 16}px;` +
+          `--d:${(2.6 + ((i * 13) % 7) * 0.34).toFixed(2)}s;--r:${run.toFixed(2)}s;--w:-${((i * 1.37) % run).toFixed(2)}s"><b></b></i>`;
+      }).join('') + gOrns.map((o, k) => {
+        const tone = ORN_PALETTE[o.tone];
+        return `<i class="go" data-g-orn="${k}" style="left:${o.x.toFixed(1)}px;top:${o.y.toFixed(1)}px;--len:${o.len}px;--sz:${o.size}px;` +
+          `--c1:${tone.c1};--c2:${tone.c2};--c3:${tone.c3};--cg:rgba(${tone.glow},.5);` +
+          `--d:${(4.6 + (k % 4) * 0.7).toFixed(1)}s;--w:-${((k * 1.9) % 5).toFixed(1)}s">` +
+          '<span><em></em><b title="Нажмите — шар зазвенит"></b></span></i>';
+      }).join('');
+      if (typeof decor.querySelectorAll === 'function') gOrnEls = Array.from(decor.querySelectorAll('[data-g-orn]'));
     }
-    for (let i = 0; i < gBulbs.length; i++) {
-      gBulbs[i].theta = 0;
-      gBulbs[i].omega = 0;
-      gBulbs[i].glowBoost = 0;
-    }
+    return true;
+  }
+
+  // Свободные поля по бокам от колонки с содержимым. Они есть только на широких экранах
+  function measureGutters(hostRect) {
+    const main = typeof document.querySelector === 'function' ? document.querySelector('.main') : null;
+    if (!hostRect || !(hostRect.width > 0) || !main || typeof main.getBoundingClientRect !== 'function') return [0, 0];
+    const m = main.getBoundingClientRect();
+    if (!m || !(m.width > 0)) return [0, 0];
+    const snap = (v) => Math.max(0, Math.round(v / 4) * 4);
+    return [snap(m.left - hostRect.left), snap(hostRect.left + hostRect.width - m.left - m.width)];
   }
 
   function resizeGarland() {
-    const canvas = byId('garland-canvas');
-    if (!canvas || typeof canvas.getContext !== 'function') return false;
-    gCtx = gCtx || canvas.getContext('2d');
-    if (!gCtx) return false;
+    const svg = byId('garland-svg');
+    if (!svg) return false;
     const host = byId('garland');
     const hostRect = host && typeof host.getBoundingClientRect === 'function' ? host.getBoundingClientRect() : null;
     const width = Math.max(320, Math.round((hostRect && hostRect.width) || (vpW - 260)));
     const height = Math.max(60, Math.round((hostRect && hostRect.height) || (vpW <= 1023 ? 74 : 90)));
-    const dpr = 1;
-    if (gW !== width || gH !== height || gDpr !== dpr || canvas.width !== Math.round(width * dpr)) {
+    const [gutterL, gutterR] = measureGutters(hostRect);
+    const key = `${width}x${height}:${gutterL}:${gutterR}:${Math.round(vpH / 60)}`;
+    if (gKey !== key || !gBulbs.length) {
+      gKey = key;
       gW = width;
       gH = height;
-      gDpr = dpr;
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
-      gCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      buildGarlandGeometry(width);
+      buildGarlandSvg(width, height, gutterL, gutterR);
     }
     updateGarlandRect();
     return true;
   }
 
-  function stepGarland(dt) {
-    const scale = dt * 60;
-    const grav = 0.16 * scale;
-    const damp = Math.pow(0.985, scale);
-    let energy = 0;
-
-    for (let i = 0; i < gPoints.length; i++) {
-      const p = gPoints[i];
-      if (p.pinned) { p.ax = 0; continue; }
-      const prevVx = p.x - p.oldX;
-      const vx = prevVx * damp;
-      const vy = (p.y - p.oldY) * damp;
-      p.oldX = p.x;
-      p.oldY = p.y;
-      p.x += vx;
-      p.y += vy + grav;
-
-      if (gMouse.moving) {
-        const dx = p.x - gMouse.x;
-        const dy = p.y - gMouse.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist < 64 && dist > 0.5) {
-          const push = (1 - dist / 64);
-          p.x += gMouse.vx * 0.22 * push + (dx / dist) * push * 1.4;
-          p.y += gMouse.vy * 0.18 * push + (dy / dist) * push * 1.1;
-        }
-      }
-      p.ax = (p.x - p.oldX) - prevVx;
-      energy += (Math.abs(vx) + Math.abs(vy)) * 0.1;
+  function resetGarland() {
+    for (let i = 0; i < gSwingEls.length; i++) {
+      if (gSwingEls[i] && gSwingEls[i].style) gSwingEls[i].style.transform = 'rotate(0deg)';
     }
-
-    for (let iter = 0; iter < 4; iter++) {
-      for (const s of gSticks) {
-        const dx = s.b.x - s.a.x;
-        const dy = s.b.y - s.a.y;
-        const dist = Math.sqrt(dx * dx + dy * dy) || 0.0001;
-        const diff = (s.len - dist) / dist;
-        if (s.a.pinned && s.b.pinned) continue;
-        if (s.a.pinned) {
-          s.b.x += dx * diff;
-          s.b.y += dy * diff;
-        } else if (s.b.pinned) {
-          s.a.x -= dx * diff;
-          s.a.y -= dy * diff;
-        } else {
-          const ox = dx * diff * 0.5;
-          const oy = dy * diff * 0.5;
-          s.a.x -= ox; s.a.y -= oy;
-          s.b.x += ox; s.b.y += oy;
-        }
-      }
+    gTurn = [];
+    for (let i = 0; i < gHaloEls.length; i++) {
+      if (gHaloEls[i] && gHaloEls[i].style) gHaloEls[i].style.opacity = '.8';
     }
-
-    const now = Date.now();
-    for (let i = 0; i < gBulbs.length; i++) {
-      const b = gBulbs[i];
-      const node = gPoints[b.idx];
-      b.omega -= node.ax * 0.022;
-      if (gMouse.moving) {
-        const bx = node.x;
-        const by = node.y + 18;
-        const dx = bx - gMouse.x;
-        const dy = by - gMouse.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist < 42) {
-          const spd = Math.sqrt(gMouse.vx * gMouse.vx + gMouse.vy * gMouse.vy);
-          b.omega += (gMouse.vx >= 0 ? -1 : 1) * Math.min(0.14, spd * 0.006);
-          b.glowBoost = Math.max(b.glowBoost, Math.min(1, 0.35 + spd * 0.02));
-          if (spd > 6 && now - b.chimeAt > 420) {
-            b.chimeAt = now;
-            playChime(i, Math.min(0.7, spd / 24), false);
-          }
-        }
-      }
-      b.omega += -0.085 * b.theta * scale;
-      b.omega *= Math.pow(0.955, scale);
-      b.omega = Math.max(-0.35, Math.min(0.35, b.omega));
-      b.theta += b.omega * scale;
-      b.theta = Math.max(-0.85, Math.min(0.85, b.theta));
-      b.glowBoost *= Math.pow(0.94, scale);
-      energy += Math.abs(b.theta) + Math.abs(b.omega) + b.glowBoost;
+    for (let i = 0; i < gOffEls.length; i++) {
+      if (gOffEls[i] && gOffEls[i].style) gOffEls[i].style.opacity = '.06';
     }
-    return energy;
-  }
-
-  function drawGarland() {
-    if (!gCtx || !gPoints.length) return;
-    gCtx.clearRect(0, 0, gW, gH);
-    const dark = App.theme.get() === 'dark';
-
-    // 1. Плетёный тёмно-бронзовый провод
-    gCtx.save();
-    gCtx.lineCap = 'round';
-    gCtx.lineJoin = 'round';
-    gCtx.beginPath();
-    gCtx.moveTo(gPoints[0].x, gPoints[0].y);
-    for (let i = 1; i < gPoints.length - 1; i++) {
-      const xc = (gPoints[i].x + gPoints[i + 1].x) * 0.5;
-      const yc = (gPoints[i].y + gPoints[i + 1].y) * 0.5;
-      gCtx.quadraticCurveTo(gPoints[i].x, gPoints[i].y, xc, yc);
+    for (let i = 0; i < gShown.length; i++) {
+      gShown[i].halo = -1;
+      gShown[i].off = -1;
     }
-    const lastPt = gPoints[gPoints.length - 1];
-    gCtx.lineTo(lastPt.x, lastPt.y);
-    gCtx.strokeStyle = dark ? '#2d241e' : '#4a433d';
-    gCtx.lineWidth = 2.6;
-    gCtx.stroke();
-
-    // Тонкий металлический блик по верхней кромке провода
-    gCtx.strokeStyle = dark ? 'rgba(212,175,95,0.22)' : 'rgba(255,248,230,0.45)';
-    gCtx.lineWidth = 0.9;
-    gCtx.stroke();
-    gCtx.restore();
-
-    // 1.5. Миниатюрные микрозвёзды «роса» на пролётах между крупными лампами
-    if (gDewdrops.length) {
-      gCtx.save();
-      if (dark) gCtx.globalCompositeOperation = 'lighter';
-      for (let i = 0; i < gDewdrops.length; i++) {
-        const d = gDewdrops[i];
-        const pt = gPoints[d.idx];
-        if (!pt) continue;
-        const pulse = 0.48 + 0.52 * Math.sin(gClock * d.speed + d.phase);
-        gCtx.globalAlpha = dark ? (0.32 + 0.45 * pulse) : (0.28 + 0.35 * pulse);
-        gCtx.fillStyle = dark ? '#f8e6b8' : '#b8860b';
-        gCtx.beginPath();
-        gCtx.arc(pt.x, pt.y + 3.5, 1.55, 0, 6.2832);
-        gCtx.fill();
-        if (dark) {
-          gCtx.globalAlpha = 0.14 * pulse;
-          gCtx.beginPath();
-          gCtx.arc(pt.x, pt.y + 3.5, 5.5, 0, 6.2832);
-          gCtx.fill();
-        }
-      }
-      gCtx.restore();
+    for (let i = 0; i < gSprings.length; i++) {
+      gSprings[i].angle = 0;
+      gSprings[i].velocity = 0;
+      gSprings[i].boost = 0;
     }
-
-    // 2. Стеклянные лампы накаливания Edison ST58 (два батч-прохода без лишних переключений blend)
-    const sprites = ensureBulbSprites(dark, gDpr);
-    gCtx.save();
-    if (dark) gCtx.globalCompositeOperation = 'lighter';
-    for (let i = 0; i < gBulbs.length; i++) {
-      const b = gBulbs[i];
-      const sp = sprites[b.paletteIdx];
-      const p = gPoints[b.idx];
-      const prev = gPoints[Math.max(0, b.idx - 1)];
-      const next = gPoints[Math.min(gPoints.length - 1, b.idx + 1)];
-      const slopeAngle = Math.atan2(next.y - prev.y, next.x - prev.x);
-      b._rot = b.theta + slopeAngle * 0.25;
-      if (!sp || !sp.halo) continue;
-      const twinkle = 0.82 + 0.18 * Math.sin(gClock * b.speed + b.phase);
-      // Раз в ~20 секунд по лампам слева направо пробегает мягкая волна света
-      const wave = Math.max(0, 1 - Math.abs(i - ((gClock * 0.9) % (gBulbs.length + 16) - 2)) / 1.6);
-      const power = Math.min(1.45, twinkle + b.glowBoost * 0.55 + wave * 0.45);
-      gCtx.save();
-      gCtx.translate(p.x, p.y);
-      gCtx.rotate(b._rot);
-      gCtx.globalAlpha = Math.min(1, 0.72 * power);
-      gCtx.drawImage(sp.halo, -56, 19 - 56, 112, 112);
-      gCtx.restore();
+    for (let i = 0; i < gLit.length; i++) {
+      gLit[i] = 0.6;
+      gFlashLvl[i] = 0;
     }
-    gCtx.restore();
-
-    gCtx.save();
-    gCtx.globalAlpha = 1;
-    for (let i = 0; i < gBulbs.length; i++) {
-      const b = gBulbs[i];
-      const sp = sprites[b.paletteIdx];
-      if (!sp || !sp.base) continue;
-      const p = gPoints[b.idx];
-      gCtx.save();
-      gCtx.translate(p.x, p.y);
-      gCtx.rotate(b._rot || 0);
-      gCtx.drawImage(sp.base, -14, -3, 28, 38);
-      gCtx.restore();
+    for (let k = 0; k < gOrnSprings.length; k++) {
+      gOrnSprings[k].angle = 0;
+      gOrnSprings[k].velocity = 0;
+      gOrnSprings[k].live = false;
+      if (gOrnEls[k] && gOrnEls[k].style) gOrnEls[k].style.transform = '';
     }
-    gCtx.restore();
+    gDropLevel = 1;
+    gDropShown.level = -1;
+    if (gDropsEl && gDropsEl.style) gDropsEl.style.opacity = '';
+    gWave = null;
+    gPointer.prevX = null;
   }
 
   function stopGarlandRaf() {
@@ -528,64 +443,369 @@
   }
 
   function wakeGarland() {
-    if (!gRaf && festiveOn() && !document.hidden && !gBlurred && gInView && typeof requestAnimationFrame === 'function') {
+    if (!gRaf && !gTimer && festiveOn() && !document.hidden && gInView && typeof requestAnimationFrame === 'function') {
+      gLastTs = 0;
+      gRaf = requestAnimationFrame(garlandFrame);
+    } else if (!gRaf && gTimer && festiveOn() && !document.hidden && gInView && typeof requestAnimationFrame === 'function') {
+      clearTimeout(gTimer);
+      gTimer = 0;
       gLastTs = 0;
       gRaf = requestAnimationFrame(garlandFrame);
     }
   }
 
+  function ringGarland(fromUser = false) {
+    if (!festiveOn()) return;
+    if (fromUser && garlandSoundOn()) unlockAudio();
+    if (document.hidden || !gInView) return;
+    gWave = { start: gClock, nextChime: 0 };
+    wakeGarland();
+  }
+
+  // ── Цветомузыка: узор меняется каждые восемь шагов. Шаг не чаще двух раз в секунду — без резких вспышек ──
+  const BEAT_SEC = 0.55;
+  const FRAME_MS = 100 / 3; // общий с небом шаг кадров
+  const PATTERN_STEPS = 8;
+  const DIM = 0.1;
+
+  // Постоянная «случайность» для искр: одна и та же лампочка на одном шаге горит одинаково
+  function sparkle(a, b) {
+    const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
+    return v - Math.floor(v);
+  }
+
+  // Узоры идут по кругу. Каждый получает номер лампочки i из n, шаг, долю шага и время, отдаёт яркость 0…1
+  const PATTERNS = [
+    // мерцание вразнобой
+    (i, n, step, frac, t) => 0.6 + 0.4 * Math.sin(t * 1.15 + i * 2.4),
+    // бегущие огни
+    (i, n, step) => ((((i - step) % 3) + 3) % 3 === 0 ? 1 : DIM),
+    // цвета по очереди
+    (i, n, step) => (i % BULB_PALETTE.length === step % BULB_PALETTE.length ? 1 : DIM),
+    // плавная волна
+    (i, n, step, frac, t) => {
+      const v = 0.5 + 0.5 * Math.sin(t * 1.7 - i * 0.55);
+      return DIM + (1 - DIM) * v * v;
+    },
+    // через одну
+    (i, n, step) => ((i + step) % 2 === 0 ? 1 : DIM),
+    // гирлянда загорается слева направо
+    (i, n, step, frac) => (i <= (((step % PATTERN_STEPS) + frac) / (PATTERN_STEPS - 1)) * n ? 1 : DIM),
+    // общий пульс в такт
+    (i, n, step, frac) => 0.3 + 0.7 * Math.exp(-frac * 3),
+    // огонёк бегает туда и обратно
+    (i, n, step, frac) => {
+      const k = (((step % PATTERN_STEPS) + frac) / PATTERN_STEPS) * 2;
+      const pos = (k <= 1 ? k : 2 - k) * (n - 1);
+      return DIM + (1 - DIM) * Math.exp(-((i - pos) * (i - pos)) / 3.5);
+    },
+    // искры
+    (i, n, step) => (sparkle(i, step) > 0.56 ? 1 : DIM + 0.05),
+    // кольца от середины к краям
+    (i, n, step, frac) => {
+      const half = (n - 1) / 2;
+      const d = Math.abs(i - half) - (((step % 4) + frac) / 4) * (half + 1.5);
+      return DIM + (1 - DIM) * Math.exp(-(d * d) / 2.2);
+    },
+  ];
+
+  function showLevel(i, n, t) {
+    const beat = t / BEAT_SEC;
+    const step = Math.floor(beat);
+    const pattern = PATTERNS[Math.floor(step / PATTERN_STEPS) % PATTERNS.length];
+    return Math.max(0, Math.min(1, pattern(i, n, step, beat - step, t)));
+  }
+
+  // ── Мелодии: [нота MIDI и длительность в долях]. Все три — народные или давно в общественном достоянии ──
+  const TUNES = [
+    {
+      name: 'Jingle Bells', beat: 0.29,
+      notes: [[76, 1], [76, 1], [76, 2], [76, 1], [76, 1], [76, 2], [76, 1], [79, 1], [72, 1.5], [74, 0.5], [76, 4],
+        [77, 1], [77, 1], [77, 1.5], [77, 0.5], [77, 1], [76, 1], [76, 1], [76, 0.5], [76, 0.5], [79, 1], [79, 1], [77, 1], [74, 1], [72, 4]],
+    },
+    {
+      name: 'We Wish You a Merry Christmas', beat: 0.36,
+      notes: [[74, 1], [79, 1], [79, 0.5], [81, 0.5], [79, 0.5], [78, 0.5], [76, 1], [76, 1], [76, 1],
+        [81, 1], [81, 0.5], [83, 0.5], [81, 0.5], [79, 0.5], [78, 1], [74, 1], [74, 1],
+        [83, 1], [83, 0.5], [84, 0.5], [83, 0.5], [81, 0.5], [79, 1], [76, 1], [74, 0.5], [74, 0.5],
+        [76, 1], [81, 1], [78, 1], [79, 3]],
+    },
+    {
+      name: 'Щедрик', beat: 0.27,
+      notes: [[82, 1], [81, 0.5], [82, 0.5], [79, 1], [82, 1], [81, 0.5], [82, 0.5], [79, 1],
+        [82, 1], [81, 0.5], [82, 0.5], [79, 1], [82, 1], [81, 0.5], [82, 0.5], [79, 1],
+        [86, 1], [84, 0.5], [86, 0.5], [82, 1], [86, 1], [84, 0.5], [86, 0.5], [82, 1],
+        [82, 1], [81, 0.5], [82, 0.5], [79, 1], [82, 1], [81, 0.5], [82, 0.5], [79, 3]],
+    },
+  ];
+
+  function stopTune() {
+    const tune = gTune;
+    gTune = null;
+    if (!tune || !tune.bus || !tune.ctx) return;
+    try {
+      tune.bus.gain.setTargetAtTime(0.0001, tune.ctx.currentTime, 0.03);
+      setTimeout(() => { try { tune.bus.disconnect(); } catch { /* уже отключён */ } }, 400);
+    } catch { /* игнор */ }
+  }
+
+  // Следующая мелодия по кругу. Без звука огни играют её молча — по своим часам
+  function startTune() {
+    const tune = TUNES[gTuneIdx % TUNES.length];
+    gTuneIdx += 1;
+    let at = 0;
+    const notes = tune.notes.map(([midi, beats]) => {
+      const note = { at, midi, len: beats * tune.beat };
+      at += note.len;
+      return note;
+    });
+    const pitches = tune.notes.map((nt) => nt[0]);
+    const ctx = garlandSoundOn() ? unlockAudio() : null;
+    let bus = null;
+    let startAudio = 0;
+    if (ctx) {
+      try {
+        bus = ctx.createGain();
+        bus.gain.setValueAtTime(1, ctx.currentTime);
+        bus.connect(ctx.destination);
+        startAudio = ctx.currentTime + 0.09;
+        for (const note of notes) {
+          bell(ctx, bus, startAudio + note.at, 440 * Math.pow(2, (note.midi - 69) / 12), Math.max(0.5, Math.min(1.7, note.len * 1.8 + 0.35)));
+        }
+      } catch { bus = null; }
+    }
+    gTune = {
+      name: tune.name, notes, end: at, idx: 0,
+      lo: Math.min(...pitches), hi: Math.max(...pitches),
+      bus, ctx: bus ? ctx : null, startAudio, startClock: gClock + 0.09, startedAt: gClock,
+    };
+    gDropPulse = 1;
+    wakeGarland();
+    return gTune;
+  }
+
+  // Нажатие на гирлянду: мелодия начинается, второе нажатие её останавливает
+  function toggleTune() {
+    if (!festiveOn()) return;
+    if (gTune) {
+      stopTune();
+      return;
+    }
+    const tune = startTune();
+    App.toast(tune.ctx
+      ? `Гирлянда играет «${tune.name}». Нажмите на неё ещё раз, чтобы остановить`
+      : 'Цветомузыка без звука. Звук включает кнопка с динамиком справа от гирлянды', 'ok', 3600);
+  }
+
+  // Нота зажигает «свою» лампочку с соседями и один цвет целиком. Цвет меняется с каждой нотой:
+  // повтор одной ноты всё равно переливается
+  function flashNote(midi, n) {
+    const span = Math.max(1, gTune.hi - gTune.lo);
+    const centre = Math.round(((midi - gTune.lo) / span) * (n - 1));
+    const colour = (centre + gTune.idx) % BULB_PALETTE.length;
+    for (let i = 0; i < n; i++) {
+      const d = Math.abs(i - centre);
+      const v = d === 0 ? 1 : d === 1 ? 0.8 : i % BULB_PALETTE.length === colour ? 0.62 : 0;
+      if (v > gFlashLvl[i]) gFlashLvl[i] = v;
+    }
+    if (App.festiveGL && typeof App.festiveGL.pulse === 'function') App.festiveGL.pulse(0.8);
+    gDropPulse = 1; // занавес из огоньков вспыхивает вместе с нотой
+  }
+
+  // Пишем в стиль только заметное изменение: лишняя запись — лишний пересчёт стилей
+  function setOpacity(el, shown, key, value, step = 0.012) {
+    if (!el || !el.style || Math.abs(shown[key] - value) < step) return;
+    shown[key] = value;
+    el.style.opacity = value.toFixed(3);
+  }
+
+  // Небо и гирлянда просыпаются по общей сетке времени (30 раз в секунду) и попадают в один кадр браузера:
+  // иначе два независимых таймера будили бы страницу до 60 раз в секунду
+  function gridDelay() {
+    const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+    let wait = FRAME_MS - (now % FRAME_MS);
+    // Кадр пришёл чуть раньше точки сетки (так бывает на мониторах 120 Гц и выше): ждём следующую точку.
+    // Иначе в каждый шаг попадало бы по два кадра
+    if (wait < 10) wait += FRAME_MS;
+    return Math.max(4, wait - 6);
+  }
+
   function garlandFrame(ts) {
     gRaf = 0;
-    if (!festiveOn() || document.hidden || gBlurred || !gInView) return;
-    const passed = gLastTs ? Math.max(0.001, (ts - gLastTs) / 1000) : 0.016;
-    const dt = Math.min(0.06, passed);
+    if (!festiveOn() || document.hidden || !gInView) {
+      if (!festiveOn()) resetGarland();
+      return;
+    }
+    const dt = gLastTs ? Math.min(0.05, Math.max(0.001, (ts - gLastTs) / 1000)) : 0.016;
     gLastTs = ts;
-    gClock += Math.min(0.12, passed);
-    if (gMouse.inside) {
-      const vx = Math.max(-42, Math.min(42, gMouse.x - gMouse.prevX));
-      const vy = Math.max(-42, Math.min(42, gMouse.y - gMouse.prevY));
-      gMouse.vx = gMouse.vx * 0.35 + vx * 0.65;
-      gMouse.vy = gMouse.vy * 0.35 + vy * 0.65;
-      gMouse.prevX = gMouse.x;
-      gMouse.prevY = gMouse.y;
-    } else {
-      gMouse.vx *= 0.8;
-      gMouse.vy *= 0.8;
+    gClock += dt;
+    const t = gClock;
+    const n = gSwingEls.length;
+
+    const currentWave = gWave;
+    const wavePos = currentWave ? (t - currentWave.start) / 0.08 : -100;
+    const waveIdx = Math.floor(wavePos);
+    if (currentWave && waveIdx >= currentWave.nextChime) {
+      for (let idx = currentWave.nextChime; idx <= Math.min(waveIdx, n - 1); idx++) {
+        if (!gTune && garlandSoundOn() && audioCtx && audioCtx.state === 'running') playChime(idx, 0.75, false);
+      }
+      currentWave.nextChime = waveIdx + 1;
     }
-    // Гирлянду качает только движущийся курсор: стоящий в верхней полосе раньше не давал циклу уснуть
-    gMouse.moving = gMouse.inside && Math.abs(gMouse.vx) + Math.abs(gMouse.vy) > 0.2;
-    // Уснувшую гирлянду физика не трогает: другой шаг времени менял бы провис провода и будил её сам.
-    // Будят её курсор, щелчок по лампе и порыв — они обнуляют gCalm
-    if (gCalm < CALM_FRAMES) {
-      const energy = stepGarland(dt);
-      gCalm = gMouse.moving || energy > 0.05 ? 0 : gCalm + 1;
+
+    // Мелодия: ноты, время которых подошло, зажигают лампочки
+    let tuneOn = false;
+    if (gTune) {
+      // Браузер так и не дал звук: мелодию доигрывают одни огни по своим часам
+      if (gTune.ctx && gTune.ctx.state !== 'running' && t - gTune.startedAt > 0.7) {
+        const bus = gTune.bus;
+        try { bus.disconnect(); } catch { /* уже отключён */ }
+        gTune.ctx = null;
+        gTune.bus = null;
+        gTune.startClock = t;
+      }
+      const pos = gTune.ctx ? gTune.ctx.currentTime - gTune.startAudio : t - gTune.startClock;
+      while (gTune.idx < gTune.notes.length && gTune.notes[gTune.idx].at <= pos) {
+        const note = gTune.notes[gTune.idx];
+        gTune.idx += 1;
+        if (pos - note.at < 0.3) flashNote(note.midi, n);
+      }
+      if (pos > gTune.end + 1.1) stopTune();
+      else tuneOn = true;
     }
-    drawGarland();
-    if (gCalm < CALM_FRAMES) {
+
+    // Изредка по гирлянде проходит сквозняк
+    if (t > gNextGust) {
+      gNextGust = t + 14 + Math.random() * 16;
+      const push = (Math.random() < 0.5 ? -1 : 1) * (12 + Math.random() * 10);
+      for (let i = 0; i < gSprings.length; i++) gSprings[i].velocity += push * (0.7 + (i % 4) * 0.12);
+    }
+
+    let springEnergy = 0;
+    gFrameNo += 1;
+    const writeTurn = gEnergy > 0.05 || gFrameNo % 2 === 0;
+    const decay = Math.exp(-dt * 5);
+    const flashDecay = Math.exp(-dt * 4.2);
+    const attack = 1 - Math.exp(-dt * 22);
+    const release = 1 - Math.exp(-dt * 6);
+    for (let i = 0; i < n; i++) {
+      const s = gSprings[i];
+      s.velocity += (-48 * s.angle - 6.5 * s.velocity) * dt;
+      s.angle += s.velocity * dt;
+      s.boost *= decay;
+      springEnergy += Math.abs(s.angle) + Math.abs(s.velocity) + s.boost;
+
+      const ambient = Math.sin((t * Math.PI * 2) / (3.2 + (i % 5) * 0.4) + i * 1.31) * (2 + (i % 3) * 0.35);
+      const turn = ambient + s.angle;
+      const shownTurn = gTurn[i];
+      if (writeTurn && gSwingEls[i] && gSwingEls[i].style && (shownTurn === undefined || Math.abs(shownTurn - turn) > 0.12)) {
+        gTurn[i] = turn;
+        gSwingEls[i].style.transform = `rotate(${turn.toFixed(2)}deg)`;
+      }
+
+      // Лампа накаливания: разгорается быстро и гаснет медленнее
+      gFlashLvl[i] *= flashDecay;
+      const target = tuneOn ? Math.max(DIM, gFlashLvl[i]) : showLevel(i, n, t);
+      gLit[i] += (target - gLit[i]) * (target > gLit[i] ? attack : release);
+      const bright = currentWave ? Math.max(0, 1 - Math.abs(wavePos - i) / 1.7) : 0;
+      const lit = Math.min(1, gLit[i] + bright * 0.6 + s.boost * 0.5);
+      const shown = gShown[i];
+      if (shown) {
+        setOpacity(gHaloEls[i], shown, 'halo', 0.04 + 0.96 * lit * lit);
+        setOpacity(gOffEls[i], shown, 'off', (1 - lit) * 0.6, 0.03);
+      }
+    }
+
+    // Шары на нитях: длинная нить качается медленнее. В покое их двигает только CSS.
+    // Их энергия считается отдельно: качающийся шар не заставляет переписывать наклон всех лампочек
+    let ornEnergy = 0;
+    for (let k = 0; k < gOrnSprings.length; k++) {
+      const s = gOrnSprings[k];
+      if (!s.live) continue;
+      s.velocity += (-s.stiff * s.angle - 1.6 * s.velocity) * dt;
+      s.angle += s.velocity * dt;
+      const el = gOrnEls[k];
+      const energy = Math.abs(s.angle) + Math.abs(s.velocity) * 0.15;
+      if (energy < 0.12) {
+        s.live = false;
+        s.angle = 0;
+        s.velocity = 0;
+        if (el && el.style) el.style.transform = '';
+      } else {
+        ornEnergy += energy;
+        if (el && el.style) el.style.transform = `rotate(${s.angle.toFixed(2)}deg)`;
+      }
+    }
+
+    // Занавес из огоньков: под мелодию притухает и вспыхивает на каждую ноту
+    if (gDropsEl && gDropsEl.style) {
+      if (tuneOn) {
+        gDropPulse *= Math.exp(-dt * 3.6);
+        gDropLevel = 0.42 + 0.58 * gDropPulse;
+      } else {
+        gDropLevel += (1 - gDropLevel) * (1 - Math.exp(-dt * 4));
+      }
+      if (!tuneOn && gDropLevel > 0.985) {
+        if (gDropShown.level !== -1) {
+          gDropShown.level = -1;
+          gDropsEl.style.opacity = '';
+        }
+      } else {
+        setOpacity(gDropsEl, gDropShown, 'level', gDropLevel);
+      }
+    }
+
+    gEnergy = springEnergy;
+    if (currentWave && wavePos > n + 3) gWave = null;
+
+    // Пока лампы или шары качаются — каждый кадр экрана. В покое хватает ~30 кадров в секунду
+    if (gWave || springEnergy > 0.05 || ornEnergy > 0) {
       gRaf = requestAnimationFrame(garlandFrame);
-    } else if (still()) {
-      gLastTs = 0;  // «меньше движения»: гирлянда ответила на касание и уснула
     } else if (!gTimer) {
-      // В покое лампы только дышат светом: 12 кадров в секунду по таймеру, а не опросом каждого кадра
       gTimer = setTimeout(() => {
         gTimer = 0;
-        if (!gRaf) gRaf = requestAnimationFrame(garlandFrame);
-      }, 80);
+        if (!gRaf && festiveOn() && !document.hidden && gInView) {
+          gRaf = requestAnimationFrame(garlandFrame);
+        }
+      }, gridDelay());
     }
   }
 
-  // Лёгкий порыв: провод качнулся, лампы отозвались (смена экрана, открытие страницы)
+  // Лёгкий порыв: лампы покачиваются (смена экрана, открытие страницы)
   function swayGarland(power) {
-    if (!festiveOn() || still() || !gPoints.length) return;
-    for (const p of gPoints) if (!p.pinned) p.oldX -= power;
-    gCalm = 0;
+    if (!festiveOn() || !gSprings.length) return;
+    const impulse = (Number(power) || 1.6) * 8;
+    for (let i = 0; i < gSprings.length; i++) {
+      gSprings[i].velocity = Math.max(-65, Math.min(65, gSprings[i].velocity + impulse * (1 + (i % 3) * 0.15)));
+    }
+    for (let k = 0; k < gOrnSprings.length; k++) {
+      gOrnSprings[k].velocity = Math.max(-150, Math.min(150, gOrnSprings[k].velocity + impulse * (1.1 + (k % 3) * 0.25)));
+      gOrnSprings[k].live = true;
+    }
     wakeGarland();
+  }
+
+  function syncSceneMotion() {
+    const scene = byId('festive-scene');
+    if (!scene || typeof scene.setAttribute !== 'function') return;
+    const run = festiveOn() && !document.hidden && sceneInView;
+    scene.setAttribute('data-running', run ? 'true' : 'false');
+    if (!gSceneObs && typeof IntersectionObserver !== 'undefined') {
+      gSceneObs = new IntersectionObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        sceneInView = !entry || entry.isIntersecting;
+        const sc = byId('festive-scene');
+        if (sc && typeof sc.setAttribute === 'function') {
+          sc.setAttribute('data-running', festiveOn() && !document.hidden && sceneInView ? 'true' : 'false');
+        }
+      }, { threshold: 0 });
+      gSceneObs.observe(scene);
+    }
   }
 
   function syncGarland() {
     if (!festiveOn()) {
       stopGarlandRaf();
-      if (gCtx) gCtx.clearRect(0, 0, gW, gH);
+      resetGarland();
       return;
     }
     if (!gObs && typeof IntersectionObserver !== 'undefined') {
@@ -600,8 +820,19 @@
         gObs.observe(host);
       }
     }
+    if (!gSizeObs && typeof ResizeObserver !== 'undefined') {
+      const host = byId('garland');
+      if (host) {
+        // Ширина полосы меняется и без события resize: например когда у страницы появляется полоса прокрутки
+        gSizeObs = new ResizeObserver(() => { if (festiveOn()) resizeGarland(); });
+        gSizeObs.observe(host);
+      }
+    }
     if (!resizeGarland()) return;
-    drawGarland();
+    if (document.hidden || !gInView) {
+      stopGarlandRaf();
+      return;
+    }
     wakeGarland();
     if (!gWelcomed) {
       // Страницу только открыли: гирлянда качнулась навстречу; в новогоднюю ночь и 1 января — три залпа искр
@@ -612,6 +843,39 @@
         for (const ms of [400, 900, 1500]) setTimeout(burst, ms);
       }
     }
+  }
+
+  // ── Редкий снег поверх страницы (#festive-front): положение и скорость задаём раз. Дальше его двигает сам браузер ──
+  let frontKey = '';
+  function syncFront() {
+    const box = byId('festive-front');
+    if (!box) return;
+    if (!festiveOn()) {
+      if (frontKey) {
+        frontKey = '';
+        box.innerHTML = '';
+      }
+      return;
+    }
+    const count = Math.max(8, Math.min(26, Math.round((vpW * vpH) / 70000)));
+    const key = String(count);
+    if (frontKey === key) return;
+    frontKey = key;
+    let seed = 20261231;
+    const rnd = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed / 2147483648;
+    };
+    let html = '';
+    for (let i = 0; i < count; i++) {
+      const crystal = i % 4 === 0;
+      const size = crystal ? 11 + rnd() * 6 : 3 + rnd() * 4.5;
+      const dur = (crystal ? 15 : 10) + rnd() * 11;
+      html += `<i style="left:${(rnd() * 100).toFixed(1)}%;--s:${size.toFixed(1)}px;--o:${(crystal ? 0.42 : 0.3 + rnd() * 0.36).toFixed(2)};` +
+        `--d:${dur.toFixed(1)}s;--w:${(-rnd() * dur).toFixed(1)}s;--dx:${((rnd() - 0.5) * 180).toFixed(0)}px">` +
+        `<b${crystal ? ' class="c"' : ''}>${crystal ? App.icon('snowflake') : ''}</b></i>`;
+    }
+    box.innerHTML = html;
   }
 
   // ── Интерактивные снежки и золотые искры на #snowball-canvas (0% CPU в покое) ──
@@ -996,16 +1260,28 @@
 
   function syncCanvas() {
     syncFavicon();
+    const on = festiveOn();
+    if (document.hidden && on) {
+      stopTune();
+      if (App.festiveGL && typeof App.festiveGL.sync === 'function') {
+        App.festiveGL.sync(on, App.theme.get() === 'dark', false);
+      }
+      if (sbRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(sbRaf); sbRaf = 0; }
+      return;
+    }
     vpW = Math.max(1, window.innerWidth || 1280);
     vpH = Math.max(1, window.innerHeight || 800);
-    const on = festiveOn();
     if (App.festiveGL && typeof App.festiveGL.sync === 'function') {
-      // Окно без фокуса — небо стоит, как при «меньше движения»: программа открыта часами
-      App.festiveGL.sync(on, App.theme.get() === 'dark', still() || gBlurred);
+      // Третий параметр — пауза. Окно без фокуса не пауза: на втором мониторе его видно и застывший снег выглядит поломкой
+      App.festiveGL.sync(on, App.theme.get() === 'dark', false);
     }
     syncGarland();
+    syncSceneSize();
+    syncSceneMotion();
     syncGarlandSoundBtn();
+    syncFront();
     if (!on) {
+      stopTune();
       snowballs = [];
       sbParticles = [];
       splats = [];
@@ -1013,12 +1289,20 @@
       if (sbRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(sbRaf); sbRaf = 0; }
       if (sbCtx) sbCtx.clearRect(0, 0, sbW, sbH);
       setSnowballLayerActive(false);
+    } else if (snowballs.length || sbParticles.length || splats.length || shockwaves.length) {
+      if (document.hidden) {
+        if (sbRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(sbRaf); sbRaf = 0; }
+      } else if (sbRaf) {
+        ensureSnowballCanvas();
+      } else {
+        kickSnowballLoop();
+      }
     } else if (sbRaf) {
       ensureSnowballCanvas();
     }
   }
 
-  // ── Взрослая архитектурная зимняя графика (без мультяшных ёлок и снеговика) ──
+  // ── Зимняя графика: строгие силуэты без мультяшных персонажей ──
   const STAR_CRYSTAL = 'M0-11 2.2-3.4 9.5-5.5 3.6-0.5 11 0 3.6 0.5 9.5 5.5 2.2 3.4 0 11-2.2 3.4-9.5 5.5-3.6 0.5-11 0-3.6-0.5-9.5-5.5-2.2-3.4Z';
 
   // Строгая 8-лучевая гранёная хрустальная звезда-снежинка для сайдбара и полосы приветствия
@@ -1035,20 +1319,94 @@
     </svg>`;
   }
 
-  // Архитектурный полярный горизонт в конце экрана: слоистые ледяные хребты, грани кристаллов и мягкое боке
-  function sceneSvg() {
-    const bokeh = [
-      [96, 78, 5.5, 0], [218, 54, 3.2, 1], [356, 86, 6.2, 2], [492, 62, 3.8, 3],
-      [648, 72, 4.8, 1], [788, 56, 3.4, 2], [928, 82, 5.8, 0], [1084, 60, 4.0, 1],
-    ].map(([cx, cy, r, ci]) => `<circle class="fx-l fx-c${ci}" cx="${cx}" cy="${cy}" r="${r}" opacity=".32"/>`).join('');
-    return `<svg class="fx-scene" viewBox="0 0 1200 150" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
-      <path class="fx-ridge-back" d="M0 108 160 66 320 96 510 58 680 94 870 62 1040 88 1200 64V150H0Z"/>
-      <path class="fx-ridge-mid" d="M0 122 210 88 410 116 600 80 810 114 990 86 1200 112V150H0Z"/>
-      <path class="fx-ridge-front" d="M0 132C240 110 470 138 720 122S1030 112 1200 130V151H0Z"/>
-      <g class="fx-crystal-shimmer" transform="translate(510 80) scale(1.1)"><path class="fx-prism" d="${STAR_CRYSTAL}"/></g>
-      <g class="fx-crystal-shimmer" transform="translate(690 74) scale(0.85)"><path class="fx-prism-core" d="${STAR_CRYSTAL}"/></g>
-      ${bokeh}
+  // Зимняя опушка в конце экрана: три плавных сугроба, дальний ельник, огоньки на ближних елях и искры в небе
+  const driftBack = (x) => 100 + 11 * Math.sin(x / 170) + 5 * Math.sin(x / 61 + 1);
+  const driftMid = (x) => 119 + 8 * Math.sin(x / 140 + 2) + 4 * Math.sin(x / 53);
+  const driftFront = (x) => 136 + 6 * Math.sin(x / 190 + 4) + 3 * Math.sin(x / 77 + 1);
+
+  const SCENE_TILE = 1200; // ельник повторяется с этим шагом
+  let sceneW = SCENE_TILE; // ширина опушки на экране: её меряет syncSceneSize
+
+  function driftPath(fn, width) {
+    let d = `M0 ${fn(0).toFixed(1)}`;
+    for (let x = 24; x < width + 24; x += 24) d += `L${x} ${fn(x).toFixed(1)}`;
+    return d + 'V160H0Z';
+  }
+
+  // Повторяет набор [x и высота] на всю ширину. Повторы немного сдвинуты и разной высоты: копий не видно
+  function tileScene(list, width) {
+    const out = [];
+    for (let tile = 0; tile * SCENE_TILE < width + 40; tile++) {
+      for (let i = 0; i < list.length; i++) {
+        const x = list[i][0] + tile * SCENE_TILE + (tile ? Math.round((sparkle(i + 7, tile) - 0.5) * 44) : 0);
+        if (x > width + 40) continue;
+        out.push([x, tile ? Math.round(list[i][1] * (0.86 + 0.28 * sparkle(i + 1, tile))) : list[i][1], list[i][2]]);
+      }
+    }
+    return out;
+  }
+
+  // Ель силуэтом: три яруса и короткий ствол
+  function firPath(x, base, h) {
+    let d = '';
+    for (let k = 0; k < 3; k++) {
+      const top = base - h + k * h * 0.24;
+      const bottom = Math.min(base - h * 0.1, top + h * 0.46);
+      const half = h * 0.31 * (0.52 + 0.24 * k);
+      d += `M${x} ${top.toFixed(1)}L${(x + half).toFixed(1)} ${bottom.toFixed(1)}H${(x - half).toFixed(1)}Z`;
+    }
+    return d + `M${x - 1.3} ${(base - h * 0.12).toFixed(1)}h2.6V${base.toFixed(1)}h-2.6Z`;
+  }
+
+  const FAR_FIRS = [
+    [38, 26], [62, 38], [88, 30], [118, 22], [318, 28], [344, 40], [372, 31], [548, 24], [574, 36], [602, 44],
+    [632, 29], [838, 32], [866, 42], [894, 27], [1052, 25], [1080, 39], [1110, 33], [1142, 23],
+  ];
+  const NEAR_FIRS = [[214, 58], [742, 64], [986, 52]];
+
+  const FIR_LIGHTS = [[-0.09, 0.66], [0.11, 0.5], [-0.15, 0.36], [0.17, 0.2], [0, 0.82]];
+  const BIG_FIR_LIGHTS = FIR_LIGHTS.concat([[0.06, 0.3], [-0.05, 0.56], [-0.21, 0.16], [0.09, 0.72]]);
+
+  // width — ширина опушки в px. Без него берётся последняя измеренная
+  function sceneSvg(width) {
+    const w = Math.max(320, Math.round(Number(width) || sceneW));
+    const farList = tileScene(FAR_FIRS, w);
+    const nearList = tileScene(NEAR_FIRS, w);
+    // На широком экране по краям стоят две большие ели: они попадают в свободные поля по бокам от колонки
+    if (w >= 1500) nearList.push([104, 96], [w - 148, 86]);
+    const far = farList.map(([x, h]) => firPath(x, driftBack(x) + 3, h)).join('');
+    const near = nearList.map(([x, h]) => firPath(x, driftMid(x) + 3, h)).join('');
+    // Огоньки на ближних елях: по краям ярусов
+    const lights = nearList.flatMap(([x, h], t) => {
+      const base = driftMid(x) + 3;
+      return (h > 80 ? BIG_FIR_LIGHTS : FIR_LIGHTS).map(([dx, up], i) =>
+        `<circle class="fx-l fx-c${(i + t) % 4}" cx="${(x + dx * h).toFixed(1)}" cy="${(base - up * h).toFixed(1)}" r="${h > 80 ? 2.3 : 1.9}"/>`);
+    }).join('');
+    const sparks = tileScene([[300, 46, 0.5], [704, 30, 0.62], [1012, 50, 0.45], [470, 62, 0.34]], w).map(([x, y, k], i) =>
+      `<g class="fx-crystal-shimmer" transform="translate(${x} ${y}) scale(${k})"><path class="${i % 2 ? 'fx-prism-core' : 'fx-prism'}" d="${STAR_CRYSTAL}"/></g>`
+    ).join('');
+    return `<svg class="fx-scene" viewBox="0 0 ${w} 150" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
+      ${sparks}
+      <path class="fx-wood far" d="${far}"/>
+      <path class="fx-ridge-back" d="${driftPath(driftBack, w)}"/>
+      <path class="fx-wood" d="${near}"/>
+      ${lights}
+      <path class="fx-ridge-mid" d="${driftPath(driftMid, w)}"/>
+      <path class="fx-ridge-front" d="${driftPath(driftFront, w)}"/>
     </svg>`;
+  }
+
+  // Опушка тянется на всю ширину правее меню: рисунок строится под её настоящую ширину
+  function syncSceneSize() {
+    const scene = byId('festive-scene');
+    const root = document.documentElement;
+    const mode = root && typeof root.getAttribute === 'function' ? root.getAttribute('data-festive') : null;
+    if (!scene || (mode !== 'on' && mode !== 'calm') || typeof scene.getBoundingClientRect !== 'function') return;
+    const rect = scene.getBoundingClientRect();
+    const width = rect && rect.width > 0 ? Math.round(rect.width) : 0;
+    if (!width || Math.abs(width - sceneW) < 12) return;
+    sceneW = width;
+    if (App.html) App.html(scene, sceneSvg());
   }
 
   // ── Ёлка сообщества с жемчужными игрушками (экран «Поддержать», перерисована в строгом взрослом стиле) ──
@@ -1121,6 +1479,15 @@
   App.festive.garlandSoundOn = garlandSoundOn;
   App.festive.toggleGarlandSound = toggleGarlandSound;
   App.festive.syncGarlandSoundBtn = syncGarlandSoundBtn;
+  App.festive.ringGarland = ringGarland;
+  App.festive.toggleTune = toggleTune;
+  App.festive.tunePlaying = () => !!gTune;
+  App.festive._showLevel = showLevel;
+  App.festive._beatSec = BEAT_SEC;
+  App.festive._patterns = PATTERNS.length * PATTERN_STEPS;
+  App.festive._tunes = TUNES;
+  App.festive._buildGarlandSvg = buildGarlandSvg;
+  App.festive._garlandGeometry = makeGarlandGeometry;
 
   let donatePulseTimer = null;
   let resizeTimer = null;
@@ -1146,7 +1513,8 @@
       return;
     }
     if (cap) App.text(cap, 'Свободное место на ёлке. После доната здесь появится игрушка с вашим именем.');
-    App.toast('Нажмите «Поддержать на DonationAlerts» — и ваша игрушка появится на ёлке', 'ok', 4200);
+    const cta = App.festive.season() ? 'Поддержать к Новому году' : 'Поддержать на DonationAlerts';
+    App.toast(`Нажмите «${cta}» — и ваша игрушка появится на ёлке`, 'ok', 4200);
     const btn = byId('support-donate');
     if (btn && btn.classList) {
       btn.classList.add('festive-pulse');
@@ -1161,68 +1529,108 @@
   function onPointerMove(e) {
     if (!festiveOn() || !e || typeof e.clientY !== 'number') return;
     if (App.festiveGL) App.festiveGL.setPointer(e.clientX / vpW, e.clientY / vpH);
-    if (e.clientY > 96) {
-      gMouse.inside = false;
+    if (!gInView || !gBulbs.length) {
+      gPointer.prevX = null;
+      return;
+    }
+    // Шары в боковых полях висят ниже лампочек: с ними полоса внимания глубже
+    const reach = gOrns.length ? gOrnReach : 0;
+    if (gRect) {
+      if (e.clientY < gRect.top - 10 || e.clientY > Math.max(gRect.bottom + 24, gRect.top + reach)) {
+        gPointer.prevX = null;
+        return;
+      }
+    } else if (e.clientY > Math.max(vpW <= 1023 ? 240 : 120, reach + 30)) {
+      gPointer.prevX = null;
       return;
     }
     const rect = gRect || updateGarlandRect();
-    if (rect) {
-      const lx = e.clientX - rect.left;
-      const ly = e.clientY - rect.top;
-      if (lx >= -20 && lx <= gW + 20 && ly >= -10 && ly <= gH + 24) {
-        if (!gMouse.inside) {
-          gMouse.prevX = lx;
-          gMouse.prevY = ly;
+    if (!rect) return;
+    const lx = e.clientX - rect.left;
+    const ly = e.clientY - rect.top;
+    if (lx < -20 || lx > gW + 20 || ly < -10 || ly > Math.max(gH + 24, reach)) {
+      gPointer.prevX = null;
+      return;
+    }
+    const dx = gPointer.prevX == null ? 2 : Math.max(-30, Math.min(30, lx - gPointer.prevX));
+    gPointer.prevX = lx;
+    let touched = false;
+    const now = Date.now();
+    if (ly <= gH + 24) {
+      for (let i = 0; i < gBulbs.length; i++) {
+        const b = gBulbs[i];
+        const s = gSprings[i];
+        if (!s) continue;
+        const dist = Math.hypot(b.x - lx, b.y + b.lead + 17 - ly);
+        if (dist < 45) {
+          const power = 1 - dist / 45;
+          s.velocity = Math.max(-65, Math.min(65, s.velocity - dx * 2 * power));
+          s.boost = Math.max(s.boost, power);
+          touched = true;
+          if (Math.abs(dx) > 6 && now - gPointer.lastChimeAt > 420) {
+            gPointer.lastChimeAt = now;
+            playChime(i, Math.min(0.7, Math.abs(dx) / 24), false);
+          }
         }
-        gMouse.x = lx;
-        gMouse.y = ly;
-        gMouse.inside = true;
-        gCalm = 0;
-        wakeGarland();
-      } else {
-        gMouse.inside = false;
       }
     }
+    // Курсор задел шар: шар уходит в ту же сторону. Положительный угол в CSS отводит шар влево
+    for (let k = 0; k < gOrns.length; k++) {
+      const o = gOrns[k];
+      const s = gOrnSprings[k];
+      if (!s) continue;
+      const rad = (s.angle * Math.PI) / 180;
+      const bx = o.x - Math.sin(rad) * (o.len + o.size / 2);
+      const by = o.y + Math.cos(rad) * (o.len + o.size / 2);
+      const near = o.size / 2 + 14;
+      const dist = Math.hypot(bx - lx, by - ly);
+      if (dist < near) {
+        const power = 1 - dist / near;
+        s.velocity = Math.max(-150, Math.min(150, s.velocity - (dx / o.len) * 400 * power));
+        s.live = true;
+        touched = true;
+        if (Math.abs(dx) > 6 && now - gPointer.lastChimeAt > 420) {
+          gPointer.lastChimeAt = now;
+          playChime(k, Math.min(0.7, Math.abs(dx) / 24), false);
+        }
+      }
+    }
+    if (touched) wakeGarland();
   }
 
   function onDocClick(e) {
     if (!festiveOn() || !e || typeof e.clientX !== 'number') return;
     const t = e.target;
     if (e.shiftKey) {
-      if (t && t.tagName && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+      if (t && typeof t.closest === 'function'
+          && t.closest('input, textarea, select, a, button, label, [contenteditable]')) return;
       throwSnowball(e.clientX, e.clientY);
       return;
     }
 
-    // Проверка попадания по одной из ламп верхней гирлянды
-    const isControl = t && typeof t.closest === 'function' && t.closest('button, a, input, select, textarea, label');
-    if (!isControl && gBulbs.length) {
-      const rect = gRect || updateGarlandRect();
-      if (rect) {
-        const lx = e.clientX - rect.left;
-        const ly = e.clientY - rect.top;
-        if (ly >= -10 && ly <= gH + 18 && lx >= 0 && lx <= gW) {
-          let hitIdx = -1;
-          let bestDist = 26;
-          for (let i = 0; i < gBulbs.length; i++) {
-            const p = gPoints[gBulbs[i].idx];
-            const d = Math.hypot(lx - p.x, ly - (p.y + 18));
-            if (d < bestDist) { bestDist = d; hitIdx = i; }
-          }
-          if (hitIdx >= 0) {
-            const b = gBulbs[hitIdx];
-            const p = gPoints[b.idx];
-            b.omega += (lx <= p.x ? 0.24 : -0.24);
-            b.glowBoost = 1.0;
-            p.x += (lx <= p.x ? 5 : -5);
-            gCalm = 0;
-            wakeGarland();
-            emitSparks(e.clientX, e.clientY, ['#f7dfa8', '#fff4d6', '#eab965'], 10);
-            playChime(hitIdx, 1.0, true);
-            return;
-          }
-        }
+    // Щелчок по шару в боковом поле: шар отлетает от курсора и звенит своей нотой
+    const ornEl = t && typeof t.closest === 'function' ? t.closest('[data-g-orn]') : null;
+    if (ornEl && typeof ornEl.getAttribute === 'function') {
+      const k = Number(ornEl.getAttribute('data-g-orn'));
+      const o = gOrns[k];
+      const s = gOrnSprings[k];
+      if (o && s) {
+        const rect = gRect || updateGarlandRect();
+        const cx = (rect ? rect.left : 0) + o.x - Math.sin((s.angle * Math.PI) / 180) * o.len;
+        s.velocity = Math.max(-170, Math.min(170, s.velocity + (e.clientX < cx ? -1 : 1) * (95 + Math.random() * 35)));
+        s.live = true;
+        playChime(k, 0.85, true);
+        const tone = ORN_PALETTE[o.tone];
+        emitSparks(e.clientX, e.clientY, [tone.c1, tone.c2, '#fff4d6'], 9);
+        wakeGarland();
       }
+      return;
+    }
+
+    // Щелчок по лампе или проводу: гирлянда играет мелодию (или останавливает её) и сыплет искры
+    if (t && typeof t.closest === 'function' && t.closest('.garland-bulb-hit, .garland-wire-hit')) {
+      toggleTune();
+      emitSparks(e.clientX, e.clientY, ['#f7dfa8', '#fff4d6', '#eab965'], 10);
     }
   }
 
@@ -1237,19 +1645,19 @@
     window.addEventListener('resize', onResize);
     // Скролл только сбрасывает кэш: размер меряем позже, когда курсор придёт к гирлянде
     window.addEventListener('scroll', () => { gRect = null; }, { passive: true });
-    window.addEventListener('blur', () => { gBlurred = true; gMouse.inside = false; stopGarlandRaf(); syncCanvas(); });
-    window.addEventListener('focus', () => { gBlurred = false; syncCanvas(); });
+    // Окно без фокуса остаётся на экране (второй монитор, окно рядом): украшения двигаются дальше.
+    // Останавливает их только скрытая вкладка — событие visibilitychange
+    window.addEventListener('blur', () => { gPointer.prevX = null; });
     window.addEventListener('hashchange', () => swayGarland(1.6));
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     // pointerout всплывает с каждого элемента: нас интересует только уход курсора из окна
-    window.addEventListener('pointerout', (e) => { if (!e.relatedTarget) gMouse.inside = false; }, { passive: true });
+    window.addEventListener('pointerout', (e) => { if (!e.relatedTarget) gPointer.prevX = null; }, { passive: true });
   }
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', syncCanvas);
     document.addEventListener('click', onDocClick);
     document.addEventListener('dblclick', onDblClick);
   }
-  if (motionQuery && typeof motionQuery.addEventListener === 'function') motionQuery.addEventListener('change', syncCanvas);
 
   // Превью-флаг ?snowball=1 для демонстрационного броска снежков сразу после открытия
   try {

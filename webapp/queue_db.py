@@ -18,7 +18,7 @@ from state import CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER
 from unlim_common import DEFERRED_MARKER, RELEASE_IN_PROGRESS_SQL, unlim_tx
 from utils import CATEGORY_LABELS, categorize, sqlite_tx, utc_ts
 from webapp import paths
-from webapp.db_predicates import connect_ro, connect_rw, deferred_sql
+from webapp.db_predicates import connect_ro, connect_rw, db_wal_sig, deferred_sql
 from webapp.listing import LISTING_KEY, parse_listing
 
 # Белый список для SQL-идентификаторов — защита от инъекций через f-string
@@ -90,21 +90,6 @@ _DB_STATS_CACHE: dict[tuple[str, str, str], tuple[tuple[Any, ...], float, dict]]
 _DB_STATS_RATE_TTL = 5.0
 
 
-def _db_wal_sig(db_file: Path) -> tuple[Any, ...] | None:
-    """Сигнатура файла БД и его WAL для инвалидации кеша db_stats."""
-    try:
-        st = db_file.stat()
-    except OSError:
-        return None
-    wal_path = Path(f"{db_file}-wal")
-    try:
-        wst = wal_path.stat()
-        wal_sig: tuple[Any, ...] = (wst.st_mtime_ns, wst.st_size)
-    except OSError:
-        wal_sig = (None, None)
-    return (str(db_file), st.st_ino, st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
-
-
 def _copy_stats(data: dict) -> dict:
     out = dict(data)
     out["recent"] = [dict(r) for r in data.get("recent", [])]
@@ -116,7 +101,7 @@ def db_stats(db_file: Path, table: str = "files",
     table = validate_sql_ident(table, ALLOWED_TABLES, "table")
     id_col = validate_sql_ident(id_col, ALLOWED_COLUMNS, "column")
     cache_key = (str(db_file), table, id_col)
-    sig = _db_wal_sig(db_file)
+    sig = db_wal_sig(db_file)
     if sig is None:
         with _DB_STATS_LOCK:
             _DB_STATS_CACHE.pop(cache_key, None)

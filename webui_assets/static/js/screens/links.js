@@ -25,7 +25,12 @@
     if (waiting) legend.push(`<span><i class="l-wait"></i>ждут Яндекса ${fmt.num(waiting)}</span>`);
     if (f.queue) legend.push(`<span><i class="l-pend"></i>в очереди ${fmt.num(f.queue)}</span>`);
     if (f.failed) legend.push(`<span><i class="l-fail"></i>не скачались ${fmt.num(f.failed)}</span>`);
-    return `<div class="bar"><span class="done" style="width:${pct(f.done)}"></span>` +
+    const barLabel = `Скачано ${fmt.num(f.done)} из ${fmt.num(f.total)}` +
+      (f.queue ? `, в очереди ${fmt.num(f.queue)}` : '') +
+      (waiting ? `, ждут Яндекса ${fmt.num(waiting)}` : '') +
+      (f.failed ? `, не скачались ${fmt.num(f.failed)}` : '');
+    return `<div class="bar" role="img" aria-label="${esc(barLabel)}"><span class="done" style="width:${pct(f.done)}"></span>` +
+      `<span class="work" style="width:${pct(f.queue || 0)}"></span>` +
       `<span class="wait" style="width:${pct(waiting)}"></span><span class="fail" style="width:${pct(f.failed)}"></span></div>` +
       `<div class="legend">${legend.join('')}</div>`;
   }
@@ -47,8 +52,30 @@
   }
 
   // ── Список файлов выбранной ссылки: скачанные и нескачанные + CSV/TXT ──
-  const lf = { linkId: null, linkName: '', status: 'not_downloaded', q: '', page: 1, limit: 100, data: null, at: 0, seq: 0 };
+  const lf = { linkId: null, linkName: '', status: 'not_downloaded', q: '', page: 1, limit: 100, data: null, snap: '', seq: 0 };
   let cancelSearch = () => {};
+
+  function syncOfflineLinks(offline) {
+    const toggleBtn = (b) => {
+      if (!b || (b.dataset && b.dataset.action === 'copy-path')) return;
+      if (offline) {
+        if (!b.disabled) {
+          b.disabled = true;
+          if (b.dataset) b.dataset.offDis = '1';
+        }
+      } else if (b.dataset && b.dataset.offDis === '1') {
+        delete b.dataset.offDis;
+        b.disabled = false;
+      }
+    };
+    toggleBtn(byId('links-add-btn'));
+    for (const boxId of ['links-actions', 'links-list', 'links-problem', 'links-where']) {
+      const box = byId(boxId);
+      if (box && typeof box.querySelectorAll === 'function') {
+        for (const b of box.querySelectorAll('button')) toggleBtn(b);
+      }
+    }
+  }
 
   function lfParams(extra = {}) {
     const p = new URLSearchParams();
@@ -80,7 +107,6 @@
 
   async function loadLinkFiles() {
     if (!lf.linkId) return;
-    lf.at = Date.now();
     const seq = ++lf.seq;
     syncLfExport();
     const res = await App.api.get(`/api/links/files?${lfParams()}`);
@@ -239,6 +265,9 @@
       });
       cancelSearch = bound.cancel;
     },
+    hide() {
+      cancelSearch();
+    },
     update(s) {
       const L = s.links || { items: [], state: 'idle' };
       const now = (s.rescue && s.rescue.now) || Date.now() / 1000;
@@ -251,26 +280,7 @@
       const offline = !!App.state.offline;
       const items = L.items || [];
       paintList(items);
-      const addBtn = byId('links-add-btn');
-      if (addBtn) {
-        if (offline) {
-          if (!addBtn.disabled) {
-            addBtn.disabled = true;
-            if (addBtn.dataset) addBtn.dataset.offDis = '1';
-          }
-        } else if (addBtn.dataset && addBtn.dataset.offDis === '1') {
-          delete addBtn.dataset.offDis;
-          addBtn.disabled = false;
-        }
-      }
-      if (offline) {
-        for (const boxId of ['links-actions', 'links-list']) {
-          const box = byId(boxId);
-          if (box && typeof box.querySelectorAll === 'function') {
-            for (const b of box.querySelectorAll('button')) b.disabled = true;
-          }
-        }
-      }
+      syncOfflineLinks(offline);
       const whisperEl = byId('links-whisper');
       if (whisperEl) {
         const allDone = items.length > 0 && !L.running && items.every((it) => it.state === 'done');
@@ -279,14 +289,22 @@
           : '');
       }
       if (lf.linkId) {
-        if (!items.some((it) => Number(it.id) === Number(lf.linkId))) {
+        const curItem = items.find((it) => Number(it.id) === Number(lf.linkId));
+        if (!curItem) {
           cancelSearch();
           lf.linkId = null;
           lf.data = null;
+          lf.snap = '';
           ++lf.seq;
           paintLinkFiles();
-        } else if (!offline && Date.now() - lf.at > 30000) {
-          loadLinkFiles();
+        } else {
+          const cf = curItem.files || {};
+          const snap = `${curItem.state}|${curItem.listed_at || ''}|${cf.done || 0}|${cf.total || 0}|${cf.failed || 0}|${cf.deferred || 0}|${cf.limited || 0}`;
+          if (!lf.snap) lf.snap = snap;
+          else if (snap !== lf.snap) {
+            lf.snap = snap;
+            if (!offline) loadLinkFiles();
+          }
         }
       }
       App.text(byId('links-folder'), L.folder || '');
@@ -340,6 +358,7 @@
     lf.q = '';
     lf.page = 1;
     lf.data = null;
+    lf.snap = '';
     const qEl = byId('links-files-q');
     if (qEl) qEl.value = '';
     paintLinkFiles();
@@ -352,6 +371,7 @@
     ++lf.seq;
     lf.linkId = null;
     lf.data = null;
+    lf.snap = '';
     paintLinkFiles();
   });
   App.action('links-files-filter', (btn) => {

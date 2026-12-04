@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import stat
 import threading
 from pathlib import Path
@@ -17,6 +18,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from webapp import control as control_mod
+from webapp import db_predicates
 from webapp import rescue as rescue_mod
 from webapp import tasks as tasks_mod
 from webapp.tasks import check_not_frozen
@@ -108,7 +110,15 @@ def _check_move_safe() -> None:
     if control_mod.clean_running():
         raise HTTPException(
             status_code=409,
-            detail="Сейчас идёт очистка дубликатов Безлимита: дождитесь её конца перед переносом",
+            detail="Сейчас идёт чистка Безлимита: дождитесь её конца перед переносом",
+        )
+    if any(
+        tasks_mod.tm.any_alive(p)
+        for p in (tasks_mod.SLOT_DISK, tasks_mod.UNLIM_SLOT_PREFIX, tasks_mod.SLOT_LINKS)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Сейчас выполняется скачивание или проверка: дождитесь их конца перед переносом",
         )
 
 
@@ -117,6 +127,8 @@ def people_moving() -> bool:
     if not PEOPLE_AVAILABLE:
         return False
     mgr = _mgr()
+    if mgr is None:
+        return False
     try:
         with mgr._lock:
             return bool(
@@ -512,7 +524,7 @@ def api_people_reset():
 
 @router.get("/persons")
 def api_people_list_persons(include_ignored: Annotated[bool, Query()] = True):
-    if not PEOPLE_AVAILABLE:
+    if not PEOPLE_AVAILABLE or not paths.DB_FILE.exists():
         return {"items": []}
     with SorterState(paths.DB_FILE) as state:
         persons = state.list_persons(include_ignored=include_ignored)
@@ -707,7 +719,7 @@ def api_people_reject_face(face_id: int, payload: RejectFacePayload | None = Non
 
 @router.get("/age-bridges")
 def api_people_age_bridges(top_k: Annotated[int, Query(ge=1, le=200)] = 25):
-    if not PEOPLE_AVAILABLE:
+    if not PEOPLE_AVAILABLE or not paths.DB_FILE.exists():
         return {"items": []}
     with SorterState(paths.DB_FILE) as state:
         candidates = find_age_bridge_candidates(state, top_k=top_k)
@@ -798,30 +810,52 @@ def api_people_studio_undo():
     return {"ok": True, "undone": undone}
 
 
+def _read_people_rel_path(sql: str, row_id: int) -> str | None:
+    """Читает относительный путь кеш-файла из БД людей в read-only режиме без лишней инициализации."""
+    if not paths.DB_FILE.exists():
+        return None
+    conn = None
+    try:
+        conn = db_predicates.connect_ro(paths.DB_FILE, timeout=5)
+        row = conn.execute(sql, (row_id,)).fetchone()
+        return str(row[0] or "") if row is not None else None
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="База сортировки по людям временно занята") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 @router.get("/faces/{face_id}/crop")
 def api_people_face_crop(face_id: int):
     _require_people()
-    with SorterState(paths.DB_FILE) as state:
-        face = state.get_face(face_id)
-    if face is None:
+    rel_path = _read_people_rel_path("SELECT crop_rel_path FROM faces WHERE id = ?", face_id)
+    if rel_path is None:
         raise HTTPException(status_code=404, detail="Кроп лица не найден")
-    resolved = _safe_cache_file(paths.CROPS_DIR, str(face.get("crop_rel_path") or ""))
+    resolved = _safe_cache_file(paths.CROPS_DIR, rel_path)
     if resolved is None:
         raise HTTPException(status_code=404, detail="Файл кропа недоступен")
-    return FileResponse(os.fspath(resolved), media_type="image/jpeg")
+    return FileResponse(
+        to_long_path(os.fspath(resolved)),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, no-cache"},
+    )
 
 
 @router.get("/media/{media_id}/thumb")
 def api_people_media_thumb(media_id: int):
     _require_people()
-    with SorterState(paths.DB_FILE) as state:
-        media = state.get_media(media_id)
-    if media is None:
+    rel_path = _read_people_rel_path("SELECT thumb_rel_path FROM media_files WHERE id = ?", media_id)
+    if rel_path is None:
         raise HTTPException(status_code=404, detail="Превью медиафайла не найдено")
-    resolved = _safe_cache_file(paths.THUMBS_DIR, str(media.get("thumb_rel_path") or ""))
+    resolved = _safe_cache_file(paths.THUMBS_DIR, rel_path)
     if resolved is None:
         raise HTTPException(status_code=404, detail="Файл превью недоступен")
-    return FileResponse(os.fspath(resolved), media_type="image/jpeg")
+    return FileResponse(
+        to_long_path(os.fspath(resolved)),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, no-cache"},
+    )
 
 
 @router.post("/plan/preview")
@@ -859,7 +893,7 @@ def api_people_sort_start(payload: SortStartPayload | None = None):
 
 @router.get("/runs")
 def api_people_list_runs():
-    if not PEOPLE_AVAILABLE:
+    if not PEOPLE_AVAILABLE or not paths.DB_FILE.exists():
         return {"items": []}
     with SorterState(paths.DB_FILE) as state:
         _mgr().reconcile_stale_runs(state)
@@ -891,6 +925,7 @@ def api_people_rollback_run(run_id: int):
     _require_people()
     with _studio_lock:
         check_not_frozen()
+        _check_move_safe()
         try:
             _mgr().start_rollback(run_id)
         except LookupError as exc:

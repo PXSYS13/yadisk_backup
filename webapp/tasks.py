@@ -98,6 +98,7 @@ class Task:
         self.was_stopped = False
         self._log_lock = threading.Lock()
         self.log: deque[str] = deque(maxlen=300)
+        self.line_seq: int = 0
         self.last_summary: str | None = None
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
@@ -127,6 +128,7 @@ class Task:
                         line = f"{ts}  {line}"
                     with self._log_lock:
                         self.log.append(line)
+                        self.line_seq += 1
                         if raw_body.startswith("organize_summary | "):
                             self.last_summary = line
                     self.last_line_at = time.time()
@@ -208,13 +210,14 @@ class Task:
             return list(itertools.islice(self.log, start, None))
 
     def snapshot(self) -> dict:
+        rc = self.proc.poll()
         with self._log_lock:
             last_summary = self.last_summary
         return {
-            "running": self.alive(),
+            "running": rc is None,
             "started_at": self.started_at,
             "elapsed": time.time() - self.started_at,
-            "exit_code": self.proc.poll(),
+            "exit_code": rc,
             "was_stopped": self.was_stopped,
             "kind": self.kind,
             "finished_at": self.finished_at,

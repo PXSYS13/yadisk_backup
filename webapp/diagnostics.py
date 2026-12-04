@@ -206,6 +206,7 @@ def _diag_cache_key(now: float) -> tuple[Any, ...] | None:
                 slot,
                 getattr(t, "started_at", None),
                 getattr(t, "last_line_at", None),
+                getattr(t, "line_seq", None),
                 finished_at,
             ))
     items.sort(key=lambda x: str(x[0]))

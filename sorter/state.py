@@ -532,6 +532,10 @@ class SorterState:
                 if old_ids:
                     placeholders = ",".join("?" for _ in old_ids)
                     conn.execute(
+                        f"UPDATE persons SET cover_face_id = NULL WHERE cover_face_id IN ({placeholders})",
+                        old_ids,
+                    )
+                    conn.execute(
                         f"DELETE FROM face_constraints WHERE entity_type = 'face' "
                         f"AND (entity_a IN ({placeholders}) OR entity_b IN ({placeholders}))",
                         old_ids + old_ids,
@@ -606,6 +610,7 @@ class SorterState:
         person_id: int | None = None,
         include_rejected: bool = False,
         min_quality: float | None = None,
+        include_embeddings: bool = True,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -620,7 +625,13 @@ class SorterState:
         if min_quality is not None:
             clauses.append("quality_score >= ?")
             params.append(float(min_quality))
-        sql = "SELECT * FROM faces"
+        cols = (
+            "*"
+            if include_embeddings
+            else "id, media_id, frame_ms, det_score, quality_score, est_age, est_gender, "
+                 "crop_rel_path, cluster_id, person_id, assign_confidence, assign_source, is_rejected, created_at"
+        )
+        sql = f"SELECT {cols} FROM faces"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY id ASC"
@@ -670,13 +681,20 @@ class SorterState:
                 )
 
     def set_face_rejected(self, face_id: int, rejected: bool = True) -> None:
+        fid = int(face_id)
+        rej = int(bool(rejected))
         with self._lock:
             conn = self._get_conn()
             with sqlite_tx(conn):
+                if rej:
+                    conn.execute(
+                        "UPDATE persons SET cover_face_id = NULL WHERE cover_face_id = ?",
+                        (fid,),
+                    )
                 conn.execute(
                     "UPDATE faces SET is_rejected = ?, person_id = CASE WHEN ? = 1 THEN NULL ELSE person_id END "
                     "WHERE id = ?",
-                    (int(bool(rejected)), int(bool(rejected)), int(face_id)),
+                    (rej, rej, fid),
                 )
 
     # --- Persons ---
@@ -949,25 +967,26 @@ class SorterState:
             conn = self._get_conn()
             with sqlite_tx(conn):
                 conn.execute("DELETE FROM person_prototypes WHERE person_id = ?", (pid,))
-                for proto in prototypes:
-                    cent = proto["centroid"]
-                    blob = (
-                        cent
-                        if isinstance(cent, (bytes, bytearray))
-                        else encode_embedding(cent)
-                    )
-                    conn.execute(
+                if prototypes:
+                    conn.executemany(
                         "INSERT INTO person_prototypes("
                         "person_id, year_bucket, face_count, mean_est_age, centroid, updated_at"
                         ") VALUES(?, ?, ?, ?, ?, ?)",
-                        (
-                            pid,
-                            int(proto["year_bucket"]),
-                            int(proto["face_count"]),
-                            proto.get("mean_est_age"),
-                            blob,
-                            now,
-                        ),
+                        [
+                            (
+                                pid,
+                                int(proto["year_bucket"]),
+                                int(proto["face_count"]),
+                                proto.get("mean_est_age"),
+                                (
+                                    proto["centroid"]
+                                    if isinstance(proto["centroid"], (bytes, bytearray))
+                                    else encode_embedding(proto["centroid"])
+                                ),
+                                now,
+                            )
+                            for proto in prototypes
+                        ],
                     )
 
     def list_prototypes(self, person_id: int | None = None) -> list[dict[str, Any]]:

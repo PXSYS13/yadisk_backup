@@ -41,6 +41,7 @@ router = APIRouter()
 _token_cache_lock = threading.Lock()
 _token_check_cache: dict = {"token": None, "at": 0.0, "data": None}
 _token_cache_gen: int = 0
+_token_inflight: dict[str, threading.Event] = {}
 _TOKEN_TTL = 30  # секунд
 _token_refreshing: bool = False
 _cookies_cache_lock = threading.Lock()
@@ -138,19 +139,37 @@ def _probe_token(token: str) -> dict:
 def check_token(token: str) -> dict:
     if not token or token.startswith("AQAAA_paste"):
         return {"ok": False, "msg": "Токен не задан"}
-    # Кэш — не дёргать Яндекс каждые 1.5 сек!
-    now = time.time()
-    with _token_cache_lock:
-        if (_token_check_cache["token"] == token
-                and now - _token_check_cache["at"] < _TOKEN_TTL
-                and _token_check_cache["data"] is not None):
-            return _token_check_cache["data"]
-        gen = _token_cache_gen
-    data = _probe_token(token)
-    with _token_cache_lock:
-        if _token_cache_gen == gen:
-            _token_check_cache.update({"token": token, "at": time.time(), "data": data})
-    return data
+    # Кэш + single-flight — не дёргать Яндекс параллельно и каждые 1.5 сек!
+    while True:
+        now = time.time()
+        wait_evt: threading.Event | None = None
+        own_evt: threading.Event | None = None
+        with _token_cache_lock:
+            if (_token_check_cache["token"] == token
+                    and now - _token_check_cache["at"] < _TOKEN_TTL
+                    and _token_check_cache["data"] is not None):
+                return _token_check_cache["data"]
+            wait_evt = _token_inflight.get(token)
+            if wait_evt is None:
+                own_evt = threading.Event()
+                _token_inflight[token] = own_evt
+            gen = _token_cache_gen
+        if wait_evt is not None:
+            if not wait_evt.wait(timeout=35.0):
+                return _probe_token(token)
+            continue
+        try:
+            data = _probe_token(token)
+            with _token_cache_lock:
+                if _token_cache_gen == gen:
+                    _token_check_cache.update({"token": token, "at": time.time(), "data": data})
+            return data
+        finally:
+            with _token_cache_lock:
+                if _token_inflight.get(token) is own_evt:
+                    _token_inflight.pop(token, None)
+            if own_evt is not None:
+                own_evt.set()
 
 
 _default_check_token = check_token
@@ -372,7 +391,9 @@ def preflight_sources(do_disk: bool, do_unlim: bool) -> dict:
     tok = check_token(config.get_config()["token"]) if do_disk else {}
     token_ok = token_usable(tok)
     cookies_ok = bool(check_cookies().get("ok")) if do_unlim else False
-    return plan_sources(do_disk, do_unlim, token_ok, cookies_ok)
+    plan = plan_sources(do_disk, do_unlim, token_ok, cookies_ok)
+    plan["token"] = tok
+    return plan
 
 
 # ── Адреса: ключ к Диску и данные входа для Безлимита ──────────────────────

@@ -10,7 +10,9 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
 import time
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -20,7 +22,7 @@ from public_download import connect_db as links_connect
 from unlim_common import DEFERRED_MARKER
 from utils import EXIT_DISK_FULL, LINKS_DIRNAME, files_text, hhmm, sqlite_tx
 from webapp import config, paths
-from webapp.db_predicates import connect_ro, deferred_sql, limited_sql
+from webapp.db_predicates import connect_ro, db_wal_sig, deferred_sql, limited_sql
 from webapp.tasks import SLOT_LINKS, organize_moving, tm
 
 log = logging.getLogger("webui")
@@ -33,10 +35,20 @@ LINK_ERROR_TEXT = {
 }
 
 
+_LINKS_ROWS_LOCK = threading.Lock()
+_LINKS_ROWS_CACHE: dict[str, Any] = {"sig": None, "rows": None, "meta": None}
+
+
 def links_rows() -> tuple[list[dict], dict]:
     """Ссылки со счётчиками файлов и служебные отметки — одним чтением, только на чтение."""
-    if not paths.LINKS_DB_FILE.exists():
+    sig = db_wal_sig(paths.LINKS_DB_FILE)
+    if sig is None:
+        with _LINKS_ROWS_LOCK:
+            _LINKS_ROWS_CACHE.update(sig=None, rows=None, meta=None)
         return [], {}
+    with _LINKS_ROWS_LOCK:
+        if _LINKS_ROWS_CACHE["sig"] == sig and _LINKS_ROWS_CACHE["rows"] is not None:
+            return [dict(r) for r in _LINKS_ROWS_CACHE["rows"]], dict(_LINKS_ROWS_CACHE["meta"] or {})
     c = None
     try:
         c = connect_ro(paths.LINKS_DB_FILE, timeout=5)
@@ -58,12 +70,16 @@ def links_rows() -> tuple[list[dict], dict]:
             (DEFERRED_MARKER,),
         )]
         meta = {k: v for k, v in c.execute("SELECT key, value FROM links_meta")}
-        return rows, meta
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return [], {}
     finally:
         if c is not None:
             c.close()
+    with _LINKS_ROWS_LOCK:
+        _LINKS_ROWS_CACHE["sig"] = sig
+        _LINKS_ROWS_CACHE["rows"] = [dict(r) for r in rows]
+        _LINKS_ROWS_CACHE["meta"] = dict(meta)
+    return rows, meta
 
 
 def _num(value) -> float | None:

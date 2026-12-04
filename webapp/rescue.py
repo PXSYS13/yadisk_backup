@@ -521,12 +521,14 @@ class Rescue:
 
     def _log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
-        self.log.append(f"{ts}  {msg}")
+        with self._lock:
+            self.log.append(f"{ts}  {msg}")
         log.info("rescue: %s", msg)
 
     def _event(self, source: str | None, kind: str, text: str) -> None:
         """Событие для ленты на Главной. kind: run | ok | wait | warn | err | info."""
-        self.events.append({"at": time.time(), "source": source, "kind": kind, "text": text})
+        with self._lock:
+            self.events.append({"at": time.time(), "source": source, "kind": kind, "text": text})
 
     def _stopped(self) -> bool:
         return self._stop_evt.is_set()
@@ -1070,17 +1072,25 @@ class Rescue:
 
     def _halt_for_disk(self) -> None:
         """Нет места или папка недоступна — обе ветки ждут человека: файлы всё равно не лягут."""
-        free = (free_space(config.get_config()["download_dir"]) or {}).get("free")
+        free = (free_space(config.get_config()["download_dir"], fresh=True) or {}).get("free")
         reason = ("На диске закончилось место" if free is not None and free < LOW_FREE_BYTES
                   else "Не получается записать файлы в папку")
+        with self._launch_lock:
+            self._stop_evt.set()
         with self._lock:
             for x in self.branches.values():
                 if x.state != "off":
-                    self._set_branch(x, state="needs_action", action="free_space", reason=reason, activity="")
+                    self._set_branch(
+                        x,
+                        state="needs_action",
+                        action="free_space",
+                        reason=reason,
+                        activity="",
+                        next_retry_at=None,
+                        wait_kind=None,
+                    )
         self._log(f"💾 {reason} — останавливаю скачивание. Освободите место или выберите другую папку")
         self._event(None, "err", f"{reason} — скачивание на паузе")
-        with self._launch_lock:
-            self._stop_evt.set()
         for x in self.branches.values():
             x.wake.set()
         stop_and_wait(tm.stop_matching(SLOT_DISK) + tm.stop_matching(UNLIM_SLOT_PREFIX))

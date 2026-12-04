@@ -8,10 +8,10 @@
 ни в журналы — там только «#id «имя»».
 
 CLI:
-    uv run public_download.py --add https://disk.yandex.ru/d/XXXX   # добавить ссылку
-    uv run public_download.py            # собрать списки и скачать один раунд
-    uv run public_download.py --wait     # повторять отложенное, пока не скачается всё
-    uv run public_download.py --status   # что в списке
+    uv run core/public_download.py --add https://disk.yandex.ru/d/XXXX   # добавить ссылку
+    uv run core/public_download.py            # собрать списки и скачать один раунд
+    uv run core/public_download.py --wait     # повторять отложенное, пока не скачается всё
+    uv run core/public_download.py --status   # что в списке
 """
 
 from __future__ import annotations
@@ -1284,7 +1284,7 @@ def run(conn: sqlite3.Connection, download_dir: str, workers: int, wait_mode: bo
                 print(f"storage_down | Отложено {files_text(rnd.counters['deferred'])}: их серверы хранения Яндекса "
                       f"сейчас не отвечают. Файлы не потеряны — их скачает следующая попытка.", flush=True)
                 if not wait_mode and not under_webui():
-                    print("  Повторить их: python public_download.py --wait — программа будет пробовать их сама "
+                    print("  Повторить их: uv run core/public_download.py --wait — программа будет пробовать их сама "
                           "каждые 30 минут.", flush=True)
             if not wait_mode or code not in (EXIT_OUTAGE, EXIT_DEFERRED):
                 meta_set(conn, "state", None)
@@ -1302,9 +1302,10 @@ def run(conn: sqlite3.Connection, download_dir: str, workers: int, wait_mode: bo
             print(f"Жду Яндекса: {files_text(waiting)}. Следующая попытка в {hhmm(next_at)}", flush=True)
             # Не даём компьютеру уснуть ради серверов, которые могут ожить, но не ради лимита до полуночи
             with keep_awake() if waiting > limited else nullcontext():
-                if wait_until(conn, next_at):
-                    dead.clear()
-                    print("Пробую снова — по вашей просьбе", flush=True)
+                woke = wait_until(conn, next_at)
+            dead.clear()
+            if woke:
+                print("Пробую снова — по вашей просьбе", flush=True)
     finally:
         try:
             meta_set(conn, "state", None)

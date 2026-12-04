@@ -100,11 +100,18 @@
       } else {
         lines.push(cur);
         cur = w;
-        if (maxLines && lines.length >= maxLines - 1) break;
       }
     }
     if (cur) lines.push(cur);
-    const shown = maxLines ? lines.slice(0, maxLines) : lines;
+    let shown = lines;
+    if (maxLines && lines.length > maxLines) {
+      shown = lines.slice(0, maxLines);
+      let tail = shown[maxLines - 1];
+      while (tail.length > 1 && ctx.measureText(`${tail}…`).width > maxW) {
+        tail = tail.slice(0, -1).trimEnd();
+      }
+      shown[maxLines - 1] = `${tail}…`;
+    }
     shown.forEach((line, i) => ctx.fillText(line, x, y + i * lineH));
     return y + shown.length * lineH;
   }

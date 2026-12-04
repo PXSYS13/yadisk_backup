@@ -277,7 +277,7 @@ def safe_extract_zip(
             if not target.is_relative_to(dest_root):
                 raise ValueError(f"Выход файла за пределы каталога распаковки: {info.filename!r}")
 
-            target.parent.mkdir(parents=True, exist_ok=True)
+            os.makedirs(to_long_path(os.fspath(target.parent)), exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(
                 dir=to_long_path(os.fspath(target.parent)),
                 prefix=".extract.",
@@ -307,7 +307,7 @@ def safe_extract_zip(
                                 f"({_MAX_ZIP_TOTAL_BYTES} байт)"
                             )
                         dst.write(chunk)
-                os.replace(to_long_path(str(tmp_target)), to_long_path(str(target)))
+                replace_with_retry(str(tmp_target), str(target))
             except BaseException:
                 if fd >= 0:
                     try:

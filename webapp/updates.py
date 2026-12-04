@@ -148,7 +148,7 @@ def snapshot(now: float | None = None) -> dict | None:
             _thread.start()
         except RuntimeError:  # поток не запустился — спросим в следующий раз
             with _lock:
-                _state["busy"] = False
+                _state.update(asked_at=asked, busy=False)
     return update_info(latest)
 
 

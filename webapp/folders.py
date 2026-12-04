@@ -17,7 +17,7 @@ from state import SELECTION_MARKERS
 from unlim_common import DEFERRED_MARKER
 from utils import remote_parts, to_disk_path, to_long_path
 from webapp import config, paths
-from webapp.db_predicates import connect_ro, deferred_sql
+from webapp.db_predicates import connect_ro, db_wal_sig, deferred_sql
 from webapp.demo import demo_on as _demo_on
 
 log = logging.getLogger("webui")
@@ -68,21 +68,6 @@ def _progress_counts(r: sqlite3.Row) -> dict:
             "complete": files > 0 and done >= files}
 
 
-def _db_wal_sig(db_file: Path) -> tuple | None:
-    """Полная сигнатура БД и WAL для мгновенной инвалидации кеша folder_progress."""
-    try:
-        st = db_file.stat()
-    except OSError:
-        return None
-    wal_path = Path(f"{db_file}-wal")
-    try:
-        wst = wal_path.stat()
-        wal_sig = (wst.st_mtime_ns, wst.st_size)
-    except OSError:
-        wal_sig = (None, None)
-    return (str(db_file), st.st_ino, st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
-
-
 _folder_progress_cache: dict[tuple[tuple, str], list[dict]] = {}
 _FOLDER_PROGRESS_CACHE_MAX = 64
 
@@ -99,7 +84,7 @@ def folder_progress(db_file: Path, parent: str = "disk:/", download_dir: str = "
     path, prefix = folder_split(parent)
     out: dict = {"ok": True, "path": path, "folders": [], "here": None,
                  "complete": 0, "total": 0, "more": 0, "empty": True}
-    wal_sig = _db_wal_sig(db_file)
+    wal_sig = db_wal_sig(db_file)
     if wal_sig is None:
         return out
     cache_key = (wal_sig, prefix)
@@ -189,8 +174,10 @@ def disk_folders_summary(db_file: Path, force: bool = False) -> dict | None:
     if hit and not force and now - hit[0] < FOLDERS_SUMMARY_SEC:
         return hit[1]
     res = folder_progress(db_file, limit=None, use_cache=not force)
+    if not res.get("ok"):
+        return hit[1] if hit else None
     data = None
-    if res.get("ok") and not res.get("empty"):
+    if not res.get("empty"):
         names = [f["name"] for f in res["folders"] if f["complete"]]
         data = {"total": res["total"], "complete": len(names), "names": names}
     with _folders_summary_lock:

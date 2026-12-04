@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 import fs_helpers
-from utils import local_error_kind, scrub_urls
+from utils import local_error_kind, scrub_urls, to_long_path
 
 # Живой сервер хранения отвечает меньше чем за секунду, молчащий — не отвечает никогда
 STORAGE_TIMEOUT_SEC = 10
@@ -191,7 +191,7 @@ def fetch_to_file(
             total = expected_size or content_len
             # MD5 — контрольная сумма, которую отдаёт Яндекс: ловит битые файлы, а не подмену
             md5 = hashlib.md5(usedforsecurity=False) if is_md5(expected_md5) else None
-            with open(tmp_path, "wb") as f:
+            with open(to_long_path(tmp_path), "wb") as f:
                 for chunk in r.iter_content(1024 * 1024):
                     if not chunk:
                         continue
@@ -273,7 +273,7 @@ def fetch_preview(session, url: str, dst: str, headers: dict[str, str] | None = 
     """
     tmp = dst + ".part"
     try:
-        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        os.makedirs(to_long_path(os.path.dirname(dst) or "."), exist_ok=True)
         _written, _host, failure = fetch_to_file(session, url, tmp, expected_size=None, reject_pages=True,
                                                  headers=headers)
         if failure is None:
@@ -283,6 +283,6 @@ def fetch_preview(session, url: str, dst: str, headers: dict[str, str] | None = 
         return FetchFailure(local_error_kind(e), f"ошибка записи превью: {e}")
     finally:
         try:
-            os.remove(tmp)
+            os.remove(to_long_path(tmp))
         except OSError:
             pass

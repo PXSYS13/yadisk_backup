@@ -49,18 +49,26 @@
   }
 
   function paintWhat(s) {
-    if (formDirty) return;
     const st = s.settings || {};
     const labels = st.category_labels || {};
-    const running = !!(s.pipeline && s.pipeline.running);
+    const locked = !!(s.pipeline && s.pipeline.running) || !!App.state.offline;
+    if (formDirty) {
+      for (const boxId of ['set-sources', 'set-types']) {
+        const boxEl = byId(boxId);
+        if (boxEl && typeof boxEl.querySelectorAll === 'function') {
+          for (const inp of boxEl.querySelectorAll('input[type=checkbox]')) inp.disabled = locked;
+        }
+      }
+      return;
+    }
     const sources = st.sources || ['disk', 'unlim'];
     const cats = st.categories;  // null — всё
     const allChecked = !cats;
     const srcBox = (k, ic, title) => `<label class="check src"><input type="checkbox" data-field="src-${k}" ${
-      sources.includes(k) ? 'checked' : ''} ${running ? 'disabled' : ''}><span class="icon-box">${App.icon(ic)}</span>
+      sources.includes(k) ? 'checked' : ''} ${locked ? 'disabled' : ''}><span class="icon-box">${App.icon(ic)}</span>
       <span><b>${title}</b><span class="tiny">${esc(sourceSummary(k))}</span></span></label>`;
     const catBox = (k) => `<label class="check"><input type="checkbox" data-field="cat" value="${esc(k)}" ${
-      allChecked || cats.includes(k) ? 'checked' : ''} ${running ? 'disabled' : ''}><span><b>${esc(labels[k] || k)}</b>
+      allChecked || cats.includes(k) ? 'checked' : ''} ${locked ? 'disabled' : ''}><span><b>${esc(labels[k] || k)}</b>
       <span class="tiny">${esc(countFor(k))}</span></span></label>`;
     App.html(byId('set-sources'), `<div class="checks two">${srcBox('disk', 'hdd', 'Обычный Диск')}${
       srcBox('unlim', 'phone', 'Безлимит (фото с телефона)')}</div>`);
@@ -279,19 +287,69 @@
   const SECTIONS = [['set-sec-access', 'Доступ'], ['set-sec-what', 'Что скачивать'],
     ['set-sec-extra', 'Дополнительно'], ['set-sec-danger', 'Если что-то не так']];
   let observer = null;
+  let visibleSections = new Set();
+  let jumpLockUntil = 0;
+  let jumpHiEl = null;
+  let jumpHiTimer = null;
+  let scrollWatching = false;
+  let activeSectionId = '';
+
+  function setActiveSection(id) {
+    if (!id || activeSectionId === id) return;
+    activeSectionId = id;
+    for (const btn of document.querySelectorAll('#set-nav button')) {
+      btn.classList.toggle('active', btn.dataset.target === id);
+    }
+  }
+
+  function clearJumpHi() {
+    clearTimeout(jumpHiTimer);
+    jumpHiTimer = null;
+    if (jumpHiEl && jumpHiEl.classList) jumpHiEl.classList.remove('jump-hi');
+    jumpHiEl = null;
+  }
+
+  function syncActiveSection() {
+    if (Date.now() < jumpLockUntil) return;
+    const docEl = document.documentElement;
+    const docH = (docEl && docEl.scrollHeight) || 0;
+    const winH = window.innerHeight || 0;
+    const scrollY = window.scrollY || 0;
+    if (scrollY > 0 && docH > 0 && winH + scrollY >= docH - 8) {
+      setActiveSection(SECTIONS[SECTIONS.length - 1][0]);
+      return;
+    }
+    for (const [id] of SECTIONS) {
+      if (visibleSections.has(id)) {
+        setActiveSection(id);
+        return;
+      }
+    }
+  }
+
+  function onScroll() {
+    if (typeof window !== 'undefined' && window.innerWidth && window.innerWidth < 1280) return;
+    syncActiveSection();
+  }
 
   // Подсветка раздела в оглавлении слева — того, что сейчас на экране
   function watchSections() {
     if (observer || typeof IntersectionObserver === 'undefined' || App.state.route !== 'settings') return;
+    visibleSections.clear();
     observer = new IntersectionObserver((entries) => {
       for (const e of entries) {
-        if (!e.isIntersecting) continue;
-        for (const btn of document.querySelectorAll('#set-nav button')) btn.classList.toggle('active', btn.dataset.target === e.target.id);
+        if (e.isIntersecting) visibleSections.add(e.target.id);
+        else visibleSections.delete(e.target.id);
       }
+      syncActiveSection();
     }, { rootMargin: '-15% 0px -70% 0px' });
     for (const [id] of SECTIONS) {
       const sec = byId(id);
       if (sec) observer.observe(sec);
+    }
+    if (!scrollWatching && typeof window.addEventListener === 'function') {
+      window.addEventListener('scroll', onScroll, { passive: true });
+      scrollWatching = true;
     }
   }
 
@@ -302,9 +360,17 @@
     revealAccessTimer = null;
     clearTimeout(revealFoldersTimer);
     revealFoldersTimer = null;
+    clearJumpHi();
+    visibleSections.clear();
+    jumpLockUntil = 0;
+    activeSectionId = '';
     if (observer) {
       observer.disconnect();
       observer = null;
+    }
+    if (scrollWatching && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('scroll', onScroll);
+      scrollWatching = false;
     }
   }
 
@@ -424,23 +490,41 @@
       const st = s.settings || {};
       syncFolders(st);
       const running = !!(s.pipeline && s.pipeline.running);
+      const locked = running || !!App.state.offline;
       const box = byId('set-folders');
       const fieldset = box.querySelector('[data-field="folders-set"]');
-      if (fieldset.disabled !== running) fieldset.disabled = running;
+      if (fieldset.disabled !== locked) fieldset.disabled = locked;
       const diskOn = (st.sources || ['disk', 'unlim']).includes('disk');
       box.classList.toggle('off', !diskOn);
       App.text(box.querySelector('[data-field="folders-off"]'),
         diskOn ? '' : 'Обычный Диск выключен в «Источниках» — его папки сейчас не скачиваются.');
-      byId('set-save').disabled = running;
-      byId('set-all').disabled = running;
+      byId('set-save').disabled = locked;
+      byId('set-all').disabled = locked;
       App.text(byId('set-what-note'), running ? 'Изменить можно после остановки скачивания.' : '');
       byId('set-what-note').classList.toggle('hidden', !running);
     },
   };
 
   App.action('settings-jump', (btn) => {
-    const target = byId(btn.dataset.target);
-    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const id = btn && btn.dataset ? btn.dataset.target : '';
+    const target = id ? byId(id) : null;
+    if (!target) return;
+    setActiveSection(id);
+    jumpLockUntil = Date.now() + 700;
+    const isLast = id === SECTIONS[SECTIONS.length - 1][0];
+    if (isLast && typeof window.scrollTo === 'function' && document.documentElement) {
+      const maxTop = Math.max(0, (document.documentElement.scrollHeight || 0) - (window.innerHeight || 0));
+      window.scrollTo({ top: maxTop, behavior: 'smooth' });
+    } else if (typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    clearJumpHi();
+    const card = typeof target.querySelector === 'function' ? target.querySelector('.card') : null;
+    if (card && card.classList) {
+      card.classList.add('jump-hi');
+      jumpHiEl = card;
+      jumpHiTimer = setTimeout(clearJumpHi, 900);
+    }
   });
 
   App.action('settings-reset', () => {
@@ -477,6 +561,11 @@
       discardChecks();
       picker.dirty = false;
       picker.synced = false;  // сервер мог сжать выбор — перечитаем его
+      if (res.data && res.data.settings && App.state.status) {
+        App.state.status.settings = res.data.settings;
+        paintWhat(App.state.status);
+        syncFolders(res.data.settings);
+      }
       paintSavebar();
       return { ok: true, data: { msg: 'Сохранено' } };
     }

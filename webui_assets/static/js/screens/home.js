@@ -21,10 +21,11 @@
     return r.state === 'running' && act.length > 0 && act.every((x) => x.state === 'checking' || x.state === 'listing');
   }
 
-  function summaryAction() {
+  function summaryAction(big = false) {
     if (!App.festive || !App.festive.season || !App.festive.season()) return '';
     if (App.festive.mode && App.festive.mode() === 'plain') return '';
-    return `<button type="button" class="btn-festive-gold" data-action="year-summary-open">${icon('award')}Итоги года</button>`;
+    const yr = App.festive.summaryYear ? App.festive.summaryYear() : new Date().getFullYear();
+    return `<button type="button" class="btn-festive-gold${big ? ' big' : ''}" data-action="year-summary-open">${icon('award')}Итоги ${yr} года</button>`;
   }
 
   function heroActions(r, s) {
@@ -32,25 +33,25 @@
     // Настройка нужна и после прошлого запуска (ключ и доступ удалили) — тогда состояние
     // «готово» или «нужно действие», и без этой кнопки карточка оставалась без кнопок
     if (isSetup(r)) return `<button type="button" class="primary big" data-action="go-setup">Начать настройку${icon('arrow')}</button>`;
-    const ys = summaryAction();
     switch (r.state) {
       case 'idle':
-        return `<button type="button" class="primary big" data-action="rescue-start">${icon('download')}Сохранить мои файлы</button>${ys}`;
+        return `<button type="button" class="primary big" data-action="rescue-start">${icon('download')}Сохранить мои файлы</button>${summaryAction(false)}`;
       case 'running':
-        return `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>${ys}`;
+        return `<button type="button" class="big" data-action="rescue-stop">${icon('stop')}Остановить</button>` +
+          `<button type="button" class="ghost big" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>${summaryAction(false)}`;
       case 'waiting':
         return `<button type="button" class="primary big" data-action="retry-now">${icon('refresh')}Попробовать сейчас</button>` +
-          `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>${ys}`;
+          `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>${summaryAction(false)}`;
       case 'needs_action':
         return r.running ? `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>` : App.actionButtons(r.action, s, true);
       case 'done':
         return `<button type="button" class="primary big" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>` +
           (failed ? `<button type="button" data-action="retry-failed" data-source="all">${icon('refresh')}Повторить для ${fmt.filesOf(failed)}</button>` : '') +
-          `<button type="button" data-action="relist" data-source="all">${icon('download')}Проверить новые файлы</button>${ys}`;
+          `<button type="button" data-action="relist" data-source="all">${icon('download')}Проверить новые файлы</button>${summaryAction(true)}`;
       case 'stopped':
-        return `<button type="button" class="primary big" data-action="rescue-start">${icon('play')}Продолжить</button>${ys}`;
+        return `<button type="button" class="primary big" data-action="rescue-start">${icon('play')}Продолжить</button>${summaryAction(false)}`;
       default:
-        return ys;
+        return summaryAction(false);
     }
   }
 
@@ -107,7 +108,7 @@
     const total = sm.selected_files || 0;
     if (r.state === 'idle' && !sm.downloaded_files) return `<div class="hero-art">${icon('download')}</div>`;
     if (r.state === 'done' && sm.complete) {
-      if (App.festive && App.festive.season()) {
+      if (App.festive && App.festive.season() && (!App.festive.mode || App.festive.mode() !== 'plain')) {
         return `<div class="hero-art ok festive" role="img" aria-label="Все файлы сохранены"><span>${icon('check')}</span><span class="festive-star" aria-hidden="true">${icon('star')}</span></div>`;
       }
       return `<div class="hero-art ok" role="img" aria-label="Все файлы сохранены"><span>${icon('check')}</span></div>`;

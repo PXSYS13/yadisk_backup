@@ -71,7 +71,11 @@
       App.html(byId('help-health'), healthHtml(s.yandex_health, s));
       App.html(byId('help-news'), (s.news || []).map((n) =>
         `<li><a href="${esc(safeHref(n.url, '#'))}" target="_blank" rel="noopener">${App.icon('external')}${esc(n.title)}</a></li>`).join(''));
-      if (s.telegram_url) byId('help-telegram').href = safeHref(s.telegram_url, 'https://t.me/davronsv');
+      if (s.telegram_url) {
+        const tg = byId('help-telegram');
+        const nextHref = safeHref(s.telegram_url, 'https://t.me/davronsv');
+        if (tg && tg.href !== nextHref) tg.href = nextHref;
+      }
     },
   };
 

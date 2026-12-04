@@ -73,6 +73,12 @@
 
   // ── Вспомогательные функции ──
 
+  P.run = function run(btn, fn, opts) {
+    return App.run(btn, fn, opts).finally(() => {
+      if (P.paintStatus) P.paintStatus();
+    });
+  };
+
   P.isCannotLinkError = function isCannotLinkError(res) {
     const raw = (res && (res.error || (res.data && (res.data.detail || res.data.msg)))) || '';
     const msg = String(raw).toLowerCase();
@@ -183,16 +189,37 @@
     };
   };
 
+  let paneEnterTimer = null;
+
   P.setActiveStep = function setActiveStep(step) {
+    const prev = s.activeStep;
     const n = Math.max(1, Math.min(4, Number(step) || 1));
     s.activeStep = n;
+    clearTimeout(paneEnterTimer);
+    paneEnterTimer = null;
     for (let i = 1; i <= 4; i++) {
       const panel = byId(`ppl-panel-${i}`);
       const tab = byId(`ppl-tab-${i}`);
-      if (panel) panel.classList.toggle('hidden', i !== n);
+      if (panel) {
+        panel.classList.toggle('hidden', i !== n);
+        if (panel.classList) panel.classList.remove('pane-enter');
+        if (panel.dataset) delete panel.dataset.enter;
+      }
       if (tab) {
         tab.classList.toggle('active', i === n);
         tab.setAttribute('aria-selected', i === n ? 'true' : 'false');
+      }
+    }
+    if (prev && prev !== n) {
+      const activePanel = byId(`ppl-panel-${n}`);
+      if (activePanel && activePanel.classList) {
+        if (activePanel.dataset) activePanel.dataset.enter = n > prev ? 'in' : 'back';
+        activePanel.classList.add('pane-enter');
+        paneEnterTimer = setTimeout(() => {
+          paneEnterTimer = null;
+          if (activePanel.classList) activePanel.classList.remove('pane-enter');
+          if (activePanel.dataset) delete activePanel.dataset.enter;
+        }, 320);
       }
     }
     if (n === 2 && P.refreshStudio) {
@@ -402,13 +429,15 @@
   // ── Клавиатурные сочетания (Y / N на вкладке взросления, Ctrl+Z) ──
 
   function onGlobalKeydown(ev) {
-    if (App.state.route !== 'people') return;
+    if (App.state.route !== 'people' || !ev || ev.repeat) return;
 
     const lbOpen = byId('ppl-lightbox') && !byId('ppl-lightbox').classList.contains('hidden');
     const inspOpen = byId('ppl-inspector-modal') && !byId('ppl-inspector-modal').classList.contains('hidden');
+    const ysOpen = byId('year-summary-root') && !byId('year-summary-root').classList.contains('hidden');
+    const gameOpen = byId('ny-game-root') && !byId('ny-game-root').classList.contains('hidden');
     const confirmOpen = !!document.querySelector('#dialog-root .dialog-backdrop');
 
-    if (confirmOpen || lbOpen) return;
+    if (confirmOpen || lbOpen || ysOpen || gameOpen) return;
 
     const t = ev.target;
     const inEditable =
@@ -440,11 +469,17 @@
       !ev.altKey
     ) {
       if (ev.code === 'KeyY' && P.submitBridgeDecision) {
-        ev.preventDefault();
-        P.submitBridgeDecision('merge', byId('ppl-bridge-yes-btn'));
+        const yesBtn = byId('ppl-bridge-yes-btn');
+        if (yesBtn && !yesBtn.disabled) {
+          ev.preventDefault();
+          P.submitBridgeDecision('merge', yesBtn);
+        }
       } else if (ev.code === 'KeyN' && P.submitBridgeDecision) {
-        ev.preventDefault();
-        P.submitBridgeDecision('reject', byId('ppl-bridge-no-btn'));
+        const noBtn = byId('ppl-bridge-no-btn');
+        if (noBtn && !noBtn.disabled) {
+          ev.preventDefault();
+          P.submitBridgeDecision('reject', noBtn);
+        }
       }
     }
   }
@@ -461,22 +496,22 @@
         <div class="ppl-steps" role="tablist" aria-label="Шаги сортировки по людям">
           <button type="button" class="ppl-step active" id="ppl-tab-1" role="tab" aria-selected="true" aria-controls="ppl-panel-1" data-action="ppl-step" data-step="1">
             <span class="ppl-step-num">1</span>
-            <span class="ppl-step-title">1. Папка и поиск лиц</span>
+            <span class="ppl-step-title">Папка и поиск лиц</span>
             <span class="ppl-step-badge num" id="ppl-badge-1"></span>
           </button>
           <button type="button" class="ppl-step" id="ppl-tab-2" role="tab" aria-selected="false" aria-controls="ppl-panel-2" data-action="ppl-step" data-step="2">
             <span class="ppl-step-num">2</span>
-            <span class="ppl-step-title">2. Кто на фото?</span>
+            <span class="ppl-step-title">Кто на фото?</span>
             <span class="ppl-step-badge num" id="ppl-badge-2"></span>
           </button>
           <button type="button" class="ppl-step" id="ppl-tab-3" role="tab" aria-selected="false" aria-controls="ppl-panel-3" data-action="ppl-step" data-step="3">
             <span class="ppl-step-num">3</span>
-            <span class="ppl-step-title">3. Правила и предпросмотр</span>
+            <span class="ppl-step-title">Правила и предпросмотр</span>
             <span class="ppl-step-badge num" id="ppl-badge-3"></span>
           </button>
           <button type="button" class="ppl-step" id="ppl-tab-4" role="tab" aria-selected="false" aria-controls="ppl-panel-4" data-action="ppl-step" data-step="4">
             <span class="ppl-step-num">4</span>
-            <span class="ppl-step-title">4. Сортировка и откат</span>
+            <span class="ppl-step-title">Сортировка и откат</span>
             <span class="ppl-step-badge num" id="ppl-badge-4"></span>
           </button>
         </div>

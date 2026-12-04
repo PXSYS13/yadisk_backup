@@ -130,34 +130,44 @@ def _set_win_times(long_path: str, *, created: float | None, modified: float | N
         _CloseHandle(handle)
 
 
-def _set_macos_birthtime(path: str, created: float) -> bool:
-    """Ставит birthtime (ATTR_CMN_CRTIME) на macOS через libc setattrlist без следования ссылкам."""
-    if sys.platform != "darwin":
-        return False
+if sys.platform == "darwin":
+    class _MacAttrList(ctypes.Structure):
+        _fields_ = [
+            ("bitmapcount", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
+            ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+            ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+            ("forkattr", ctypes.c_uint32),
+        ]
+
+    class _MacTimeSpec(ctypes.Structure):
+        _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
     try:
-        class _AttrList(ctypes.Structure):
-            _fields_ = [
-                ("bitmapcount", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
-                ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
-                ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
-                ("forkattr", ctypes.c_uint32),
-            ]
-
-        class _TimeSpec(ctypes.Structure):
-            _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
-
-        libc = ctypes.CDLL("libc.dylib", use_last_error=True)
-        libc.setattrlist.argtypes = [
-            ctypes.c_char_p, ctypes.POINTER(_AttrList), ctypes.c_void_p,
+        _mac_libc = ctypes.CDLL("libc.dylib", use_last_error=True)
+        _mac_libc.setattrlist.argtypes = [
+            ctypes.c_char_p, ctypes.POINTER(_MacAttrList), ctypes.c_void_p,
             ctypes.c_size_t, ctypes.c_uint,
         ]
-        libc.setattrlist.restype = ctypes.c_int
-        attr = _AttrList(5, 0, 0x00000200, 0, 0, 0, 0)  # ATTR_BIT_MAP_COUNT=5, ATTR_CMN_CRTIME=0x200
+        _mac_libc.setattrlist.restype = ctypes.c_int
+    except OSError:
+        _mac_libc = None
+else:
+    _MacAttrList = None
+    _MacTimeSpec = None
+    _mac_libc = None
+
+
+def _set_macos_birthtime(path: str, created: float) -> bool:
+    """Ставит birthtime (ATTR_CMN_CRTIME) на macOS через libc setattrlist без следования ссылкам."""
+    if sys.platform != "darwin" or _mac_libc is None or _MacAttrList is None or _MacTimeSpec is None:
+        return False
+    try:
+        attr = _MacAttrList(5, 0, 0x00000200, 0, 0, 0, 0)  # ATTR_BIT_MAP_COUNT=5, ATTR_CMN_CRTIME=0x200
         sec = int(created)
         nsec = int((created - sec) * 1_000_000_000)
-        ts = _TimeSpec(sec, max(0, min(nsec, 999_999_999)))
-        return libc.setattrlist(os.fsencode(path), ctypes.byref(attr), ctypes.byref(ts),
-                                ctypes.sizeof(ts), 0x00000001) == 0  # FSOPT_NOFOLLOW
+        ts = _MacTimeSpec(sec, max(0, min(nsec, 999_999_999)))
+        return _mac_libc.setattrlist(os.fsencode(path), ctypes.byref(attr), ctypes.byref(ts),
+                                     ctypes.sizeof(ts), 0x00000001) == 0  # FSOPT_NOFOLLOW
     except Exception:  # noqa: BLE001 — лучшая попытка; mtime уже выставлен через os.utime
         return False
 

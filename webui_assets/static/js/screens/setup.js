@@ -31,8 +31,13 @@
     return !!(s.cookies && s.cookies.ok);
   }
 
+  function canSkipStep(st, s) {
+    return !!(st && st.skip && (st.kind !== 'cookies' || isDone('token', s)));
+  }
+
   function render() {
     const st = STEPS[step];
+    const skipOk = canSkipStep(st, App.state.status);
     byId('setup-step').innerHTML = finished
       ? `<div class="card-head"><span class="icon-box ok">${App.icon('check')}</span><div class="grow"><h2>Всё готово</h2></div></div>
          <p class="lead">Нажмите кнопку — программа начнёт сохранять ваши файлы.
@@ -42,8 +47,8 @@
          <div class="row" style="margin-top:16px">
            ${step > 0 ? `<button type="button" data-action="setup-back">${App.icon('back')}Назад</button>` : ''}
            <span class="spacer"></span>
-           ${st.skip ? `<button type="button" class="link" data-action="setup-next">${st.skip}</button>` : ''}
-           <button type="button" data-action="setup-next" data-require="${st.kind}">Дальше${App.icon('arrow')}</button>
+           ${skipOk ? `<button type="button" class="link" id="setup-skip-btn" data-action="setup-next">${st.skip}</button>` : ''}
+           <button type="button" id="setup-next-btn" data-action="setup-next" data-require="${st.kind}">Дальше${App.icon('arrow')}</button>
          </div>`;
     if (!finished) {
       App.Access.mount(byId('setup-access'), [st.kind], [st.kind], { buttons: false });
@@ -99,6 +104,22 @@
     },
     update(s) {
       paintStepper(s);
+      if (!finished) {
+        const st = STEPS[step];
+        const skipOk = canSkipStep(st, s);
+        const existing = byId('setup-skip-btn');
+        const nextBtn = byId('setup-next-btn');
+        if (existing && !skipOk) existing.remove();
+        else if (!existing && skipOk && nextBtn && nextBtn.parentElement && typeof document.createElement === 'function') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'link';
+          btn.id = 'setup-skip-btn';
+          btn.dataset.action = 'setup-next';
+          btn.textContent = st.skip;
+          nextBtn.parentElement.insertBefore(btn, nextBtn);
+        }
+      }
       const box = byId('setup-access');
       if (box) App.Access.update(box, s);
     },

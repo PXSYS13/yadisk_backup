@@ -66,7 +66,10 @@ def _md5(path: str, on_chunk: Callable[[int], None]) -> str:
     return h.hexdigest()
 
 
-def _not_owners(todo: list[Item]) -> set[int]:
+def _not_owners(
+    todo: list[Item],
+    md5_out: dict[tuple[str, int, int], str] | None = None,
+) -> set[int]:
     """Номера строк, чей путь занят файлом другой строки.
 
     Безлимит кладёт фото на первое свободное имя: если человек удалил «IMG_0001.JPG», туда ляжет
@@ -78,7 +81,7 @@ def _not_owners(todo: list[Item]) -> set[int]:
     for i, it in enumerate(todo):
         groups.setdefault(path_key(it.local_path), []).append(i)
     out: set[int] = set()
-    for idx in groups.values():
+    for pkey, idx in groups.items():
         if len(idx) < 2:
             continue
         path = todo[idx[0]].local_path
@@ -97,6 +100,8 @@ def _not_owners(todo: list[Item]) -> set[int]:
                     actual = _md5(path, lambda _n: None)
                 except OSError:
                     continue  # файл занят или не прочитать — общий проход пометит unreadable, а не missing
+                if md5_out is not None:
+                    md5_out[(pkey, got, st.st_mtime_ns)] = actual
                 owner = next((i for i in fits if is_md5(todo[i].md5) and todo[i].md5.lower() == actual), None)
             else:
                 owner = fits[0]  # ни у одной записи нет MD5 — отдаём файл первой детерминированно
@@ -142,7 +147,8 @@ def check_files(
 
     # 1. Размеры: по одному обращению к диску на файл
     to_hash: list[tuple[Item, int, int]] = []
-    taken = _not_owners(todo)
+    precomputed_md5: dict[tuple[str, int, int], str] = {}
+    taken = _not_owners(todo, precomputed_md5)
     total_todo = len(todo)
     # На больших списках (200k+) не дёргаем callback на каждом файле — раз в 200 файлов + края
     size_stride = 200 if total_todo > 500 else 1
@@ -205,15 +211,18 @@ def check_files(
 
     for it, got, mtime_ns in to_hash:
         start = bytes_done
+        pkey = path_key(it.local_path)
+        actual = precomputed_md5.get((pkey, got, mtime_ns))
         try:
-            actual = _md5(it.local_path, on_chunk)
+            if actual is None:
+                actual = _md5(it.local_path, on_chunk)
         except (FileNotFoundError, NotADirectoryError):  # удалили, пока шла проверка
             found("missing", it)
         except OSError as e:
             found("unreadable", it, error=_error_text(e))
         else:
             if actual == it.md5.lower():
-                new_cache.append((path_key(it.local_path), got, mtime_ns, actual))  # только подтверждённые
+                new_cache.append((pkey, got, mtime_ns, actual))  # только подтверждённые
                 counts["ok"] += 1
             else:
                 found("md5", it)

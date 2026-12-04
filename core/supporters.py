@@ -236,9 +236,11 @@ def get_supporters(now: float | None = None, *, force: bool = False) -> dict:
     remote = fetch_remote()
     if remote is not None:
         result, until = {**remote, "source": "github"}, now + CACHE_SEC
+    elif stale is not None:
+        result, until = stale, now + RETRY_SEC
     else:
         local = load_local() or {"updated": None, "supporters": []}
-        result, until = stale or {**local, "source": "local"}, now + RETRY_SEC
+        result, until = {**local, "source": "local"}, now + RETRY_SEC
     with _lock:
         _cache = {"fetched_at": now, "until": until, "result": result}
     return result

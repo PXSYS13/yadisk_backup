@@ -19,6 +19,7 @@
   let visible = PAGE;
   let seasonVisible = SEASON_PAGE;
   let lastSupportersRef;
+  let lastHeroSig = '';
   let lastListSig = '';
   let lastAuthorSig = '';
   let wishPreviewBuilt = false;
@@ -96,6 +97,8 @@
 
     if (!inSeason) {
       App.html(byId('support-hero-art'), App.icon('heart'));
+      const donateBtn = byId('support-donate');
+      if (donateBtn) App.html(donateBtn, `${App.icon('heart')}Поддержать на DonationAlerts`);
       App.text(byId('support-hero-title'), DEFAULT_HERO.title);
       App.text(byId('support-hero-sub'), DEFAULT_HERO.sub);
       App.text(byId('support-hero-note'), DEFAULT_HERO.note);
@@ -116,7 +119,12 @@
       return;
     }
 
-    App.html(byId('support-hero-art'), App.icon('gift'));
+    const star = App.festive && App.festive.art && App.festive.art.miniTreeSvg
+      ? App.festive.art.miniTreeSvg()
+      : App.icon('gift');
+    App.html(byId('support-hero-art'), star);
+    const donateBtn = byId('support-donate');
+    if (donateBtn) App.html(donateBtn, `${App.icon('gift')}Поддержать к Новому году`);
     App.text(byId('support-hero-title'), FESTIVE_HERO.title);
     App.text(byId('support-hero-sub'), festiveHeroSub(sp));
     App.text(byId('support-hero-note'), FESTIVE_HERO.note);
@@ -148,7 +156,7 @@
             : 'Станьте первым, кто откроет новогодний сбор и доску поздравлений!';
           App.html(goalEl, `<div class="season-progress">
             <div class="season-progress-head"><span>Новогодняя цель</span><span><b>${esc(App.money(rub, 'RUB'))}</b> из ${esc(App.money(goalRub, 'RUB'))} (${pct}%)</span></div>
-            <div class="season-progress-track"><div class="season-progress-fill" style="width:${pct}%"></div></div>
+            <div class="season-progress-track" role="progressbar" aria-label="Новогодняя цель" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-valuetext="${esc(App.money(rub, 'RUB'))} из ${esc(App.money(goalRub, 'RUB'))} (${pct}%)"><div class="season-progress-fill" style="width:${pct}%"></div></div>
             <p class="season-progress-sub">${sub}</p>
           </div>`);
         } else {
@@ -183,7 +191,7 @@
             <div class="wish-preview-card" id="support-wish-card"></div>
             <div class="wish-preview-actions">
               <button type="button" class="small" data-action="support-wish-copy">${App.icon('copy')}Скопировать подпись</button>
-              <span class="tiny">Потом нажмите «Поддержать на DonationAlerts» или наведите телефон на QR-код</span>
+              <span class="tiny">Потом нажмите «Поддержать к Новому году» или наведите телефон на QR-код</span>
             </div>
           </div>
         </div>`);
@@ -299,24 +307,16 @@
     App.html(byId('support-top'), top.map((x, i) => topCard(x, i, seasonNames)).join(''));
   }
 
-  function paintList(force = false) {
+  function paintSupportersList(force = false) {
     const sp = App.supporters;
     const inSeason = isInSeason(sp);
     const list = (sp && sp.supporters) || [];
     const hasSeasonItems = inSeason && list.some(isSeasonItem);
     if (!hasSeasonItems && listFilter === 'season') listFilter = 'all';
-    const seasonKey = (App.festive && App.festive.seasonKey && App.festive.seasonKey()) || '';
-    const hasArt = !!(App.festive && App.festive.art);
-    const today = new Date();
-    const dayKey = `${today.getFullYear()}-${today.getMonth()}-${today.getDate()}`;
-    const listSig = `${inSeason}|${hasSeasonItems}|${seasonKey}|${hasArt}|${visible}|${seasonVisible}|${listFilter}|${searchQuery}|${isRefreshing}|${App.supportersError || ''}|${dayKey}`;
+    const listSig = `${inSeason}|${hasSeasonItems}|${visible}|${listFilter}|${searchQuery}|${isRefreshing}|${App.supportersError || ''}`;
     if (!force && sp === lastSupportersRef && listSig === lastListSig) return;
-    lastSupportersRef = sp;
     lastListSig = listSig;
 
-    paintHero();
-    paintSeasonList();
-    paintTop();
     const toolbar = byId('support-toolbar');
     const seasonFilterBtn = byId('support-filter-season');
     const refreshBtn = byId('support-refresh');
@@ -379,6 +379,25 @@
       ${visible < filtered.length ? `<div class="more-row"><button type="button" data-action="supporters-more">Показать ещё</button></div>` : ''}`);
   }
 
+  function paintList(force = false) {
+    const sp = App.supporters;
+    const inSeason = isInSeason(sp);
+    const seasonKey = (App.festive && App.festive.seasonKey && App.festive.seasonKey()) || '';
+    const hasArt = !!(App.festive && App.festive.art);
+    const gameBest = (App.nyGame && typeof App.nyGame.bestScore === 'function') ? App.nyGame.bestScore() : 0;
+    const today = new Date();
+    const dayKey = `${today.getFullYear()}-${today.getMonth()}-${today.getDate()}`;
+    const heroSig = `${inSeason}|${seasonKey}|${hasArt}|${gameBest}|${seasonVisible}|${dayKey}`;
+    if (force || sp !== lastSupportersRef || heroSig !== lastHeroSig) {
+      lastHeroSig = heroSig;
+      paintHero();
+      paintSeasonList();
+      paintTop();
+    }
+    paintSupportersList(force);
+    lastSupportersRef = sp;
+  }
+
   // Другие программы автора и переключатель флажка «От автора» (flag.js). Все программы уже есть —
   // блока нет совсем
   function paintAuthor(force = false) {
@@ -415,7 +434,7 @@
                 </div>
                 <div class="support-qr-card">
                   <img class="donate-qr" id="support-qr" src="/static/donate-qr.png" width="132" height="132" alt="QR-код: поддержать проект через DonationAlerts">
-                  <span class="support-qr-cap">С телефона за 5 сек</span>
+                  <span class="support-qr-cap">Наведите камеру телефона</span>
                 </div>
               </div>
               <div id="support-wish-preview" class="hidden"></div>
@@ -459,6 +478,7 @@
           <p class="tiny" style="margin-top:24px">Спасибо и участникам сообщества, которые помогли с кодом и идеями.</p>
         </section>`;
       lastSupportersRef = undefined;
+      lastHeroSig = '';
       lastListSig = '';
       lastAuthorSig = '';
       wishPreviewBuilt = false;
@@ -469,7 +489,7 @@
         searchEl.addEventListener('input', () => {
           searchQuery = searchEl.value || '';
           visible = PAGE;
-          paintList(true);
+          paintSupportersList(true);
         });
       }
     },
@@ -480,10 +500,25 @@
       paintValueAnchor(App.state.status);
       paintAuthor(true);
       paintList(true);
+      if (App.pendingWishScroll) {
+        App.pendingWishScroll = false;
+        const preview = byId('support-wish-preview');
+        if (preview && typeof preview.scrollIntoView === 'function') {
+          try { preview.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { /* игнор */ }
+        }
+      }
     },
     update(s) {
-      if (s.donation_url) byId('support-donate').href = safeHref(s.donation_url, 'https://dalink.to/davronsvv');
-      if (s.telegram_url) byId('support-telegram').href = safeHref(s.telegram_url, 'https://t.me/davronsv');
+      if (s.donation_url) {
+        const el = byId('support-donate');
+        const nextHref = safeHref(s.donation_url, 'https://dalink.to/davronsvv');
+        if (el && el.href !== nextHref) el.href = nextHref;
+      }
+      if (s.telegram_url) {
+        const el = byId('support-telegram');
+        const nextHref = safeHref(s.telegram_url, 'https://t.me/davronsv');
+        if (el && el.href !== nextHref) el.href = nextHref;
+      }
       const qr = byId('support-qr');
       if (qr && s.app_version && !qr.dataset.ver) {
         qr.dataset.ver = s.app_version;
@@ -546,7 +581,7 @@
     if (f !== 'all' && f !== 'wishes' && f !== 'season') return;
     listFilter = f;
     visible = PAGE;
-    paintList(true);
+    paintSupportersList(true);
   });
   App.action('supporters-reset-filter', () => {
     listFilter = 'all';
@@ -554,31 +589,31 @@
     const searchEl = byId('support-search');
     if (searchEl) searchEl.value = '';
     visible = PAGE;
-    paintList(true);
+    paintSupportersList(true);
   });
   App.action('supporters-refresh', async () => {
     if (isRefreshing) return;
     isRefreshing = true;
-    paintList(true);
+    paintSupportersList(true);
     try {
       const ok = await App.loadSupporters(true);
       App.toast(ok ? 'Список поддерживающих обновлён' : 'Не удалось обновить список', ok ? 'ok' : 'err');
     } finally {
       isRefreshing = false;
-      paintList(true);
+      paintSupportersList(true);
     }
   });
   App.action('season-more', () => {
     seasonVisible += SEASON_PAGE;
-    paintList();
+    paintSeasonList();
   });
   App.action('supporters-more', () => {
     visible += PAGE;
-    paintList();
+    paintSupportersList();
   });
   App.action('supporters-retry', () => {
     App.supportersError = null;
-    paintList();
+    paintSupportersList(true);
     App.loadSupporters();
   });
 })();

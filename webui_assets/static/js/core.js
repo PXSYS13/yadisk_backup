@@ -252,6 +252,7 @@
   // Параметр ?festive=1|calm|plain|0 позволяет посмотреть оформление в любой день года.
   let festiveWishIdx = 0;
   let festivePulseTimer = null;
+  let festiveMem = null;
   function festiveUrlParam() {
     try {
       const v = new URLSearchParams(location.search).get('festive');
@@ -308,6 +309,7 @@
       festiveWishIdx += 1;
       App.toast(msg, 'ok', 4200);
       if (App.festive.burst) App.festive.burst();
+      if (App.festive.ringGarland) App.festive.ringGarland(false);
       const els = ['side-festive', 'home-festive-bar', 'garland']
         .map((id) => App.byId(id))
         .filter((el) => el && el.classList);
@@ -321,11 +323,11 @@
       const p = festiveUrlParam();
       if (p === 'calm' || p === 'plain') {
         let saved = null;
-        try { saved = localStorage.getItem('yadisk-festive'); } catch (e) { /* приватный режим */ }
+        try { saved = localStorage.getItem('yadisk-festive'); } catch (e) { saved = festiveMem; }
         if (!saved) return p;
       }
       let raw = null;
-      try { raw = localStorage.getItem('yadisk-festive'); } catch (e) { raw = null; }
+      try { raw = localStorage.getItem('yadisk-festive'); } catch (e) { raw = festiveMem; }
       if (raw === 'off' || raw === 'calm') return 'calm';
       if (raw === 'plain') return 'plain';
       return 'on';
@@ -336,6 +338,7 @@
     toggle() {
       const cur = App.festive.mode();
       const next = cur === 'on' ? 'off' : cur === 'calm' ? 'plain' : 'on';
+      festiveMem = next;
       try { localStorage.setItem('yadisk-festive', next); } catch (e) { /* приватный режим */ }
       App.festive.paint();
       if (App.render) App.render();
@@ -559,6 +562,11 @@
 
     const flushPointer = () => {
       tiltRaf = 0;
+      if (activeTilt && activeTilt.isConnected === false) {
+        resetTilt(activeTilt);
+        activeTilt = null;
+        cachedRect = null;
+      }
       const ev = lastPtr;
       if (!ev || !ev.target || typeof ev.target.closest !== 'function') return;
       const tiltEl = ev.target.closest(TILT_SEL);
@@ -566,8 +574,10 @@
         if (activeTilt) resetTilt(activeTilt);
         activeTilt = tiltEl || null;
         cachedRect = (tiltEl && typeof tiltEl.getBoundingClientRect === 'function') ? tiltEl.getBoundingClientRect() : null;
+      } else if (tiltEl && !cachedRect && typeof tiltEl.getBoundingClientRect === 'function') {
+        cachedRect = tiltEl.getBoundingClientRect();
       }
-      if (!tiltEl || !tiltEl.style || (motionQuery && motionQuery.matches)) return;
+      if (!tiltEl || !tiltEl.style || (motionQuery && motionQuery.matches) || document.documentElement.getAttribute('data-festive') === 'calm') return;
       const rect = cachedRect;
       if (rect && rect.width > 0 && rect.height > 0) {
         const nx = Math.max(-0.5, Math.min(0.5, (ev.clientX - rect.left) / rect.width - 0.5));
@@ -576,6 +586,14 @@
         tiltEl.style.setProperty('--tilt-y', `${(nx * 7).toFixed(2)}deg`);
         tiltEl.style.setProperty('--glare-x', `${((nx + 0.5) * 100).toFixed(1)}%`);
         tiltEl.style.setProperty('--glare-y', `${((ny + 0.5) * 100).toFixed(1)}%`);
+      }
+    };
+
+    const invalidateTiltRect = () => {
+      cachedRect = null;
+      if (activeTilt && activeTilt.isConnected === false) {
+        resetTilt(activeTilt);
+        activeTilt = null;
       }
     };
 
@@ -599,9 +617,90 @@
       activeTilt = null;
       cachedRect = null;
     });
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', invalidateTiltRect, { passive: true });
+    }
+    document.addEventListener('scroll', invalidateTiltRect, { passive: true, capture: true });
   }
 
   // ── Маршруты: #/home, #/settings, #/details/disk … ──
+  const ROUTE_ORDER = ['home', 'upload', 'people', 'settings', 'links', 'sort', 'help', 'support'];
+  let screenEnterTimer = null;
+  let navPillReady = false;
+  let navResizeTimer = null;
+
+  function routeEnterDir(prev, next) {
+    if ((next === 'details' || next === 'setup') && prev !== 'details' && prev !== 'setup') return 'in';
+    if ((prev === 'details' || prev === 'setup') && next === 'home') return 'back';
+    const pi = ROUTE_ORDER.indexOf(prev);
+    const ni = ROUTE_ORDER.indexOf(next);
+    if (pi >= 0 && ni >= 0 && ni < pi) return 'up';
+    return 'down';
+  }
+
+  function triggerScreenEnter(el, dir) {
+    clearTimeout(screenEnterTimer);
+    screenEnterTimer = null;
+    if (typeof document.querySelectorAll === 'function') {
+      for (const s of document.querySelectorAll('.screen')) {
+        if (s && s.classList) s.classList.remove('screen-enter');
+        if (s && s.dataset) delete s.dataset.enter;
+      }
+    }
+    if (!el || !el.classList) return;
+    if (el.dataset) el.dataset.enter = dir;
+    el.classList.add('screen-enter');
+    screenEnterTimer = setTimeout(() => {
+      screenEnterTimer = null;
+      if (el.classList) el.classList.remove('screen-enter');
+      if (el.dataset) delete el.dataset.enter;
+    }, 360);
+  }
+
+  function syncNavPill(activeLink, animate) {
+    const nav = App.byId('tabs');
+    if (!nav || !activeLink || !nav.classList) return;
+    const h = activeLink.offsetHeight || 0;
+    const y = activeLink.offsetTop || 0;
+    if (!h) return;
+    let pill = typeof nav.querySelector === 'function' ? nav.querySelector('.nav-pill') : null;
+    if (!pill && typeof document.createElement === 'function' && typeof nav.prepend === 'function') {
+      pill = document.createElement('span');
+      pill.className = 'nav-pill';
+      pill.setAttribute('aria-hidden', 'true');
+      nav.prepend(pill);
+    }
+    if (!pill || !pill.style) return;
+    nav.classList.add('has-pill');
+    if (!animate || !navPillReady) {
+      if (pill.classList) pill.classList.add('no-anim');
+      pill.style.height = `${h}px`;
+      pill.style.transform = `translate3d(0,${y}px,0)`;
+      navPillReady = true;
+      const clearNoAnim = () => {
+        if (pill.classList) pill.classList.remove('no-anim');
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(clearNoAnim);
+      else setTimeout(clearNoAnim, 0);
+    } else {
+      if (pill.classList) pill.classList.remove('no-anim');
+      pill.style.height = `${h}px`;
+      pill.style.transform = `translate3d(0,${y}px,0)`;
+    }
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', () => {
+      clearTimeout(navResizeTimer);
+      navResizeTimer = setTimeout(() => {
+        navResizeTimer = null;
+        const active = typeof document.querySelector === 'function' ? document.querySelector('#tabs a.active') : null;
+        if (active) syncNavPill(active, false);
+      }, 100);
+    });
+  }
+
   App.go = (hash) => { if (location.hash !== hash) location.hash = hash; else App.route(); };
   App.route = () => {
     const prevRoute = App.state.route;
@@ -614,24 +713,36 @@
       const prevScreen = App.screens[prevRoute];
       if (prevScreen && prevScreen._mounted && prevScreen.hide) prevScreen.hide();
     }
+    let activeEl = null;
     for (const [name, screen] of Object.entries(App.screens)) {
       const el = App.byId(`screen-${name}`);
       if (!el) continue;
       const active = name === route;
       el.classList.toggle('hidden', !active);
       if (active) {
+        activeEl = el;
         if (!screen._mounted) { screen.mount(el); screen._mounted = true; }
         if (screen.show) screen.show(params);
         if (App.state.status) screen.update(App.state.status, params);
       }
     }
+    if (prevRoute && prevRoute !== route && activeEl) {
+      triggerScreenEnter(activeEl, routeEnterDir(prevRoute, route));
+    }
+    let activeTab = null;
     for (const a of document.querySelectorAll('#tabs a')) {
       const tabRoute = a.dataset.route;
       const owner = route === 'details' || route === 'setup' ? 'home' : route;
       const on = tabRoute === owner;
+      if (on) activeTab = a;
       a.classList.toggle('active', on);
       if (on) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
+    }
+    syncNavPill(activeTab, !!(prevRoute && prevRoute !== route));
+    if (activeTab && typeof window.innerWidth === 'number' && window.innerWidth <= 1023
+        && typeof activeTab.scrollIntoView === 'function') {
+      activeTab.scrollIntoView({ inline: 'nearest', block: 'nearest' });
     }
     window.scrollTo({ top: 0 });
   };
@@ -639,6 +750,8 @@
 
   // ── Опрос статуса ──
   let pollTimer = null;
+  let pollWaitMs = 0;
+  let pollReschedule = null;
   let inFlight = false;
   let again = false;
   App.refresh = async () => {
@@ -662,6 +775,10 @@
         App.watchRestart(res.ok ? res.data : null);
         App.render();
       } while (again);
+      if (pollReschedule) {
+        const want = pollDelayMs();
+        if (want < pollWaitMs) pollReschedule(want);
+      }
       // Метка в названии вкладки и уведомление о смене состояния (components.js);
       // сбой здесь не должен остановить опрос
       try {
@@ -716,7 +833,10 @@
     const s = App.state.status;
     if (App.renderHeader) App.renderHeader(s, App.state.offline);
     const screen = App.screens[App.state.route];
-    if (s && screen && screen._mounted) screen.update(s, App.state.params);
+    if (screen && screen._mounted) {
+      if (s) screen.update(s, App.state.params);
+      else if (App.state.offline && App.state.route === 'home') screen.update({}, App.state.params);
+    }
   };
   // ── «Нас поддерживают»: список ведёт автор на GitHub, программа держит его час ──
   App.supporters = null;
@@ -749,6 +869,7 @@
     const job = s.update_job;
     const jobActive = !!(job && (job.state === 'running' || job.state === 'restarting'));
     const pplActive = !!(App.People && App.People.s && App.People.s.statusData && App.People.s.statusData.running);
+    const uploadActive = !!(typeof App.uploadRunning === 'function' && App.uploadRunning());
     const active = !!(
       r.running ||
       r.state === 'running' ||
@@ -758,21 +879,24 @@
       taskActive ||
       (s.links && s.links.running) ||
       jobActive ||
-      pplActive
+      pplActive ||
+      uploadActive
     );
     return active ? 1500 : 6000;
   }
 
   App.startPolling = () => {
-    const schedule = () => {
+    const schedule = (delayMs) => {
       clearTimeout(pollTimer);
-      pollTimer = setTimeout(tick, pollDelayMs());
+      pollWaitMs = typeof delayMs === 'number' ? delayMs : pollDelayMs();
+      pollTimer = setTimeout(tick, pollWaitMs);
     };
     const tick = async () => {
       // Ошибка в отрисовке одного экрана не должна останавливать опрос — иначе всё замирает до перезагрузки
       try { await App.refresh(); } catch (e) { console.error(e); }
       schedule();
     };
+    pollReschedule = schedule;
     if (!App._pollVisBound && typeof document.addEventListener === 'function') {
       App._pollVisBound = true;
       document.addEventListener('visibilitychange', () => {

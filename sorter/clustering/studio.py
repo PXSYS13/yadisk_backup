@@ -22,8 +22,8 @@ def _persons_have_cannot_link(
     if (pa, pb) in state.get_cannot_link_person_pairs():
         return True
 
-    faces_a = state.list_faces(person_id=pa, include_rejected=False)
-    faces_b = state.list_faces(person_id=pb, include_rejected=False)
+    faces_a = state.list_faces(person_id=pa, include_rejected=False, include_embeddings=False)
+    faces_b = state.list_faces(person_id=pb, include_rejected=False, include_embeddings=False)
     ids_a = {int(f["id"]) for f in faces_a}
     ids_b = {int(f["id"]) for f in faces_b}
     if not ids_a or not ids_b:
@@ -147,7 +147,7 @@ def merge_persons_action(
     target_constraints_before = _person_constraints_for(state, tid)
     source_faces_cluster_ids = {
         int(f["id"]): f.get("cluster_id")
-        for f in state.list_faces(person_id=sid, include_rejected=True)
+        for f in state.list_faces(person_id=sid, include_rejected=True, include_embeddings=False)
     }
     unassigned_before = {
         int(f["id"]): {
@@ -156,7 +156,7 @@ def merge_persons_action(
             "assign_confidence": float(f.get("assign_confidence", 1.0)),
             "assign_source": str(f.get("assign_source", "cluster")),
         }
-        for f in state.list_faces(include_rejected=False)
+        for f in state.list_faces(include_rejected=False, include_embeddings=False)
         if f.get("person_id") is None
     }
 
@@ -171,7 +171,7 @@ def merge_persons_action(
 
     auto_assigned_faces: list[dict[str, Any]] = []
     if unassigned_before and reassigned_count > 0:
-        for f in state.list_faces(include_rejected=False):
+        for f in state.list_faces(include_rejected=False, include_embeddings=False):
             fid = int(f["id"])
             if fid in unassigned_before and f.get("person_id") is not None:
                 auto_assigned_faces.append(unassigned_before[fid])

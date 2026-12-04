@@ -65,6 +65,10 @@ def api_verify_start(p: VerifyPayload):
     if tasks_mod.organize_moving():
         return {"ok": False, "msg": "Сначала дождитесь конца сортировки: она переносит файлы, "
                                     "и проверка не нашла бы их на месте"}
+    from webapp import people as people_mod
+
+    if people_mod.people_moving():
+        return {"ok": False, "msg": "Сначала дождитесь конца сортировки по людям: она переносит файлы"}
     if verify_running(p.source):
         return {"ok": False, "msg": "Проверка уже идёт"}
     slot, script, args, _kind = VERIFY_TASKS[p.source]
@@ -99,12 +103,25 @@ def api_verify_requeue(p: RequeuePayload):
     Качать не начинает: это делает следующий запуск — «Скачать сейчас» в карточке проверки
     или кнопка на Главной.
     """
+    if frozen := tm.frozen():
+        return {"ok": False, "msg": frozen}
     if rescue_mod.rescue.is_running():
         raise HTTPException(409, "Сначала остановите скачивание — потом можно вернуть файлы в очередь")
     if tasks_mod.organize_moving():
         return {"ok": False, "msg": "Сначала дождитесь конца сортировки: она переносит файлы"}
+    from webapp import people as people_mod
+
+    if people_mod.people_moving():
+        return {"ok": False, "msg": "Сначала дождитесь конца сортировки по людям: она переносит файлы"}
     if verify_running(p.source):
         return {"ok": False, "msg": "Дождитесь конца проверки"}
+    if p.source == "unlim":
+        from webapp.clean_routes import CLEAN_BUSY, clean_running
+
+        if clean_running():
+            return {"ok": False, "msg": CLEAN_BUSY}
+    if tm.any_alive(SLOT_DISK if p.source == "disk" else UNLIM_SLOT_PREFIX):
+        return {"ok": False, "msg": "Сейчас выполняется операция с этим источником — дождитесь её конца"}
     kinds = REQUEUE_KINDS[p.what]
     folder = config.get_config()["download_dir"]
     try:

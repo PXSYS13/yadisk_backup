@@ -12,9 +12,9 @@
 забирает свою пачку из БД и не мешает другим.
 
 Запуск:
-  python unlim_worker.py --id 1
-  python unlim_worker.py --id 2 --mode zip
-  python unlim_worker.py --id 1 --wait   # отложенные повторять каждые 30 минут, как Web UI
+  uv run core/unlim_worker.py --id 1
+  uv run core/unlim_worker.py --id 2 --mode zip
+  uv run core/unlim_worker.py --id 1 --wait   # отложенные повторять каждые 30 минут, как Web UI
 
 Коды выхода:
   0 — очередь пуста, работа закончена
@@ -106,6 +106,7 @@ from utils import (  # noqa: E402
     IS_WINDOWS,
     MAX_NAME_LEN,
     TELEGRAM_CHANNEL,
+    _strip_long_prefix,
     categorize,
     deferred_round_text,
     ensure_utf8_stdio,
@@ -118,6 +119,7 @@ from utils import (  # noqa: E402
     local_copy_matches,
     local_error_kind,
     name_with_tag,
+    path_key,
     preview_path_for,
     previews_enabled,
     remove_preview,
@@ -319,13 +321,21 @@ def take_batch(worker_id: int, size: int = BATCH_SIZE, max_bytes: int = MAX_BATC
             order_parts.append("assigned_at ASC NULLS FIRST")
         order_parts.append("rowid ASC")
 
-        fetch_limit = max(size * 2, 40) + len(skip)
+        params: list = []
+        skip_sql = ""
+        if skip and len(skip) <= 500:
+            skip_list = sorted(skip)
+            placeholders = ",".join("?" for _ in skip_list)
+            skip_sql = f" AND file_id NOT IN ({placeholders})"
+            params.extend(skip_list)
+        fetch_limit = max(size * 2, 40) + (len(skip) if not skip_sql else 0)
+        params.append(fetch_limit)
         rows = list(c.execute(
             f"SELECT file_id, name, size, {md5_col}, {att_col} "
-            f"FROM unlim_files WHERE status='pending'{dead_filter} "
+            f"FROM unlim_files WHERE status='pending'{dead_filter}{skip_sql} "
             f"ORDER BY {', '.join(order_parts)} "
             f"LIMIT ?",
-            (fetch_limit,),
+            params,
         ))
 
         items: list[dict] = []
@@ -1072,11 +1082,11 @@ def safe_extract_dst(base_dir: str, member_name: str) -> str | None:
     dst = os.path.join(base_dir, *parts)
     # Финальная проверка: результат обязан лежать внутри base_dir
     try:
-        base_real = os.path.realpath(base_dir)
-        dst_real = os.path.realpath(dst)
+        base_real = path_key(_strip_long_prefix(os.path.realpath(to_long_path(base_dir))))
+        dst_real = path_key(_strip_long_prefix(os.path.realpath(to_long_path(dst))))
         if os.path.commonpath([base_real, dst_real]) != base_real:
             return None
-    except ValueError:
+    except (OSError, ValueError):
         return None
     return dst
 

@@ -70,7 +70,7 @@ CASE_INSENSITIVE_PATHS = IS_WINDOWS or sys.platform == "darwin"
 # Порог, после которого включаем префикс \\?\ для длинных путей
 WIN_LONG_PATH_THRESHOLD = 240
 
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.6.0"
 
 # ── Общие лимиты (единое место для CLI, Web UI и pipeline) ──────────────────
 
@@ -936,7 +936,7 @@ def local_copy_matches(local_path: str, size: int | None, md5: str | None) -> bo
 def remove_quiet(path: str) -> None:
     """Удаляет файл, если он есть. Ошибки глотает — это уборка, не бизнес-логика."""
     try:
-        os.remove(path)
+        os.remove(to_long_path(path))
     except OSError:
         pass
 

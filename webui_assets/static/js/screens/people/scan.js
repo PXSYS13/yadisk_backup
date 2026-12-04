@@ -327,7 +327,7 @@
   );
 
   App.action('ppl-scan', (btn) =>
-    App.run(
+    P.run(
       btn,
       async () => {
         const s1 = P.collectStep1Settings();
@@ -358,7 +358,7 @@
   );
 
   App.action('ppl-cluster', (btn) =>
-    App.run(
+    P.run(
       btn,
       async () => {
         const res = await App.api.post('/api/people/cluster/run', {});

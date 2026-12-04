@@ -127,12 +127,7 @@
       lines.push('План не построен или настройки изменены — рекомендуется проверить на шаге 3.');
     }
 
-    sumEl.replaceChildren();
-    for (const ln of lines) {
-      const div = document.createElement('div');
-      div.textContent = ln;
-      sumEl.appendChild(div);
-    }
+    App.html(sumEl, lines.map((ln) => `<div>${esc(ln)}</div>`).join(''));
 
     const blockedBySpace = !!(s.lastPlan && !s.planDirty && s.lastPlan.enough_space === false);
     const blockedByMove = isMove && !(allowCb && allowCb.checked);
@@ -372,7 +367,7 @@
   });
 
   App.action('ppl-sort-start', (btn) =>
-    App.run(
+    P.run(
       btn,
       async () => {
         const opts = P.collectSortOptions();
@@ -442,7 +437,7 @@
       });
       if (!yes) return;
     }
-    await App.run(
+    await P.run(
       btn,
       async () => {
         const res = await App.api.post(
@@ -471,7 +466,7 @@
       danger: true,
     });
     if (!yes) return;
-    await App.run(
+    await P.run(
       btn,
       async () => {
         const res = await App.api.post(`/api/people/runs/${encodeURIComponent(String(rid))}/rollback`, {});

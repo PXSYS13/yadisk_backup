@@ -1,555 +1,619 @@
-/* Полярный 3D-фон: WebGL2-шейдер северного сияния и 3D-снег с глубиной резкости
-   (крупное боке на переднем плане, 6-лучевые кристаллы в среднем слое, параллакс от курсора).
-   Снег идёт, сияние плывёт и звёзды мерцают на 30 кадрах в секунду; при «меньше движения»,
-   во вкладке в фоне и в окне без фокуса кадр один и стоит.
-   При отсутствии WebGL2 прозрачно переключается на равноценный Canvas 2D fallback. */
+/* Зимнее небо на #festive-canvas. Холст прозрачный: под ним видны --bg темы и пятна .festive-sky.
+   Основной путь — WebGL-шейдер: завесы северного сияния, мерцающие звёзды, падающая звезда
+   и шесть слоёв снега (от дальней пыли до крупных шестилучевых кристаллов) с ветром и порывами.
+   Без WebGL то же самое проще рисует Canvas 2D. ~30 к/с по таймеру; в скрытой вкладке кадр стоит.
+   В окне без фокуса снег идёт дальше: такое окно часто видно рядом или на втором мониторе. */
 (function () {
   'use strict';
   const App = window.App;
   if (!App) return;
 
-  const PARTICLE_COUNT = 150;
-  const FRAME_MS = 33;  // снегу и сиянию хватает 30 кадров в секунду
+  const FRAME_MS = 100 / 3; // ~30 fps
+  const GUST_SEC = 4.5;
+  const WRAP = 512; // период узора снега в клетках: смещения можно сворачивать без скачка
 
-  const VS_BG = `#version 300 es
-precision highp float;
-out vec2 v_uv;
-void main() {
-  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-  v_uv = pos * 0.5 + 0.5;
-  gl_Position = vec4(pos, 0.0, 1.0);
-}`;
+  // Слои снега от дальнего к ближнему: клетка в CSS px и скорость падения в px/с, сила ветра
+  const LAYERS = [
+    { cell: 34, speed: 15, depth: 0.3 },
+    { cell: 46, speed: 21, depth: 0.45 },
+    { cell: 62, speed: 29, depth: 0.62 },
+    { cell: 90, speed: 40, depth: 0.82 },
+    { cell: 140, speed: 54, depth: 1.05 },
+    { cell: 230, speed: 72, depth: 1.3 },
+  ];
 
-  const FS_BG = `#version 300 es
+  const VERT = 'attribute vec2 a_pos;void main(){gl_Position=vec4(a_pos,0.0,1.0);}';
+
+  const FRAG = `
 precision highp float;
-in vec2 v_uv;
-uniform float u_time;
 uniform vec2 u_res;
-uniform vec2 u_mouse;
+uniform float u_px;
+uniform float u_time;
 uniform float u_dark;
-out vec4 fragColor;
+uniform float u_pulse;
+uniform vec2 u_off[6];
+uniform vec4 u_shoot;
+uniform vec2 u_shootDir;
+
+const float PI = 3.14159265;
 
 float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+vec2 hash2(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+// Одна снежинка на клетку. kind: 0 — точка, 1 — мягкий хлопок, 2 — шестилучевой кристалл
+float snow(vec2 p, float cell, vec2 off, float r0, float r1, float kind, float seed) {
+  vec2 q = p / cell;
+  q.x += sin(p.y / cell * 1.3 + seed * 2.1 + u_time * 0.35) * 0.2;
+  q -= off;
+  vec2 id = mod(floor(q), ${WRAP}.0);
+  vec2 rnd = hash2(id + seed * 17.0);
+  if (rnd.x > 0.62) return 0.0;
+  vec2 c = 0.5 + (hash2(id * 1.7 + seed * 5.0) - 0.5) * 0.56;
+  vec2 d = (fract(q) - c) * cell;
+  float r = mix(r0, r1, rnd.y);
+  float dist = length(d);
+  if (kind < 0.5) return 1.0 - smoothstep(r - 0.6, r + 0.6, dist);
+  if (kind < 1.5) { float s = 1.0 - smoothstep(0.0, r, dist); return s * s; }
+  if (dist > r + 1.5) return 0.0;
+  float ang = atan(d.y, d.x) + rnd.y * 6.2832 + u_time * (rnd.x - 0.31) * 0.9;
+  float a6 = mod(ang, PI / 3.0) - PI / 6.0;
+  vec2 l = dist * vec2(cos(a6), abs(sin(a6)));
+  float arm = (1.0 - smoothstep(0.35, 1.15, l.y)) * (1.0 - smoothstep(r - 1.0, r, l.x));
+  vec2 b = vec2(l.x - r * 0.55, l.y);
+  vec2 dir = vec2(0.5, 0.866);
+  float t = clamp(dot(b, dir), 0.0, r * 0.3);
+  float barb = 1.0 - smoothstep(0.3, 1.0, length(b - dir * t));
+  float core = (1.0 - smoothstep(0.0, r * 0.9, dist)) * 0.35;
+  return max(max(arm, barb), core);
 }
 
 void main() {
-  vec2 uv = v_uv;
-  float aspect = u_res.x / max(1.0, u_res.y);
-  vec2 mShift = (u_mouse - 0.5) * vec2(0.08, 0.04);
+  vec2 R = u_res / u_px;
+  vec2 p = gl_FragCoord.xy / u_px;
+  p.y = R.y - p.y;
+  vec2 uv = p / R;
+  float aspect = R.x / max(R.y, 1.0);
 
-  // Глубокий обсидиан с полярным небом и тёплый морозный фарфор
-  vec3 darkSky = mix(vec3(0.022, 0.032, 0.056), vec3(0.038, 0.072, 0.125), smoothstep(0.0, 0.92, uv.y));
-  vec3 lightSky = mix(vec3(0.945, 0.960, 0.985), vec3(0.976, 0.984, 0.996), smoothstep(0.0, 0.95, uv.y));
+  // Северное сияние: три завесы с ярким нижним краем и лучами вверх
+  vec3 aur = vec3(0.0);
+  float haze = 0.0;
+  for (int i = 0; i < 3; i++) {
+    float fi = float(i);
+    float x = uv.x * aspect * (0.9 + fi * 0.35) + fi * 3.7;
+    float edge = 0.17 + 0.075 * fi
+      + 0.07 * sin(x * 1.3 + u_time * 0.11 + fi)
+      + 0.035 * sin(x * 3.1 - u_time * 0.17);
+    float d = uv.y - edge;
+    float rays = 0.45 + 0.55 * noise(vec2(x * 9.0 + u_time * 0.22, fi * 7.0 + u_time * 0.06));
+    float band = exp(-max(-d, 0.0) * 6.5) * exp(-max(d, 0.0) * 55.0) * rays;
+    vec3 tint = mix(vec3(0.10, 0.95, 0.62), vec3(0.45, 0.32, 1.0), clamp(-d * 4.2 + fi * 0.18, 0.0, 1.0));
+    aur += tint * band * (0.33 - 0.065 * fi);
+    haze += band * (0.5 - 0.1 * fi);
+  }
+  aur *= 1.0 + u_pulse * 0.45;
 
-  vec3 darkAurora = vec3(0.0);
-  vec3 lightAurora = vec3(0.0);
-  vec3 starCol = vec3(0.0);
-  float starGlow = 0.0;
-  float band1 = 0.0;
-
-  // Координаты завес сияния и звёздного поля (верхняя область экрана)
-  if (uv.y > 0.16) {
-    vec2 p = vec2((uv.x - 0.5) * aspect * 1.15, uv.y * 1.45) + mShift;
-    float w1 = 0.5 + 0.28 * sin(p.x * 2.1 + u_time * 0.14 + sin(p.y * 2.4 - u_time * 0.09))
-                   + 0.22 * cos(p.x * 3.7 - p.y * 1.9 - u_time * 0.11);
-    float w2 = 0.5 + 0.30 * sin(p.x * 3.1 - u_time * 0.10 + w1 * 1.85)
-                   + 0.20 * cos(p.x * 1.7 + p.y * 2.8 + u_time * 0.08);
-
-    band1 = exp(-pow((uv.y - 0.74 - (w1 - 0.5) * 0.22) * 4.2, 2.0));
-    float band2 = exp(-pow((uv.y - 0.84 - (w2 - 0.5) * 0.18) * 5.0, 2.0));
-    float verticalCurtain = smoothstep(0.18, 0.86, w2) * smoothstep(0.26, 0.96, uv.y);
-
-    vec3 cEmerald = vec3(0.165, 0.835, 0.745);
-    vec3 cIce = vec3(0.220, 0.741, 0.973);
-    vec3 cChampagne = vec3(0.925, 0.815, 0.580);
-
-    darkAurora =
-      cEmerald * band1 * verticalCurtain * 0.36 +
-      cIce * band2 * (0.45 + 0.55 * w1) * 0.28 +
-      cChampagne * exp(-pow((uv.y - 0.87) * 4.4, 2.0)) * (0.35 + 0.65 * w1) * 0.14;
-
-    lightAurora =
-      vec3(0.70, 0.87, 0.98) * band1 * verticalCurtain * 0.15 +
-      vec3(0.94, 0.87, 0.72) * band2 * (0.4 + 0.6 * w1) * 0.12;
-
-    if (uv.y > 0.18) {
-      vec2 starGrid = vec2(uv.x * aspect, uv.y) * 52.0 + mShift * 14.0;
-      vec2 sCell = floor(starGrid);
-      vec2 sLocal = fract(starGrid) - 0.5;
-      float sRand = hash(sCell);
-      float sMask = step(0.965, sRand);
-      if (sMask > 0.5) {
-        vec2 sPos = vec2(hash(sCell + 1.3), hash(sCell + 7.1)) - 0.5;
-        float sDist = length(sLocal - sPos * 0.6);
-        float twinkle = 0.55 + 0.45 * sin(u_time * (1.2 + sRand * 2.4) + sRand * 40.0);
-        starGlow = smoothstep(0.16, 0.0, sDist) * twinkle * smoothstep(0.18, 0.92, uv.y);
-        starCol = mix(vec3(0.76, 0.88, 1.0), vec3(0.98, 0.89, 0.70), step(0.986, sRand));
-      }
-    }
+  // Звёзды в верхней части неба
+  vec2 sc = floor(p / 64.0);
+  vec2 sr = hash2(sc + 91.0);
+  float star = 0.0;
+  if (sr.x < 0.36) {
+    vec2 sp = (sc + 0.15 + 0.7 * hash2(sc * 3.1 + 7.0)) * 64.0;
+    float tw = 0.55 + 0.45 * sin(u_time * (0.6 + sr.y * 1.6) + sr.x * 40.0);
+    star = (1.0 - smoothstep(0.5, 1.5, length(p - sp))) * tw * (0.35 + 0.65 * sr.y);
+    star *= 1.0 - smoothstep(0.4, 0.85, uv.y);
   }
 
-  vec3 darkCol = darkSky + darkAurora + starCol * starGlow * 0.78;
-  vec3 lightCol = lightSky - vec3(0.025, 0.014, 0.0) * (1.0 - band1) * 0.14 + lightAurora * 0.38;
+  // Падающая звезда: голова u_shoot.xy и хвост против движения
+  float shoot = 0.0;
+  if (u_shoot.z > 0.0) {
+    vec2 v = p - u_shoot.xy;
+    float along = clamp(dot(v, -u_shootDir), 0.0, 140.0);
+    float dl = length(v + u_shootDir * along);
+    shoot = (1.0 - along / 140.0) * (1.0 - smoothstep(0.0, 1.8, dl)) * u_shoot.z;
+  }
 
-  fragColor = vec4(mix(lightCol, darkCol, u_dark), 1.0);
-}`;
+  // Снег: мелкая пыль, средние, мягкие хлопья и кристаллы
+  float fine = snow(p, 34.0, u_off[0], 0.6, 1.0, 0.0, 1.0) * 0.32
+             + snow(p, 46.0, u_off[1], 0.8, 1.4, 0.0, 2.0) * 0.4
+             + snow(p, 62.0, u_off[2], 1.1, 1.9, 0.0, 3.0) * 0.52
+             + snow(p, 90.0, u_off[3], 1.5, 2.7, 0.0, 4.0) * 0.6;
+  float soft = snow(p, 140.0, u_off[4], 3.5, 6.0, 1.0, 5.0) * 0.5;
+  float cryst = snow(p, 230.0, u_off[5], 7.0, 11.0, 2.0, 6.0) * 0.75;
 
-  const VS_PTS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec3 a_seed;
-
-uniform float u_time;
-uniform vec2 u_res;
-uniform vec2 u_mouse;
-uniform float u_dpr;
-
-out float v_z;
-out float v_rot;
-out float v_tint;
-out float v_alpha;
-
-void main() {
-  float z = a_pos.z; // 0.15 (близко) .. 1.0 (далеко)
-  float speed = mix(0.16, 0.045, z);
-  float wind = sin(u_time * 0.28 + a_seed.x * 6.2831) * 0.065 * (1.15 - z);
-
-  float y = mod(a_pos.y + 1.2 - u_time * speed, 2.4) - 1.2;
-  float x = mod(a_pos.x + 1.2 + wind + u_time * 0.022 * (1.2 - z), 2.4) - 1.2;
-
-  // 3D-параллакс камеры от положения мыши
-  vec2 parallax = (u_mouse - 0.5) * mix(0.26, 0.03, z);
-  float invZ = 1.0 / (0.35 + z * 1.15);
-  vec2 proj = vec2(x - parallax.x, y + parallax.y) * invZ * 0.85;
-
-  gl_Position = vec4(proj.x, proj.y, z * 0.5, 1.0);
-
-  // Глубина резкости: мягкое дальнее и среднее боке (16–26px), кристаллы и мелкие снежинки
-  float basePx = (z < 0.34)
-    ? mix(21.0, 14.0, (z - 0.15) / 0.19)
-    : (z <= 0.72 ? mix(13.5, 8.0, (z - 0.34) / 0.38) : mix(5.2, 2.6, (z - 0.72) / 0.28));
-  gl_PointSize = clamp(basePx * u_dpr, 2.0, 32.0);
-
-  v_z = z;
-  v_rot = a_seed.y * 6.2831 + u_time * mix(0.75, 0.2, z) * (a_seed.z > 0.5 ? 1.0 : -1.0);
-  v_tint = a_seed.z;
-  v_alpha = mix(0.55, 0.32, z);
-}`;
-
-  const FS_PTS = `#version 300 es
-precision highp float;
-in float v_z;
-in float v_rot;
-in float v_tint;
-in float v_alpha;
-
-uniform float u_dark;
-out vec4 fragColor;
-
-float crystalShape(vec2 p) {
-  float r = length(p);
-  if (r > 0.95) return 0.0;
-  float a = atan(p.y, p.x);
-  // 6 лучей симметрии
-  float sec = mod(a + 3.1415926 / 6.0, 3.1415926 / 3.0) - 3.1415926 / 6.0;
-  vec2 q = vec2(cos(sec), abs(sin(sec))) * r;
-
-  // Основной стержень кристалла
-  float spine = smoothstep(0.085, 0.02, q.y) * smoothstep(0.92, 0.65, q.x);
-  // Боковые ледяные веточки
-  vec2 b1 = q - vec2(0.42, 0.0);
-  float br1 = smoothstep(0.065, 0.015, abs(b1.y - b1.x * 0.85)) * step(0.0, b1.x) * step(b1.x, 0.28);
-  vec2 b2 = q - vec2(0.65, 0.0);
-  float br2 = smoothstep(0.055, 0.012, abs(b2.y - b2.x * 0.85)) * step(0.0, b2.x) * step(b2.x, 0.16);
-  float core = smoothstep(0.18, 0.04, r);
-  return clamp(spine + br1 + br2 + core * 0.6, 0.0, 1.0);
-}
-
-void main() {
-  vec2 p = gl_PointCoord * 2.0 - 1.0;
-  float r = length(p);
-  if (r > 1.0) discard;
-
-  vec3 cChamp = mix(vec3(0.71, 0.54, 0.22), vec3(0.957, 0.875, 0.690), u_dark);
-  vec3 cIce = mix(vec3(0.45, 0.60, 0.78), vec3(0.729, 0.902, 0.992), u_dark);
-  vec3 col = (v_tint > 0.72) ? cChamp : cIce;
-
-  float shape = 0.0;
-  float alphaMul = 1.0;
-  if (v_z < 0.34) {
-    // Крупное расфокусированное боке с мягким кольцом диафрагмы
-    float disc = smoothstep(1.0, 0.42, r);
-    float ring = smoothstep(0.35, 0.76, r) * smoothstep(1.0, 0.78, r) * 0.45;
-    shape = disc * 0.52 + ring;
-    alphaMul = mix(0.24, 0.36, u_dark);
-  } else if (v_z <= 0.72) {
-    float cs = cos(v_rot);
-    float sn = sin(v_rot);
-    vec2 rp = mat2(cs, -sn, sn, cs) * p;
-    shape = crystalShape(rp);
-    alphaMul = mix(0.55, 0.85, u_dark);
+  vec3 rgb;
+  float a;
+  if (u_dark > 0.5) {
+    // Свет складывается с фоном: альфа ноль
+    rgb = aur + vec3(0.86, 0.92, 1.0) * star + vec3(1.0) * shoot;
+    a = 0.0;
+    float fa = clamp(fine + soft + cryst, 0.0, 1.0);
+    rgb = rgb * (1.0 - fa) + vec3(0.95, 0.97, 1.0) * fa;
+    a = fa;
   } else {
-    shape = smoothstep(0.95, 0.12, r);
-    alphaMul = mix(0.35, 0.62, u_dark);
+    // На светлом фоне сияние — пастельная дымка и снег голубой
+    float ha = clamp(haze * 0.42, 0.0, 0.4);
+    vec3 pastel = mix(vec3(0.55, 0.86, 0.95), vec3(0.83, 0.72, 0.98), clamp(uv.x * 1.1 - 0.05 + 0.2 * sin(u_time * 0.05), 0.0, 1.0));
+    rgb = pastel * ha;
+    a = ha;
+    float fa = clamp(fine * 0.95 + soft * 0.8 + cryst, 0.0, 1.0);
+    rgb = rgb * (1.0 - fa) + vec3(0.47, 0.61, 0.84) * fa;
+    a = a * (1.0 - fa) + fa;
   }
-
-  float alpha = shape * v_alpha * alphaMul;
-  if (alpha < 0.01) discard;
-  fragColor = vec4(col, alpha);
+  gl_FragColor = vec4(rgb, a);
 }`;
-
-  function compile(gl, type, src) {
-    const s = gl.createShader(type);
-    if (!s) return null;
-    gl.shaderSource(s, src);
-    gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-      gl.deleteShader(s);
-      return null;
-    }
-    return s;
-  }
-
-  function link(gl, vsSrc, fsSrc) {
-    const vs = compile(gl, gl.VERTEX_SHADER, vsSrc);
-    const fs = compile(gl, gl.FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) return null;
-    const prog = gl.createProgram();
-    if (!prog) return null;
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      gl.deleteProgram(prog);
-      return null;
-    }
-    return prog;
-  }
 
   let canvas = null;
+  let mode = ''; // 'gl' | '2d'
   let gl = null;
-  let ctx2d = null;
-  let mode = 'none'; // 'webgl2' | '2d' | 'none'
-  let isGl = false;
-  let lossBound = false;
+  let glProgram = null;
+  let glUniforms = null;
+  let glLost = false;
+  let ctx = null;
+
   let activeState = false;
   let darkState = true;
-  let reducedState = false;
+  let pausedState = false;
   let w = 0;
   let h = 0;
   let dpr = 1;
   let simTime = 1.6;
-  const pointer = { x: 0.5, y: 0.35 };
-  const pointerGoal = { x: 0.5, y: 0.35 };
+  let fall = 0;
+  let windPx = 0;
+  let pulse = 0;
+  const pointer = { x: 0.5 };
+  const pointerGoal = { x: 0.5 };
+  let shoot = null;
+  let shootAt = 6 + Math.random() * 10;
+  let gustAt = 5 + Math.random() * 6;
+  let gustStart = -100;
+  let gustPower = 0;
   let raf = 0;
   let timer = 0;
   let lastTs = 0;
+  const offsets = new Float32Array(LAYERS.length * 2);
 
-  // WebGL2 ресурсы
-  let bgProg = null;
-  let ptProg = null;
-  let emptyVao = null;
-  let ptVao = null;
-  let ptBuf = null;
-  let uBg = {};
-  let uPt = {};
-
-  // Canvas 2D fallback частицы и кэш градиента/спрайтов
-  let fallbackFlakes = [];
-  let skyGrad = null;
-  let skyDark = null;
-  let bokehSprites = null;
-  let bokehDark = null;
-
-  function initWebGL(el) {
-    let ctx = null;
-    try {
-      ctx = el.getContext('webgl2', {
-        alpha: false,
-        antialias: false,
-        depth: false,
-        preserveDrawingBuffer: true,
-      });
-    } catch { return false; }
-    if (!ctx || (typeof ctx.isContextLost === 'function' && ctx.isContextLost())) return false;
-    const pBg = link(ctx, VS_BG, FS_BG);
-    const pPt = link(ctx, VS_PTS, FS_PTS);
-    if (!pBg || !pPt) return false;
-
-    const vaoEmpty = ctx.createVertexArray();
-    const vaoPt = ctx.createVertexArray();
-    const buf = ctx.createBuffer();
-    if (!vaoEmpty || !vaoPt || !buf) return false;
-
-    const data = new Float32Array(PARTICLE_COUNT * 6);
-    for (let i = 0; i < PARTICLE_COUNT; i++) {
-      const o = i * 6;
-      data[o] = Math.random() * 2.4 - 1.2;
-      data[o + 1] = Math.random() * 2.4 - 1.2;
-      // ~18% крупного ближнего боке, ~52% средних кристаллов, ~30% мелкой снежной пыли
-      const r = Math.random();
-      data[o + 2] = r < 0.18 ? 0.15 + Math.random() * 0.18 : (r < 0.70 ? 0.34 + Math.random() * 0.37 : 0.72 + Math.random() * 0.28);
-      data[o + 3] = Math.random();
-      data[o + 4] = Math.random();
-      data[o + 5] = Math.random();
-    }
-
-    ctx.bindVertexArray(vaoPt);
-    ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
-    ctx.bufferData(ctx.ARRAY_BUFFER, data, ctx.STATIC_DRAW);
-    ctx.enableVertexAttribArray(0);
-    ctx.vertexAttribPointer(0, 3, ctx.FLOAT, false, 24, 0);
-    ctx.enableVertexAttribArray(1);
-    ctx.vertexAttribPointer(1, 3, ctx.FLOAT, false, 24, 12);
-    ctx.bindVertexArray(null);
-
-    gl = ctx;
-    bgProg = pBg;
-    ptProg = pPt;
-    emptyVao = vaoEmpty;
-    ptVao = vaoPt;
-    ptBuf = buf;
-    uBg = {
-      time: gl.getUniformLocation(bgProg, 'u_time'),
-      res: gl.getUniformLocation(bgProg, 'u_res'),
-      mouse: gl.getUniformLocation(bgProg, 'u_mouse'),
-      dark: gl.getUniformLocation(bgProg, 'u_dark'),
-    };
-    uPt = {
-      time: gl.getUniformLocation(ptProg, 'u_time'),
-      res: gl.getUniformLocation(ptProg, 'u_res'),
-      mouse: gl.getUniformLocation(ptProg, 'u_mouse'),
-      dpr: gl.getUniformLocation(ptProg, 'u_dpr'),
-      dark: gl.getUniformLocation(ptProg, 'u_dark'),
-    };
-    // Сброс видеодрайвера или выход из сна отнимают контекст: гасим цикл кадров,
-    // а когда браузер вернёт контекст — собираем небо заново
-    if (!lossBound && typeof el.addEventListener === 'function') {
-      lossBound = true;
-      el.addEventListener('webglcontextlost', (e) => {
-        e.preventDefault(); // без этого браузер контекст не вернёт
-        if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
-        clearTimeout(timer);
-        raf = 0;
-        timer = 0;
-        gl = null;
-        isGl = false;
-        mode = 'none';
-      });
-      el.addEventListener('webglcontextrestored', () => sync(activeState, darkState, reducedState));
-    }
-    mode = 'webgl2';
-    isGl = true;
-    return true;
+  // Небо и гирлянда просыпаются по общей сетке времени (30 раз в секунду) и попадают в один кадр браузера:
+  // иначе два независимых таймера будили бы страницу до 60 раз в секунду
+  function gridDelay() {
+    const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+    let wait = FRAME_MS - (now % FRAME_MS);
+    // Кадр пришёл чуть раньше точки сетки (так бывает на мониторах 120 Гц и выше): ждём следующую точку.
+    // Иначе в каждый шаг попадало бы по два кадра
+    if (wait < 10) wait += FRAME_MS;
+    return Math.max(4, wait - 6);
   }
 
-  function initFallback2d(el) {
-    let ctx = null;
-    try { ctx = el.getContext('2d'); } catch { return false; }
-    if (!ctx) return false;
-    ctx2d = ctx;
-    mode = '2d';
-    isGl = false;
-    fallbackFlakes = Array.from({ length: PARTICLE_COUNT }, (_, idx) => {
-      const r = Math.random();
-      const z = r < 0.18 ? 0.15 + Math.random() * 0.18 : (r < 0.70 ? 0.34 + Math.random() * 0.37 : 0.72 + Math.random() * 0.28);
-      return {
-        x: Math.random(),
-        y: Math.random(),
-        z,
-        phase: Math.random() * 6.2832,
-        rot: Math.random() * 6.2832,
-        rotSpd: (Math.random() - 0.5) * 0.8,
-        champ: idx % 4 === 0,
+  // ── Общая «погода»: ветер, порывы, падающая звезда ──
+  function advanceWeather(dt) {
+    simTime += dt;
+    pointer.x += (pointerGoal.x - pointer.x) * 0.06;
+    pulse *= Math.exp(-dt * 3.2);
+
+    // Порыв ветра раз в 12–26 секунд: плавно нарастает и стихает
+    if (simTime > gustAt) {
+      gustStart = simTime;
+      gustPower = (34 + Math.random() * 46) * (Math.random() < 0.5 ? -1 : 1);
+      gustAt = simTime + 12 + Math.random() * 14;
+    }
+    const gp = (simTime - gustStart) / GUST_SEC;
+    const gustShape = gp > 0 && gp < 1 ? Math.sin(Math.PI * gp) : 0;
+    const gust = gustShape * gustShape * gustPower;
+    const wind =
+      (Math.sin(simTime * 0.075) * 14 + Math.sin(simTime * 0.027 + 1.7) * 7) * 0.5 +
+      (pointer.x - 0.5) * 22 + gust;
+    windPx += wind * dt;
+    fall += dt * (1 + Math.abs(gust) * 0.004);
+
+    if (shoot) {
+      shoot.x += shoot.nx * shoot.speed * dt;
+      shoot.y += shoot.ny * shoot.speed * dt;
+      shoot.life -= dt;
+      if (shoot.life <= 0) {
+        shoot = null;
+        shootAt = simTime + 22 + Math.random() * 36;
+      }
+    } else if (darkState && simTime > shootAt) {
+      const angle = 0.3 + Math.random() * 0.3;
+      const dir = Math.random() < 0.5 ? -1 : 1;
+      shoot = {
+        x: w * (dir > 0 ? 0.1 + Math.random() * 0.5 : 0.4 + Math.random() * 0.5),
+        y: h * (0.03 + Math.random() * 0.2),
+        nx: Math.cos(angle) * dir,
+        ny: Math.sin(angle),
+        speed: 540,
+        life: 0.9,
+        max: 0.9,
       };
-    });
+    }
+    return wind;
+  }
+
+  // ── WebGL ──
+  function compile(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(shader);
+      gl.deleteShader(shader);
+      throw new Error(log || 'shader');
+    }
+    return shader;
+  }
+
+  function buildGl() {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERT));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAG));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || 'link');
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(program, 'a_pos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.useProgram(program);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    glProgram = program;
+    glUniforms = {};
+    for (const name of ['u_res', 'u_px', 'u_time', 'u_dark', 'u_pulse', 'u_off', 'u_shoot', 'u_shootDir']) {
+      glUniforms[name] = gl.getUniformLocation(program, name);
+    }
+    if (canvas && canvas.width > 0 && canvas.height > 0) gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+
+  function tryGl(el) {
+    const opts = {
+      alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
+      powerPreference: 'low-power', preserveDrawingBuffer: false,
+    };
+    let context = null;
+    try { context = el.getContext('webgl2', opts) || el.getContext('webgl', opts); } catch { context = null; }
+    if (!context || typeof context.createShader !== 'function') return false;
+    gl = context;
+    try {
+      buildGl();
+    } catch {
+      gl = null;
+      glProgram = null;
+      return false;
+    }
+    if (typeof el.addEventListener === 'function') {
+      el.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        glLost = true;
+        haltLoop();
+      });
+      el.addEventListener('webglcontextrestored', () => {
+        glLost = false;
+        try { buildGl(); } catch { return; }
+        if (activeState) sync(true, darkState, pausedState);
+      });
+    }
     return true;
   }
 
-  function makeBokehSprite(rgb) {
+  function drawGl() {
+    if (!gl || glLost || !glProgram) return;
+    for (let i = 0; i < LAYERS.length; i++) {
+      const L = LAYERS[i];
+      const ox = (windPx * L.depth) / L.cell;
+      const oy = (fall * L.speed) / L.cell;
+      offsets[i * 2] = ((ox % WRAP) + WRAP) % WRAP;
+      offsets[i * 2 + 1] = oy % WRAP;
+    }
+    gl.uniform2f(glUniforms.u_res, canvas.width, canvas.height);
+    gl.uniform1f(glUniforms.u_px, dpr);
+    gl.uniform1f(glUniforms.u_time, simTime);
+    gl.uniform1f(glUniforms.u_dark, darkState ? 1 : 0);
+    gl.uniform1f(glUniforms.u_pulse, pulse);
+    gl.uniform2fv(glUniforms.u_off, offsets);
+    if (shoot) {
+      const k = 1 - shoot.life / shoot.max;
+      gl.uniform4f(glUniforms.u_shoot, shoot.x, shoot.y, Math.sin(Math.PI * k), 0);
+      gl.uniform2f(glUniforms.u_shootDir, shoot.nx, shoot.ny);
+    } else {
+      gl.uniform4f(glUniforms.u_shoot, 0, 0, 0, 0);
+      gl.uniform2f(glUniforms.u_shootDir, 1, 0);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ── Canvas 2D: запасной вариант без шейдера ──
+  const MAX_FLAKES = 1800;
+  const MAX_STARS = 90;
+  const DEPTH_2D = [0.35, 0.7, 1.15];
+  let flakes = [];
+  let stars = [];
+  let flakeColor = '#f3f8ff';
+  let sprite = null;
+  let paletteKey = '';
+
+  function makeFlake(width, height) {
+    const depth = Math.random();
+    const layer = depth < 0.42 ? 0 : depth < 0.8 ? 1 : 2;
+    return {
+      x: Math.random() * width,
+      y: Math.random() * height,
+      layer,
+      radius: [0.5, 1.15, 3.4][layer] + Math.random() * [0.5, 0.9, 2.4][layer],
+      alpha: [0.2, 0.34, 0.36][layer] + Math.random() * 0.16,
+      speed: [9, 19, 34][layer] + Math.random() * [5, 9, 14][layer],
+      phase: Math.random() * Math.PI * 2,
+      frequency: 0.22 + Math.random() * 0.28,
+      rotation: Math.random() * Math.PI * 2,
+      spin: (Math.random() - 0.5) * 0.3,
+      crystal: layer === 2 && Math.random() < 0.4,
+    };
+  }
+
+  function makeStar(width, height) {
+    return {
+      x: Math.random() * width,
+      y: Math.random() * height * 0.72,
+      size: Math.random() < 0.18 ? 1.8 : 1.1,
+      alpha: 0.25 + Math.random() * 0.5,
+      speed: 0.5 + Math.random() * 1.4,
+      phase: Math.random() * Math.PI * 2,
+      warm: Math.random() < 0.25,
+    };
+  }
+
+  // Передние хлопья — готовая картинка: ночью светлый мягкий шарик, днём голубоватый
+  function makeSoftSprite(dark, pixelRatio) {
     if (typeof document.createElement !== 'function') return null;
     const c = document.createElement('canvas');
     if (!c || typeof c.getContext !== 'function') return null;
-    c.width = 32;
-    c.height = 32;
-    const bctx = c.getContext('2d');
-    if (!bctx) return null;
-    const g = bctx.createRadialGradient(16, 16, 3, 16, 16, 15);
-    g.addColorStop(0, `rgba(${rgb},0.16)`);
-    g.addColorStop(0.75, `rgba(${rgb},0.22)`);
-    g.addColorStop(1, `rgba(${rgb},0)`);
-    bctx.fillStyle = g;
-    bctx.beginPath();
-    bctx.arc(16, 16, 15, 0, 6.2832);
-    bctx.fill();
+    const size = Math.max(4, Math.round(32 * pixelRatio));
+    c.width = size;
+    c.height = size;
+    const sctx = c.getContext('2d');
+    if (!sctx) return null;
+    const radius = size / 2;
+    const light = sctx.createRadialGradient(radius, radius, 0, radius, radius, radius);
+    if (dark) {
+      light.addColorStop(0, 'rgba(243,248,255,1)');
+      light.addColorStop(0.22, 'rgba(243,248,255,.9)');
+      light.addColorStop(1, 'rgba(243,248,255,0)');
+    } else {
+      light.addColorStop(0, 'rgba(146,180,226,.95)');
+      light.addColorStop(0.3, 'rgba(146,180,226,.7)');
+      light.addColorStop(1, 'rgba(146,180,226,0)');
+    }
+    sctx.fillStyle = light;
+    sctx.fillRect(0, 0, size, size);
     return c;
   }
 
-  function ensureBokehSprites() {
-    if (bokehSprites && bokehDark === darkState) return bokehSprites;
-    bokehDark = darkState;
-    const champRgb = darkState ? '244,223,176' : '180,140,65';
-    const iceRgb = darkState ? '186,230,253' : '125,155,190';
-    bokehSprites = { champ: makeBokehSprite(champRgb), ice: makeBokehSprite(iceRgb) };
-    return bokehSprites;
+  function readPalette() {
+    const key = `${darkState ? 'd' : 'l'}@${dpr}`;
+    if (paletteKey === key && sprite) return;
+    paletteKey = key;
+    flakeColor = darkState ? '#f3f8ff' : '#7fa3d6';
+    sprite = makeSoftSprite(darkState, dpr);
   }
 
-  function resize() {
-    if (!canvas) return;
-    w = Math.max(1, window.innerWidth || 1280);
-    h = Math.max(1, window.innerHeight || 800);
-    const pixels = Math.max(1, w * h);
-    dpr = pixels > 921600 ? Math.max(0.5, Math.sqrt(921600 / pixels)) : 1;
-    const pw = Math.max(1, Math.round(w * dpr));
-    const ph = Math.max(1, Math.round(h * dpr));
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw;
-      canvas.height = ph;
-    }
-    if (gl) {
-      gl.viewport(0, 0, pw, ph);
-    } else if (ctx2d) {
-      ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-      skyGrad = null;
-      skyDark = null;
-    }
-  }
-
-  function drawWebGL() {
-    const dk = darkState ? 1.0 : 0.0;
-    gl.disable(gl.BLEND);
-    gl.useProgram(bgProg);
-    gl.bindVertexArray(emptyVao);
-    gl.uniform1f(uBg.time, simTime);
-    gl.uniform2f(uBg.res, canvas.width, canvas.height);
-    gl.uniform2f(uBg.mouse, pointer.x, pointer.y);
-    gl.uniform1f(uBg.dark, dk);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, darkState ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
-    gl.useProgram(ptProg);
-    gl.bindVertexArray(ptVao);
-    gl.uniform1f(uPt.time, simTime);
-    gl.uniform2f(uPt.res, canvas.width, canvas.height);
-    gl.uniform2f(uPt.mouse, pointer.x, pointer.y);
-    gl.uniform1f(uPt.dpr, dpr);
-    gl.uniform1f(uPt.dark, dk);
-    gl.drawArrays(gl.POINTS, 0, PARTICLE_COUNT);
-    gl.bindVertexArray(null);
-  }
-
-  function draw2d(dt) {
-    ctx2d.clearRect(0, 0, w, h);
-    if (!skyGrad || skyDark !== darkState) {
-      skyDark = darkState;
-      const g = ctx2d.createLinearGradient(0, 0, 0, h);
-      if (darkState) {
-        g.addColorStop(0, '#050911');
-        g.addColorStop(1, '#0a1423');
-      } else {
-        g.addColorStop(0, '#eef4fb');
-        g.addColorStop(1, '#f7fafe');
+  function drawCrystal(c, x, y, radius, rotation) {
+    c.save();
+    c.translate(x, y);
+    c.rotate(rotation);
+    c.lineWidth = 0.8;
+    c.lineCap = 'round';
+    c.beginPath();
+    for (let ray = 0; ray < 6; ray++) {
+      const angle = (ray * Math.PI) / 3;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      c.moveTo(0, 0);
+      c.lineTo(cos * radius, sin * radius);
+      for (const side of [-1, 1]) {
+        const branchAngle = angle + (side * Math.PI) / 3;
+        const bx = cos * radius * 0.56;
+        const by = sin * radius * 0.56;
+        c.moveTo(bx, by);
+        c.lineTo(bx + Math.cos(branchAngle) * radius * 0.26, by + Math.sin(branchAngle) * radius * 0.26);
       }
-      skyGrad = g;
     }
-    ctx2d.fillStyle = skyGrad;
-    ctx2d.fillRect(0, 0, w, h);
+    c.stroke();
+    c.restore();
+  }
 
-    const mx = (pointer.x - 0.5) * 40;
-    const aur = ctx2d.createRadialGradient(w * 0.45 + mx, h * 0.14, 20, w * 0.5, h * 0.16, w * 0.65);
-    aur.addColorStop(0, darkState ? 'rgba(45,212,191,0.16)' : 'rgba(186,230,253,0.22)');
-    aur.addColorStop(0.5, darkState ? 'rgba(56,189,248,0.10)' : 'rgba(230,204,146,0.12)');
-    aur.addColorStop(1, 'transparent');
-    ctx2d.fillStyle = aur;
-    ctx2d.fillRect(0, 0, w, h * 0.55);
-
-    const sprites = ensureBokehSprites();
-    const wind = Math.sin(simTime * 0.35) * 0.014;
-    for (const f of fallbackFlakes) {
-      f.phase += dt;
-      f.rot += f.rotSpd * dt;
-      f.y += dt * (0.045 + (1 - f.z) * 0.08);
-      f.x += (wind + Math.sin(f.phase) * 0.008) * dt;
-      if (f.y > 1.05) { f.y = -0.05; f.x = Math.random(); }
-      if (f.x > 1.05) f.x = -0.05;
-      else if (f.x < -0.05) f.x = 1.05;
-
-      const px = f.x * w + (pointer.x - 0.5) * (1 - f.z) * 55;
-      const py = f.y * h + (pointer.y - 0.5) * (1 - f.z) * 28;
-      if (f.z < 0.34) {
-        const rad = 6 + (0.34 - f.z) * 26;
-        const spr = f.champ ? sprites.champ : sprites.ice;
-        if (spr) {
-          ctx2d.drawImage(spr, px - rad, py - rad, rad * 2, rad * 2);
-        } else {
-          ctx2d.globalAlpha = 0.2;
-          ctx2d.fillStyle = f.champ ? (darkState ? '#f4dfb0' : '#b48c41') : (darkState ? '#bae6fd' : '#7d9bbe');
-          ctx2d.beginPath();
-          ctx2d.arc(px, py, rad, 0, 6.2832);
-          ctx2d.fill();
+  function draw2d() {
+    if (!ctx || w <= 0 || h <= 0) return;
+    ctx.clearRect(0, 0, w, h);
+    if (darkState) {
+      for (const warm of [false, true]) {
+        ctx.fillStyle = warm ? '#ffe6bd' : '#dce9ff';
+        for (let i = 0; i < stars.length; i++) {
+          const s = stars[i];
+          if (s.warm !== warm) continue;
+          ctx.globalAlpha = s.alpha * (0.55 + 0.45 * Math.sin(simTime * s.speed + s.phase));
+          ctx.fillRect(s.x, s.y, s.size, s.size);
         }
-      } else {
-        ctx2d.globalAlpha = 0.28 + (1 - f.z) * 0.45;
-        ctx2d.fillStyle = f.champ ? (darkState ? '#f1dca7' : '#b78934') : (darkState ? '#e2eefb' : '#7490b3');
-        ctx2d.beginPath();
-        ctx2d.arc(px, py, 1.1 + (1 - f.z) * 2.2, 0, 6.2832);
-        ctx2d.fill();
+      }
+      if (shoot) {
+        const fade = Math.sin(Math.PI * (1 - shoot.life / shoot.max));
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineCap = 'round';
+        for (let s = 0; s < 8; s++) {
+          const a0 = s / 8;
+          const a1 = (s + 1) / 8;
+          ctx.globalAlpha = fade * (1 - a0) * 0.85;
+          ctx.lineWidth = 1.7 * (1 - a0) + 0.3;
+          ctx.beginPath();
+          ctx.moveTo(shoot.x - shoot.nx * 130 * a0, shoot.y - shoot.ny * 130 * a0);
+          ctx.lineTo(shoot.x - shoot.nx * 130 * a1, shoot.y - shoot.ny * 130 * a1);
+          ctx.stroke();
+        }
       }
     }
-    ctx2d.globalAlpha = 1;
+    ctx.fillStyle = flakeColor;
+    ctx.strokeStyle = flakeColor;
+    const nearScale = darkState ? 1 : 1.25;
+    const farScale = darkState ? 1 : 0.85;
+    for (let i = 0; i < flakes.length; i++) {
+      const f = flakes[i];
+      if (f.crystal) {
+        ctx.globalAlpha = Math.min(1, f.alpha * 1.5);
+        drawCrystal(ctx, f.x, f.y, f.radius * 1.25, f.rotation);
+      } else if (f.layer === 2 && sprite) {
+        const r = f.radius * 2.1;
+        ctx.globalAlpha = Math.min(1, f.alpha * nearScale);
+        ctx.drawImage(sprite, f.x - r, f.y - r, r * 2, r * 2);
+      } else {
+        ctx.globalAlpha = f.alpha * farScale;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function advance2d(dt, wind) {
+    for (let i = 0; i < flakes.length; i++) {
+      const f = flakes[i];
+      const depth = DEPTH_2D[f.layer];
+      f.y += f.speed * dt;
+      f.x += (wind * depth + Math.sin(simTime * f.frequency + f.phase) * (2 + 3 * depth)) * dt;
+      f.rotation += dt * f.spin;
+      if (f.y > h + f.radius * 3) {
+        f.y = -f.radius * 3;
+        f.x = Math.random() * w;
+      }
+      if (f.x > w + 16) f.x = -16;
+      if (f.x < -16) f.x = w + 16;
+    }
+  }
+
+  // ── Общее ──
+  function resize() {
+    if (!canvas || !mode) return;
+    const nextW = Math.max(1, window.innerWidth || 1280);
+    const nextH = Math.max(1, window.innerHeight || 800);
+    const nextDpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const pw = Math.max(1, Math.round(nextW * nextDpr));
+    const ph = Math.max(1, Math.round(nextH * nextDpr));
+    if (nextW === w && nextH === h && nextDpr === dpr && canvas.width === pw && canvas.height === ph) {
+      if (mode === '2d') readPalette();
+      return;
+    }
+    const oldW = w || nextW;
+    const oldH = h || nextH;
+    w = nextW;
+    h = nextH;
+    dpr = nextDpr;
+    canvas.width = pw;
+    canvas.height = ph;
+    shoot = null;
+    if (mode === 'gl') {
+      if (gl && !glLost) gl.viewport(0, 0, pw, ph);
+      return;
+    }
+    if (typeof ctx.setTransform === 'function') ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (let i = 0; i < flakes.length; i++) {
+      flakes[i].x *= w / oldW;
+      flakes[i].y *= h / oldH;
+    }
+    const count = Math.min(MAX_FLAKES, Math.round((w * h * 13) / 100000));
+    if (flakes.length > count) {
+      const kept = [];
+      const step = flakes.length / count;
+      for (let i = 0; i < count; i++) kept.push(flakes[Math.floor(i * step)]);
+      flakes = kept;
+    }
+    while (flakes.length < count) flakes.push(makeFlake(w, h));
+    flakes.sort((a, b) => a.layer - b.layer);
+    stars = Array.from({ length: Math.min(MAX_STARS, Math.round((w * h) / 22000)) }, () => makeStar(w, h));
+    paletteKey = '';
+    readPalette();
   }
 
   function ensureInit() {
-    if (mode !== 'none') return true;
-    const el = App.byId('festive-canvas');
+    if (mode) return true;
+    let el = App.byId('festive-canvas');
     if (!el || typeof el.getContext !== 'function') return false;
+    if (tryGl(el)) {
+      canvas = el;
+      mode = 'gl';
+      return true;
+    }
+    let c = null;
+    try { c = el.getContext('2d'); } catch { c = null; }
+    if (!c && typeof el.cloneNode === 'function' && el.parentNode) {
+      // Холст уже отдал WebGL-контекст и не даст 2D: берём чистую копию
+      const fresh = el.cloneNode(false);
+      el.parentNode.replaceChild(fresh, el);
+      el = fresh;
+      try { c = el.getContext('2d'); } catch { c = null; }
+    }
+    if (!c) return false;
     canvas = el;
-    if (!initWebGL(el)) initFallback2d(el);
-    return mode !== 'none';
+    ctx = c;
+    mode = '2d';
+    return true;
   }
 
-  // shortcut: simTime растёт без сброса; через несколько суток непрерывного показа float в шейдере
-  // начнёт шагать крупнее кадра. Заметят дёрганье снега — сбрасывать время на целом периоде.
+  function draw() {
+    if (mode === 'gl') drawGl();
+    else if (mode === '2d') draw2d();
+  }
+
   function frame(ts) {
     raf = 0;
-    if (!activeState || reducedState || document.hidden || mode === 'none') return;
-    // Следующий кадр — по таймеру: опрос rAF будил бы страницу на каждом кадре экрана ради пропуска
+    if (!activeState || pausedState || document.hidden || !mode || glLost) return;
     timer = setTimeout(() => {
       timer = 0;
-      if (!raf) raf = requestAnimationFrame(frame);
-    }, FRAME_MS - 8);
-    const dt = lastTs ? Math.min(0.1, (ts - lastTs) / 1000) : 0;
+      if (!raf && activeState && !pausedState && !document.hidden) {
+        raf = requestAnimationFrame(frame);
+      }
+    }, gridDelay());
+    const dt = lastTs ? Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000)) : 0.016;
     lastTs = ts;
-    simTime += dt;
-    pointer.x += (pointerGoal.x - pointer.x) * 0.06;
-    pointer.y += (pointerGoal.y - pointer.y) * 0.06;
-    if (mode === 'webgl2') drawWebGL();
-    else draw2d(dt);
+    const wind = advanceWeather(dt);
+    if (mode === '2d') advance2d(dt, wind);
+    draw();
   }
 
-  function stop() {
+  function haltLoop() {
     if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
     clearTimeout(timer);
     raf = 0;
     timer = 0;
+    lastTs = 0;
+  }
+
+  function stop() {
+    haltLoop();
     activeState = false;
-    if (gl) {
+    if (mode === '2d' && ctx && w > 0 && h > 0) ctx.clearRect(0, 0, w, h);
+    if (mode === 'gl' && gl && !glLost) {
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
-    } else if (ctx2d) {
-      ctx2d.clearRect(0, 0, w, h);
     }
   }
 
-  function sync(active, dark, reduced) {
+  // paused — оставить один неподвижный кадр. Праздничный слой паузу не просит: снег идёт и в окне без фокуса
+  function sync(active, dark, paused) {
     darkState = !!dark;
-    reducedState = !!reduced;
+    pausedState = !!paused;
     if (!active) {
       stop();
       return;
@@ -557,18 +621,19 @@ void main() {
     if (!ensureInit()) return;
     activeState = true;
     resize();
-    if (mode === 'webgl2') drawWebGL();
-    else if (mode === '2d') draw2d(0);
-    if (!reducedState && !raf && !timer && typeof requestAnimationFrame === 'function') {
+    draw();
+    if (pausedState || document.hidden || glLost) {
+      haltLoop();
+      return;
+    }
+    if (!raf && !timer && typeof requestAnimationFrame === 'function') {
       lastTs = 0;
       raf = requestAnimationFrame(frame);
     }
   }
 
-  // Курсор сдвигает небо вполсилы и с запаздыванием: глубина без суеты
-  function setPointer(x, y) {
+  function setPointer(x) {
     pointerGoal.x = 0.5 + (Math.max(0, Math.min(1, x)) - 0.5) * 0.5;
-    pointerGoal.y = 0.5 + (Math.max(0, Math.min(1, y)) - 0.5) * 0.5;
   }
 
   App.festiveGL = {
@@ -576,6 +641,8 @@ void main() {
     stop,
     resize,
     setPointer,
-    isWebGL: () => isGl,
+    // Гирлянда сообщает о ноте или ударе: сияние на миг разгорается
+    pulse: (v) => { pulse = Math.max(pulse, Math.max(0, Math.min(1, Number(v) || 0))); },
+    isWebGL: () => mode === 'gl',
   };
 })();

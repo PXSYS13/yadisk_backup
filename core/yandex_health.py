@@ -23,6 +23,8 @@ from statistics import median
 
 import requests
 
+from utils import replace_with_retry, to_long_path
+
 PROBE_INTERVAL_SEC = 60
 HISTORY_SEC = 24 * 3600
 # Журнал обрезается до суток истории при запуске и раз в столько секунд работы
@@ -244,12 +246,12 @@ class HealthMonitor:
         (сотни мегабайт), а журнал читается при каждом запуске и уходит в отчёт для поддержки."""
         tmp = f"{self._log_path}.tmp"
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
+            with open(to_long_path(tmp), "w", encoding="utf-8") as f:
                 f.writelines(lines)
-            os.replace(tmp, self._log_path)
+            replace_with_retry(tmp, self._log_path)
         except OSError:
             try:
-                os.remove(tmp)
+                os.remove(to_long_path(tmp))
             except OSError:
                 pass
 

@@ -553,10 +553,10 @@ class State:
         Остальные назначенные пути внутри папки не пересчитываются; новые строки получают
         имена по правилу 2.3.1 (см. resolve_local_path).
         """
-        root = os.path.normcase(os.path.abspath(download_dir)).rstrip("\\/")
+        root = path_key(os.path.abspath(download_dir)).rstrip("\\/")
 
         def under_root(path: str) -> bool:
-            n = os.path.normcase(os.path.abspath(path))
+            n = path_key(os.path.abspath(path))
             return n == root or n.startswith(root + os.sep)
 
         # Читаем состояние и считаем новые пути ВНЕ write-транзакции: на 300k файлов и

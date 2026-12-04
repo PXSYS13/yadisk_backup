@@ -21,7 +21,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from utils import replace_with_retry, to_long_path
+from utils import _strip_long_prefix, replace_with_retry, to_long_path
 from webapp import config, paths
 from webapp.db_predicates import connect_ro
 
@@ -50,14 +50,6 @@ def _ensure_heif_opener() -> None:
         except ImportError:
             pass
         _heif_registered = True
-
-
-def _strip_long_prefix(path: str) -> str:
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
 
 
 def _unlink_if_exists(path: str | os.PathLike) -> None:

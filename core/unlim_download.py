@@ -9,10 +9,10 @@
 2026 Яндекс отдаёт его пустым, а из того, что он отдаёт, берутся только файлы безлимита.
 
 CLI:
-  python unlim_download.py --collect       # собрать список безлимита
-  python unlim_download.py --status        # показать статус БД
-  python unlim_download.py --retry-failed  # вернуть упавшие и зависшие в очередь
-  python unlim_download.py --verify        # все ли скачанные файлы на месте, размер и MD5
+  uv run core/unlim_download.py --collect       # собрать список безлимита
+  uv run core/unlim_download.py --status        # показать статус БД
+  uv run core/unlim_download.py --retry-failed  # вернуть упавшие и зависшие в очередь
+  uv run core/unlim_download.py --verify        # все ли скачанные файлы на месте, размер и MD5
 """
 
 from __future__ import annotations

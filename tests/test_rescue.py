@@ -794,3 +794,38 @@ def test_run_awake_log_does_not_leak_account_login(rescue, monkeypatch):
     assert all("secret_ivan_login" not in line for line in rescue.log)
     assert any("Ключ работает" in line for line in rescue.log)
 
+
+def test_rescue_log_event_thread_safety_and_halt_clears_wait_state(rescue, tmp_path, monkeypatch):
+    """_log/_event безопасны под нагрузкой потоков, а _halt_for_disk ставит _stop_evt и чистит retry-поля."""
+    errors = []
+
+    def worker(idx):
+        try:
+            for i in range(40):
+                rescue._log(f"t{idx}-{i}")
+                rescue._event("disk", "info", f"e{idx}-{i}")
+                rescue.status()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert errors == []
+
+    monkeypatch.setattr(webapp.rescue.config, "get_config", lambda: {"download_dir": str(tmp_path)})
+    monkeypatch.setattr(webapp.rescue, "free_space", lambda p, fresh=False: {"free": 0})
+    monkeypatch.setattr(webapp.rescue, "stop_and_wait", lambda tasks: None)
+    monkeypatch.setattr(webapp.rescue, "release_orphaned_unlim", lambda: 0)
+    b = rescue.branches["disk"]
+    b.state = "waiting"
+    b.next_retry_at = 123456.0
+    b.wait_kind = "outage"
+    rescue.branches["unlim"].state = "off"
+    rescue._halt_for_disk()
+    assert rescue._stop_evt.is_set()
+    assert b.state == "needs_action" and b.action == "free_space"
+    assert b.next_retry_at is None and b.wait_kind is None
+

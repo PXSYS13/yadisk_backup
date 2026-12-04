@@ -11,6 +11,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from typing import Callable
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
@@ -46,24 +47,29 @@ _SECRET_PATTERNS = (
 )
 
 
-def _scrub_home_paths(text: str) -> str:
-    """Заменяет путь домашней папки пользователя на <HOME> (включая прямые и JSON-экранированные слеши)."""
+def _home_re() -> re.Pattern[str] | None:
+    """Компилирует регулярку домашней папки для замены на <HOME>."""
     try:
         home = str(Path.home())
     except (RuntimeError, OSError):
-        return text
+        return None
     if not home or home in ("/", "\\"):
-        return text
+        return None
     variants: list[str] = []
     for cand in (home, home.replace("\\", "/"), home.replace("\\", "\\\\")):
         if cand and cand not in variants:
             variants.append(cand)
     variants.sort(key=len, reverse=True)
+    if not variants:
+        return None
     flags = re.IGNORECASE if utils.IS_WINDOWS else 0
-    out = text
-    for variant in variants:
-        out = re.sub(re.escape(variant), "<HOME>", out, flags=flags)
-    return out
+    return re.compile("|".join(re.escape(v) for v in variants), flags=flags)
+
+
+def _scrub_home_paths(text: str) -> str:
+    """Заменяет путь домашней папки пользователя на <HOME> (включая прямые и JSON-экранированные слеши)."""
+    pat = _home_re()
+    return pat.sub("<HOME>", text) if pat is not None else text
 
 
 def _cached_account_secrets() -> tuple[str, ...]:
@@ -87,34 +93,40 @@ def _cached_account_secrets() -> tuple[str, ...]:
     return tuple(out)
 
 
-def _cached_login() -> str | None:
-    """Последний известный логин Яндекса из кэша проверки ключа — чтобы вырезать его из отчёта."""
-    with access._token_cache_lock:
-        data = access._token_check_cache.get("data")
-    if not isinstance(data, dict):
-        return None
-    raw = data.get("login") or (data.get("account") or {}).get("login")
-    if isinstance(raw, str):
-        clean = raw.strip()
-        if len(clean) >= 2:
-            return clean
-    return None
-
-
-def _scrub_support_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
-    """Убирает подписанные ссылки, секреты (токены, куки, uid), логин/имя Яндекса и путь <HOME>."""
-    out = utils.scrub_urls(text)
-    for pattern, repl in _SECRET_PATTERNS:
-        out = pattern.sub(repl, out)
-    out = _scrub_home_paths(out)
+def _secrets_re(extra_secrets: tuple[str, ...] = ()) -> re.Pattern[str] | None:
+    """Компилирует регулярку секретов (логинов/имён) один раз на отчёт."""
     secrets_to_hide: list[str] = [s for s in extra_secrets if isinstance(s, str) and len(s) >= 2]
     for secret in _cached_account_secrets():
         if secret not in secrets_to_hide:
             secrets_to_hide.append(secret)
+    if not secrets_to_hide:
+        return None
     secrets_to_hide.sort(key=len, reverse=True)
-    for secret in secrets_to_hide:
-        out = re.sub(rf"(?i)(?<!\w){re.escape(secret)}(?!\w)", "<REDACTED>", out)
-    return out
+    joined = "|".join(re.escape(s) for s in secrets_to_hide)
+    return re.compile(rf"(?i)(?<!\w)(?:{joined})(?!\w)")
+
+
+def _make_support_scrubber(*, extra_secrets: tuple[str, ...] = ()) -> Callable[[str], str]:
+    """Готовит предкомпилированную функцию очистки строк для сборки архива логов."""
+    home_pat = _home_re()
+    sec_pat = _secrets_re(extra_secrets)
+
+    def _scrub(text: str) -> str:
+        out = utils.scrub_urls(text)
+        for pattern, repl in _SECRET_PATTERNS:
+            out = pattern.sub(repl, out)
+        if home_pat is not None:
+            out = home_pat.sub("<HOME>", out)
+        if sec_pat is not None:
+            out = sec_pat.sub("<REDACTED>", out)
+        return out
+
+    return _scrub
+
+
+def _scrub_support_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Убирает подписанные ссылки, секреты (токены, куки, uid), логин/имя Яндекса и путь <HOME>."""
+    return _make_support_scrubber(extra_secrets=extra_secrets)(text)
 
 
 def log_path(name: str) -> Path:
@@ -252,15 +264,16 @@ def build_support_bundle() -> Path:
     fd, tmp_name = tempfile.mkstemp(prefix=".bundle-", suffix=".tmp", dir=str(paths.LOG_DIR))
     os.close(fd)
     tmp = Path(tmp_name)
+    scrubber = _make_support_scrubber()
     try:
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             for entry in list_logs():
                 try:
-                    _add_scrubbed(zf, paths.LOG_DIR / entry["name"], entry["name"])
+                    _add_scrubbed(zf, paths.LOG_DIR / entry["name"], entry["name"], scrub=scrubber)
                 except OSError as e:
                     log.warning("пропущен журнал %s при сборке отчёта: %s", entry["name"], e)
             info = json.dumps(support_info(), ensure_ascii=False, indent=2, default=str)
-            zf.writestr("support-info.json", _scrub_support_text(info))
+            zf.writestr("support-info.json", scrubber(info))
         os.replace(tmp, bundle)
     finally:
         if tmp.exists():
@@ -272,7 +285,13 @@ def build_support_bundle() -> Path:
     return bundle
 
 
-def _add_scrubbed(zf: zipfile.ZipFile, path: Path, name: str) -> None:
+def _add_scrubbed(
+    zf: zipfile.ZipFile,
+    path: Path,
+    name: str,
+    *,
+    scrub: Callable[[str], str] = _scrub_support_text,
+) -> None:
     """Журнал в архив построчно, без путей, параметров ссылок и секретов.
 
     Подписанная ссылка на файл Яндекса — сама по себе доступ к нему; журналы прежних версий
@@ -283,7 +302,7 @@ def _add_scrubbed(zf: zipfile.ZipFile, path: Path, name: str) -> None:
     entry.compress_type = zf.compression
     with open(path, "rb") as src, zf.open(entry, "w") as dst:
         for line in src:
-            dst.write(_scrub_support_text(line.decode("utf-8", errors="replace")).encode("utf-8"))
+            dst.write(scrub(line.decode("utf-8", errors="replace")).encode("utf-8"))
 
 
 @router.get("/api/logs")

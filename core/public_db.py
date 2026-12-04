@@ -11,8 +11,8 @@ from datetime import datetime, timezone
 from file_dates import apply_folder_dates, plausible
 from utils import (
     LINKS_DIRNAME,
+    remote_parts,
     remove_preview,
-    resolve_local_path,
     sanitize_component,
     sqlite_tx,
     to_long_path,
@@ -307,11 +307,17 @@ def _apply_link_folder_dates(conn: sqlite3.Connection, download_dir: str) -> int
                 mod = em if em is not None else (fb[1] if fb else None)
                 if cr is None and mod is None:
                     continue
-                if rel in ("/", root_path):
-                    local_dir = base
+                if rel == "/":
+                    pairs.append((base, cr, mod))
+                elif rel == root_path:
+                    pairs.append((base, cr, mod))
+                    _, clean_parts = remote_parts(root_path)
+                    if clean_parts:
+                        pairs.append((os.path.join(base, *clean_parts), cr, mod))
                 else:
-                    local_dir = resolve_local_path(base, rel)
-                pairs.append((local_dir, cr, mod))
+                    _, clean_parts = remote_parts(rel)
+                    local_dir = os.path.join(base, *clean_parts) if clean_parts else base
+                    pairs.append((local_dir, cr, mod))
         return apply_folder_dates(pairs)
     except Exception as e:  # noqa: BLE001 — даты папок не должны ломать раунд
         log.warning("даты папок ссылок: %s", e)
