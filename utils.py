@@ -557,12 +557,13 @@ def ensure_dir(path: str | os.PathLike) -> None:
     os.makedirs(to_long_path(str(path)), exist_ok=True)
 
 
-def to_long_path(path: str) -> str:
+def to_long_path(path: str | os.PathLike[str]) -> str:
     r"""Для Windows — добавляет префикс \\?\ если путь длинный.
-    На других платформах возвращает как есть.
+    На других платформах возвращает тот же путь строкой.
     """
     if not IS_WINDOWS:
-        return path
+        # Всегда строка, как и на Windows: с Path вызывающий код падал на .startswith (миниатюры — ошибка 500)
+        return os.fspath(path)
     abs_path = os.path.abspath(path)
     if len(abs_path) < WIN_LONG_PATH_THRESHOLD:
         return abs_path

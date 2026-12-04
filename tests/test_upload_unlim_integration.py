@@ -442,9 +442,14 @@ def test_upload_state_init_cache_path_key_and_zero_inode(
     real_stat = os.stat
 
     class _ZeroInoStat:
+        """Настоящий результат os.stat, только st_ino == 0: pathlib, sqlite и сам pytest читают остальные поля."""
+
         def __init__(self, orig: os.stat_result) -> None:
-            self.st_dev = orig.st_dev
+            self._orig = orig
             self.st_ino = 0
+
+        def __getattr__(self, name: str):
+            return getattr(self._orig, name)
 
     db.unlink()
     db.write_bytes(b"")  # пустой файл без таблиц

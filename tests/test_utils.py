@@ -584,3 +584,16 @@ def test_path_key_joins_nfc_and_nfd_on_macos(monkeypatch):
     assert utils.path_key(nfc) == utils.path_key(nfd)
     monkeypatch.setattr(utils.sys, "platform", "win32")
     assert utils.path_key(nfc) != utils.path_key(nfd)  # NTFS их различает
+
+
+def test_to_long_path_returns_str_for_path_objects_on_every_os(monkeypatch):
+    """На Linux и macOS to_long_path отдавал Path как есть: код, ждущий строку, падал (миниатюры — 500)."""
+    import os
+    from pathlib import Path
+
+    import utils
+
+    monkeypatch.setattr(utils, "IS_WINDOWS", False)
+    got = utils.to_long_path(Path("a") / "b.jpg")
+    assert isinstance(got, str) and got == os.path.join("a", "b.jpg")
+    assert utils.to_long_path("plain.txt") == "plain.txt"
