@@ -42,7 +42,8 @@
       ? `<div class="card-head"><span class="icon-box ok">${App.icon('check')}</span><div class="grow"><h2>Всё готово</h2></div></div>
          <p class="lead">Нажмите кнопку — программа начнёт сохранять ваши файлы.
           Можно свернуть браузер, но не закрывайте чёрное окно программы.</p>
-         <div class="row"><button type="button" class="primary big" data-action="setup-start">${App.icon('download')}Сохранить мои файлы</button></div>`
+         <div class="row"><button type="button" class="primary big" data-action="setup-start">${App.icon('download')}Сохранить мои файлы</button>
+           <button type="button" class="ghost big" data-action="create-shortcut">${App.icon('external')}Ярлык на рабочий стол</button></div>`
       : `<h2>Шаг ${step + 1}. ${st.title}</h2><p class="lead">${st.text}</p><div id="setup-access"></div>
          <div class="row" style="margin-top:16px">
            ${step > 0 ? `<button type="button" data-action="setup-back">${App.icon('back')}Назад</button>` : ''}

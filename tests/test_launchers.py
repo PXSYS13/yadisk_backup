@@ -13,10 +13,16 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
-@pytest.mark.parametrize("name", ["webui.bat", "tools/stats.bat", "tools/watch.bat"])
+@pytest.mark.parametrize("name", ["START.bat", "webui.bat", "tools/stats.bat", "tools/watch.bat"])
 def test_bat_files_are_crlf(name):
     data = (ROOT / name).read_bytes()
     assert data.count(b"\n") == data.count(b"\r\n"), f"{name}: cmd.exe нужен CRLF"
+
+
+def test_start_bat_delegates_cleanly_to_webui_bat():
+    text = (ROOT / "START.bat").read_text(encoding="ascii")
+    assert 'call "%~dp0webui.bat"' in text
+    assert "powershell" not in text.lower() and "curl" not in text.lower()
 
 
 @pytest.mark.parametrize("name", ["webui.sh", "webui.command"])

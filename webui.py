@@ -35,6 +35,8 @@ from utils import (  # noqa: E402
     ensure_utf8_stdio,
 )
 from webapp import paths  # noqa: E402 — первым: читает .env, в нём бывает YADISK_PORT
+
+# isort: split
 from webapp import (  # noqa: E402
     access,
     clean_routes,
@@ -52,6 +54,7 @@ from webapp import (  # noqa: E402
     people,
     ports,
     selfupdate,
+    shortcut,
     status,
     upload_unlim,
     verify_routes,
@@ -86,6 +89,7 @@ for _module in (
     guide,
     pages,
     selfupdate,
+    shortcut,
 ):
     app.include_router(_module.router)
 

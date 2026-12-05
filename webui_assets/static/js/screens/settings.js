@@ -218,14 +218,35 @@
     paintSavebar();
   }
 
+  function formatUpdateMeta(s) {
+    const cur = s.app_version || '';
+    const u = s.update;
+    const meta = s.update_meta || {};
+    if (u && u.latest) return `Сейчас версия ${cur}. Вышла новая версия ${u.latest} — нажмите «Обновить программу» выше.`;
+    if (meta.busy) return `Сейчас версия ${cur}. Проверяю обновления на GitHub…`;
+    if (meta.checked_at) {
+      const when = fmt.hhmm(meta.checked_at);
+      if (meta.last_ok) return `Сейчас версия ${cur}. Проверено в ${when} — у вас последняя версия.`;
+      return `Сейчас версия ${cur}. Последняя проверка в ${when}: GitHub не ответил.`;
+    }
+    return `Сейчас версия ${cur}. Программа сама проверяет новые версии на GitHub раз в 6 часов.`;
+  }
+
   function paintExtra(s) {
     const st = s.settings || {};
-    for (const [field, value] of [['gentle', st.gentle], ['previews', st.previews], ['resume', st.resume]]) {
+    for (const [field, value] of [
+      ['gentle', st.gentle], ['previews', st.previews], ['resume', st.resume], ['auto-update', st.auto_update],
+    ]) {
       const input = byId('set-root').querySelector(`[data-field="opt-${field}"]`);
       if (input && !input.disabled && document.activeElement !== input) input.checked = !!value;
     }
     const running = !!(s.pipeline && s.pipeline.running);
     for (const btn of byId('set-root').querySelectorAll('[data-danger]')) btn.disabled = running;
+    const scBtn = byId('set-shortcut-btn');
+    if (scBtn) scBtn.disabled = !!App.state.offline;
+    const updBtn = byId('set-update-check-btn');
+    if (updBtn) updBtn.disabled = !!App.state.offline || !!(s.update_meta && s.update_meta.busy);
+    App.text(byId('set-update-status'), formatUpdateMeta(s));
     App.text(byId('set-danger-note'), running ? 'Сначала остановите скачивание.' : '');
   }
 
@@ -379,6 +400,7 @@
       const head = (title, sub) => `<div class="sec-head"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div>`;
       el.innerHTML = `<div class="page-head"><h1>Настройки</h1>
           <p>Доступ к Диску, папка на компьютере и что именно скачивать. Менять можно в любой момент.</p></div>
+        <div id="set-update"></div>
         <div class="settings-layout" id="set-root">
           <nav class="settings-nav" id="set-nav" aria-label="Разделы настроек">${SECTIONS.map(([id, label], i) =>
             `<button type="button" class="${i ? '' : 'active'}" data-action="settings-jump" data-target="${id}">${label}</button>`).join('')}</nav>
@@ -447,6 +469,18 @@
                     <p>Если программу закрыли посреди скачивания или компьютер перезагрузился, при следующем запуске
                     она продолжит сама, без кнопки «Продолжить». После «Остановить» программа ждёт вашей команды.</p></div>
                   <input type="checkbox" data-field="opt-resume" data-action="settings-toggle" data-option="resume" aria-label="Продолжать скачивание после перезапуска"></div>
+                <div class="switch"><div><b>Обновления программы</b>
+                    <p id="set-update-status">Программа сама проверяет новые версии на GitHub раз в 6 часов и показывает плашку обновления.</p></div>
+                  <button type="button" class="small" data-action="update-check" id="set-update-check-btn">${App.icon('refresh')}Проверить сейчас</button></div>
+                <div class="switch"><div><b>Устанавливать обновления автоматически</b>
+                    <p>Когда на GitHub выйдет новая версия и ничего не качается, программа сама скачает обновление,
+                    сохранит копию прежней версии и перезапустится. Работает при запуске через ярлык или лаунчер.</p></div>
+                  <input type="checkbox" data-field="opt-auto-update" data-action="settings-toggle" data-option="auto_update"
+                    aria-label="Устанавливать обновления автоматически"></div>
+                <div class="switch"><div><b>Ярлык на рабочем столе</b>
+                    <p>Создаст значок «Бэкап Яндекс.Диска» на рабочем столе — запускать программу можно одним кликом,
+                    не открывая папку программы.</p></div>
+                  <button type="button" class="small" data-action="create-shortcut" id="set-shortcut-btn">${App.icon('external')}Создать ярлык</button></div>
               </div></section>
             <section id="set-sec-danger">${head('Если что-то пошло не так', 'Нужно редко. Скачанные файлы в папке не удаляются.')}
               <div class="card"><details><summary>Забыть список файлов</summary><div class="body">
@@ -483,6 +517,7 @@
     },
     reveal,
     update(s) {
+      App.html(byId('set-update'), App.state.offline ? '' : App.updateBlock(s));
       App.Access.update(byId('set-access'), s);
       paintWhat(s);
       paintExtra(s);

@@ -18,7 +18,10 @@ import numpy as np
 
 from sorter.clustering.age_bridge import find_age_bridge_candidates
 from sorter.clustering.engine import ClusterConfig, run_initial_clustering
-from sorter.clustering.prototypes import assign_unassigned_faces, rebuild_person_prototypes
+from sorter.clustering.prototypes import (
+    assign_unassigned_faces,
+    rebuild_person_prototypes,
+)
 from sorter.clustering.studio import (
     merge_persons_action,
     reject_age_pair_action,

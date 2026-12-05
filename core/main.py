@@ -74,10 +74,14 @@ from utils import (  # noqa: E402
     plural,
     retry_every_sec,
     safe_int,
+    to_disk_path,
     under_webui,
     utc_ts,
 )
-from verify import Item as VerifyItem, run_check  # noqa: E402
+from verify import (  # noqa: E402
+    Item as VerifyItem,
+    run_check,
+)
 
 # Где лежит проект — все относительные пути считаем отсюда
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -330,6 +334,18 @@ def cmd_check(cfg: dict, args: argparse.Namespace) -> int:
     return _token_exit_code(state)
 
 
+def _path_under_scanned_roots(remote_path: str, scanned_roots: list[str]) -> bool:
+    """True, если remote_path лежит внутри одного из успешно просканированных корней."""
+    rp = to_disk_path(remote_path)
+    for root in scanned_roots:
+        norm = to_disk_path(root).rstrip("/")
+        if norm in ("disk:", "disk:/"):
+            return True
+        if rp == norm or rp.startswith(norm + "/"):
+            return True
+    return False
+
+
 def cmd_scan(cfg: dict, args: argparse.Namespace) -> int:
     if (code := _require_token(cfg)) is not None:
         return code
@@ -343,11 +359,21 @@ def cmd_scan(cfg: dict, args: argparse.Namespace) -> int:
     total_files = 0
     total_bytes = 0
     missing: list[str] = []
+    scanned_roots: list[str] = []
     notes: dict[str, list[str]] = {}
+    pruned_gone = 0
     # Один счётчик на все корни: Web UI показывает «Найдено: N» по последней строке
     progress = _ScanProgress("Найдено")
     try:
         with State(str(DB_FILE)) as state, closing(make_client(cfg["token"])) as client:
+            gone_candidates = state.get_gone_failed_paths() if hasattr(state, "get_gone_failed_paths") else set()
+            seen_gone: set[str] = set()
+
+            def on_file(path: str, size: int) -> None:
+                if gone_candidates and path in gone_candidates:
+                    seen_gone.add(path)
+                progress.on_file(path, size)
+
             for root in roots:
                 print(f"Обхожу {root}...")
                 try:
@@ -355,7 +381,7 @@ def cmd_scan(cfg: dict, args: argparse.Namespace) -> int:
                         client=client,
                         state=state,
                         root=root,
-                        on_file=progress.on_file,
+                        on_file=on_file,
                         on_note=lambda kind, names: notes.setdefault(kind, []).extend(names),
                     )
                 except RootNotFound as e:
@@ -364,10 +390,25 @@ def cmd_scan(cfg: dict, args: argparse.Namespace) -> int:
                     print(f"  → {root}: этой папки больше нет на Диске")
                     log.warning("scan: выбранной папки нет на Диске")
                     continue
+                scanned_roots.append(root)
                 print(f"  → {root}: {files} файлов, {human_bytes(bytes_)}")
                 log.info("scan: %d файлов, %s", files, human_bytes(bytes_))
                 total_files += files
                 total_bytes += bytes_
+
+            # Если проход завершился без непрочитанных/закрытых папок, убираем из БД старые
+            # failed-строки «файла больше нет на Диске», которые действительно исчезли из списка
+            if (gone_candidates and scanned_roots and hasattr(state, "prune_gone_failed")
+                    and not notes.get("unreadable_folders") and not notes.get("forbidden_folders")):
+                stale_gone = [
+                    p for p in (gone_candidates - seen_gone)
+                    if _path_under_scanned_roots(p, scanned_roots)
+                ]
+                if stale_gone:
+                    pruned_gone = state.prune_gone_failed(stale_gone)
+                    if pruned_gone:
+                        print(f"  ↷ Убрал из списка пропавшие с Диска файлы: {files_text(pruned_gone)}", flush=True)
+                        log.info("scan: убраны пропавшие failed-строки: %d", pruned_gone)
     except Exception as e:  # noqa: BLE001 — ниже решаем, известная ли это ошибка
         code = scan_exit_code(e)
         if code is None:

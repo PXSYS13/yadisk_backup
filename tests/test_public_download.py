@@ -12,7 +12,14 @@ import requests
 
 import public_download as pd
 from state import DEFERRED_MARKER
-from utils import EXIT_DEFERRED, EXIT_DISK_FULL, EXIT_OK, EXIT_PARTIAL, LINKS_DIRNAME, PREVIEW_DIRNAME
+from utils import (
+    EXIT_DEFERRED,
+    EXIT_DISK_FULL,
+    EXIT_OK,
+    EXIT_PARTIAL,
+    LINKS_DIRNAME,
+    PREVIEW_DIRNAME,
+)
 
 PROGRESS_RE = re.compile(r"Прогресс:\s*(\d+)\/(\d+)\s*файлов.*?ошибок\s*(\d+)")
 LINK = "https://disk.yandex.ru/d/AbCd"

@@ -295,6 +295,7 @@ def test_disk_modification_time_is_kept_for_the_copy(st):
 
 def test_state_init_closes_connection_on_schema_or_pragma_failure(tmp_path, monkeypatch):
     import sqlite3
+
     import state as state_mod
 
     closed = []

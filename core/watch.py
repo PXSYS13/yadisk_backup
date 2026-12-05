@@ -21,8 +21,13 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.append(_PROJECT_ROOT)
 
 from state import DEFERRED_MARKER  # noqa: E402
-from utils import TELEGRAM_CHANNEL, ensure_utf8_stdio, human_bytes, sqlite_ro_uri  # noqa: E402
-from utils import human_duration_ru as human_duration  # noqa: E402
+from utils import (  # noqa: E402
+    TELEGRAM_CHANNEL,
+    ensure_utf8_stdio,
+    human_bytes,
+    human_duration_ru as human_duration,  # noqa: E402
+    sqlite_ro_uri,
+)
 
 REFRESH_SEC = 2.0
 HISTORY_LEN = 30   # храним последние N измерений для скорости / ETA

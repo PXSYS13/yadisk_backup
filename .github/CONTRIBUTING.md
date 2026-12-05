@@ -22,18 +22,26 @@ uv run --extra people ruff check .     # линтер
 ## Как устроен проект
 
 ```
+START.bat             простой ярлык запуска в корне папки Windows (вызывает webui.bat)
 webui.py              запуск веб-интерфейса: собирает приложение FastAPI из webapp/
 webapp/               сервер интерфейса по разделам:
   rescue.py           «Режим спасения»: Диск и Безлимит параллельно, отложенное — раундами
   rescue_view.py      сводка для Главной (/api/status.rescue) — чистые функции
   status.py           /api/status
-  control.py          кнопки: запуск, повторы, настройки, папки, сортировка
+  control.py          кнопки: запуск, повторы, настройки, «Забыть файл», «Забыть список»
+  verify_routes.py    /api/verify/* — проверка скачанных файлов по размеру и MD5
+  clean_routes.py     /api/unlim/clean/* — перенос скачанного Безлимита в Корзину Яндекса
+  organize_routes.py  /api/organize/* — сортировка по типам и проверка безопасного пути
+  updates.py          проверка новых релизов на GitHub (раз в 6 ч в фоне и вручную)
+  selfupdate.py       /api/update/* — автообновление одной кнопкой и автоперезапуск (код 75)
+  selfupdate_pkg.py   архивная и файловая механика самообновления (бэкап, smoke-test, откат)
+  shortcut.py         /api/shortcut/desktop — создание ярлыка на рабочем столе с иконкой
   upload_unlim.py     /api/upload/* — загрузка локальных фото и видео в Безлимит (/photounlim)
   people.py           /api/people/* — локальный поиск лиц, учёт взросления детей и раскладка с откатом
   tasks.py            фоновые процессы (CLI-скрипты) по слотам и их журналы
   year_summary.py     /api/year_summary — обезличенные новогодние итоги года архива
-  queue_db.py         счётчики и выбор «что качать» в state.db и unlim_state.db
-  access.py, links.py, folders.py, logs.py, …  остальные разделы (список — в webapp/__init__.py)
+  queue_db.py         счётчики, выбор «что качать» и «Забыть файл» в state.db и unlim_state.db
+  access.py, links.py, folders.py, logs.py, …  остальные разделы (полная карта — в webapp/__init__.py)
 webui_assets/
   app.html            каркас интерфейса
   static/             app.css («Обсидиан и Фарфор») и js/: core.js, festive_gl.js, festive.js, year_summary.js, ny_game.js, screens/*.js (без сборки)
@@ -98,6 +106,10 @@ docs/images/          скриншоты для README и инструкции
 3. Опишите, что меняется для пользователя, простыми словами.
 
 CI (`.github/workflows/ci.yml`) запускает линтер и тесты на Windows, Linux и macOS с Python 3.10 и 3.13.
+
+## Выпуск новой версии (авторелиз)
+
+При пуше в `main` с обновлённой версией (одинаковый номер `X.Y.Z` в `utils.py`, `pyproject.toml` и `uv.lock`) или при пуше тега `vX.Y.Z` workflow `.github/workflows/release.yml` сам проверяет совпадение версий, создаёт тег и публикует GitHub Release с автосгенерированным списком изменений. Сразу после этого запущенные копии программы видят обновление в плашке **«Вышла версия …»** и по кнопке **«Проверить сейчас»**.
 
 ## Список «Нас поддерживают»
 

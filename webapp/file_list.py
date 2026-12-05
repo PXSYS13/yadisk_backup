@@ -19,14 +19,19 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
-from state import CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, SELECTION_MARKERS
+from state import (
+    CATEGORY_SKIP_MARKER,
+    EXCLUDED_MARKERS,
+    FOLDER_SKIP_MARKER,
+    USER_SKIP_MARKER,
+)
 from unlim_common import DEFERRED_MARKER
 from utils import csv_safe, human_bytes, utc_ts
 from webapp import paths
 from webapp.db_predicates import connect_ro, deferred_sql, limited_sql
 from webapp.demo import demo_on as _demo_on
 from webapp.folders import folder_split
-from webapp.queue_db import reason_text
+from webapp.queue_db import is_gone_error, reason_text
 
 router = APIRouter()
 
@@ -86,8 +91,10 @@ def _classify_row(source: str, status: str, error: str | None) -> tuple[str, str
     if status == "downloaded":
         return "downloaded", ""
     if status == "skipped":
-        if source == "disk" and err not in SELECTION_MARKERS:
+        if source == "disk" and err not in EXCLUDED_MARKERS:
             return "downloaded", ""
+        if err == USER_SKIP_MARKER:
+            return "excluded", "Забыт вами — программа его не качает"
         if err == FOLDER_SKIP_MARKER:
             return "excluded", "Папка не выбрана в «Настройках»"
         if err == CATEGORY_SKIP_MARKER:
@@ -123,10 +130,11 @@ _LIMITED_EXPR = limited_sql("f")
 def _status_clause(source: str, status: str) -> tuple[str, list]:
     """SQL WHERE-условие для выбранного статуса (алиас таблицы f)."""
     if source == "disk":
-        done = "(f.status = 'downloaded' OR (f.status = 'skipped' AND COALESCE(f.error, '') NOT IN (?, ?)))"
-        done_p: list = [CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER]
-        exc = "(f.status = 'skipped' AND COALESCE(f.error, '') IN (?, ?))"
-        exc_p: list = [CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER]
+        marks = ",".join("?" * len(EXCLUDED_MARKERS))
+        done = f"(f.status = 'downloaded' OR (f.status = 'skipped' AND COALESCE(f.error, '') NOT IN ({marks})))"
+        done_p: list = list(EXCLUDED_MARKERS)
+        exc = f"(f.status = 'skipped' AND COALESCE(f.error, '') IN ({marks}))"
+        exc_p: list = list(EXCLUDED_MARKERS)
     elif source == "unlim":
         done, done_p = "(f.status = 'downloaded')", []
         exc, exc_p = "(f.status = 'skipped')", []
@@ -229,15 +237,16 @@ def _collect_counts(c: sqlite3.Connection, source: str, from_sql: str,
                     base_clauses: list[str], base_params: list) -> dict[str, int]:
     where_sql = " AND ".join(base_clauses) if base_clauses else "1=1"
     counts = _empty_counts()
+    marks = ",".join("?" * len(EXCLUDED_MARKERS))
     rows = c.execute(
         f"SELECT f.status, "
         f"({_DEFERRED_EXPR}) AS is_def, "
         f"({_LIMITED_EXPR}) AS is_lim, "
-        f"(COALESCE(f.error, '') IN (?, ?)) AS is_sel, "
+        f"(COALESCE(f.error, '') IN ({marks})) AS is_sel, "
         f"COUNT(*) AS n "
         f"FROM {from_sql} WHERE {where_sql} "
         f"GROUP BY f.status, is_def, is_lim, is_sel",
-        [DEFERRED_MARKER, CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, *base_params],
+        [DEFERRED_MARKER, *EXCLUDED_MARKERS, *base_params],
     )
     for r in rows:
         st, n = r["status"], int(r["n"])
@@ -290,7 +299,8 @@ def _format_row(source: str, r: sqlite3.Row) -> dict:
         "dir": parent,
         "size": int(r["size"] or 0),
         "state": state,
-        "state_label": STATE_LABELS.get(state, state),
+        "state_label": "Забыт" if (r["status"] == "skipped" and (r["error"] or "") == USER_SKIP_MARKER)
+        else STATE_LABELS.get(state, state),
         "reason": reason,
         "local_path": r["local_path"] or "",
         "downloaded_at": utc_ts(r["downloaded_at"]) if r["downloaded_at"] else None,
@@ -298,6 +308,9 @@ def _format_row(source: str, r: sqlite3.Row) -> dict:
         "preview": bool(r["preview_path"]) and state != "downloaded",
         # Чистка Безлимита убрала оригинал в Корзину Яндекса: копия на компьютере осталась
         "trashed": r["trashed_at"] is not None,
+        # Забыт кнопкой «Забыть файл» — можно вернуть в очередь
+        "ignored": r["status"] == "skipped" and (r["error"] or "") == USER_SKIP_MARKER,
+        "gone": r["status"] == "failed" and is_gone_error(r["error"]),
     }
     if source == "links":
         item["link_id"] = r["link_id"]
@@ -586,6 +599,8 @@ def _demo_rows(source: str, link_id: int | None = None) -> list[dict]:
             "state_label": STATE_LABELS.get(state, state), "reason": reason,
             "local_path": local, "downloaded_at": utc_ts(dl_at) if dl_at else None,
             "downloaded_at_raw": dl_at, "preview": preview, "trashed": False,
+            "ignored": st == "skipped" and (err or "") == USER_SKIP_MARKER,
+            "gone": st == "failed" and is_gone_error(err),
         }
         if source == "links":
             item["link_id"] = link_id or 1

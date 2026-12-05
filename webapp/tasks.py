@@ -106,14 +106,20 @@ class Task:
     def _open_log_file(self):
         if self.log_file is None:
             return None
+        f = None
         try:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
             if self.log_file.exists() and self.log_file.stat().st_size > TASK_LOG_MAX_BYTES:
                 os.replace(self.log_file, str(self.log_file) + ".1")
-            f = open(self.log_file, "a", encoding="utf-8")
+            f = open(self.log_file, "a", encoding="utf-8", buffering=1)
             f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} старт: {_redact_cmd(self.cmd)} =====\n")
             return f
         except OSError:
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
             return None
 
     def _read(self):

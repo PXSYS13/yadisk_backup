@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import logging
 import os
-from pathlib import Path
 import stat
 import threading
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -22,11 +22,11 @@ from sorter.utils import (
     is_symlink_or_junction,
     to_long_path,
 )
+from sorter.vision import video as _video_mod
 from sorter.vision.align import align_face_112, save_face_crop, save_media_thumb
 from sorter.vision.detector import DetectedFace, FaceDetectorProtocol, ScrfdDetector
 from sorter.vision.embedder import ArcFaceEmbedder, FaceEmbedderProtocol
 from sorter.vision.models import ModelPackPaths, ensure_model_pack, select_ort_providers
-from sorter.vision import video as _video_mod
 from sorter.vision.video import extract_video_keyframes
 
 log = logging.getLogger("photo_sorter.vision.pipeline")

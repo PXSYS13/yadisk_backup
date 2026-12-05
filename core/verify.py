@@ -26,7 +26,15 @@ from typing import NamedTuple
 from tqdm import tqdm
 
 from storage_fetch import is_md5
-from utils import files_text, human_bytes, human_duration_ru, keep_awake, path_key, to_long_path, under_webui
+from utils import (
+    files_text,
+    human_bytes,
+    human_duration_ru,
+    keep_awake,
+    path_key,
+    to_long_path,
+    under_webui,
+)
 
 log = logging.getLogger("verify")
 

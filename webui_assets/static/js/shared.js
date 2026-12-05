@@ -248,10 +248,12 @@
       }).join('');
     },
 
-    rowHtml(item, { pickHtml = '', badges = FILE_BADGES } = {}) {
+    rowHtml(item, { pickHtml = '', actionHtml = '', badges = FILE_BADGES } = {}) {
       const [cls, label] = item.trashed
         ? ['', 'в Корзине Яндекса']
-        : (badges[item.state] || ['', item.state_label || item.state]);
+        : item.ignored
+          ? ['', 'забыт']
+          : (badges[item.state] || ['', item.state_label || item.state]);
       const detail = item.trashed
         ? 'копия на компьютере, оригинал в Корзине Яндекса'
         : item.state === 'downloaded'
@@ -261,7 +263,7 @@
       return `<tr>${pickHtml}<td class="name">${esc(item.name)}${item.preview ? ' <span class="badge">есть превью</span>' : ''}${dirLine}</td>` +
         `<td>${item.size ? fmt.bytes(item.size) : '—'}</td>` +
         `<td><span class="badge ${cls}">${esc(label)}</span></td>` +
-        `<td class="small muted">${esc(detail)}</td></tr>`;
+        `<td class="small muted">${esc(detail)}</td>${actionHtml}</tr>`;
     },
 
     renderTable(bodyEl, { headHtml, rowsHtml }) {

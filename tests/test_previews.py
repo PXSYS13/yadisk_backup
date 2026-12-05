@@ -16,7 +16,14 @@ import webapp.queue_db
 import webapp.rescue_view
 from state import CATEGORY_SKIP_MARKER, State
 from unlim_common import clear_dead_hosts
-from utils import IS_WINDOWS, PREVIEW_DIRNAME, keep_awake, preview_path_for, previews_enabled, remove_preview
+from utils import (
+    IS_WINDOWS,
+    PREVIEW_DIRNAME,
+    keep_awake,
+    preview_path_for,
+    previews_enabled,
+    remove_preview,
+)
 
 JPEG = b"\xff\xd8\xff\xe0" + b"preview" * 10
 ORIGINAL = b"HEIC!"  # оригинал фото: 5 байт, как size в очереди

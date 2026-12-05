@@ -17,8 +17,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
 import utils
-from webapp import access, config, diagnostics, paths
-from webapp import rescue as rescue_mod
+from webapp import access, config, diagnostics, paths, rescue as rescue_mod
 from webapp.links import links_status
 from webapp.local_disk import free_space
 from webapp.queue_db import disk_db_stats, unlim_db_stats

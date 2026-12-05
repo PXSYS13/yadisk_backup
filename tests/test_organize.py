@@ -282,6 +282,7 @@ def test_sync_moved_paths_return_status_and_retry_on_failure(tmp_path, monkeypat
 
 def test_organize_returns_partial_on_file_error_and_aborts_on_fatal_disk_error(tmp_path, monkeypatch, capsys):
     import errno
+
     from utils import EXIT_DISK_FULL, EXIT_PARTIAL
 
     root = tmp_path / "pile_file_err"

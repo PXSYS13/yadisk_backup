@@ -25,8 +25,7 @@ from uploader.cookies import (
 )
 from uploader.state import UploadState
 from uploader.utils import validate_source_dir_safe
-from uploader.webapp import config as up_cfg
-from uploader.webapp import manager as up_mgr
+from uploader.webapp import config as up_cfg, manager as up_mgr
 from utils import csv_safe, to_long_path
 from webapp.db_predicates import connect_ro
 from webapp.tasks import check_not_frozen

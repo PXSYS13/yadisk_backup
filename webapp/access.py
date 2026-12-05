@@ -18,7 +18,13 @@ import yadisk
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from downloader import account_info, api_error_details, is_overdraft, make_browse_client, overdraft_account
+from downloader import (
+    account_info,
+    api_error_details,
+    is_overdraft,
+    make_browse_client,
+    overdraft_account,
+)
 from unlim_common import (
     REQUIRED_COOKIES,
     AuthExpiredError,
@@ -436,7 +442,9 @@ def api_set_token(payload: TokenPayload):
 
 def _resume_branch(source: str) -> None:
     """Ветка спасения ждала нового ключа или доступа — пусть качает дальше."""
-    from webapp import rescue as rescue_mod  # rescue импортирует access: импорт здесь, а не наверху
+    from webapp import (
+        rescue as rescue_mod,  # rescue импортирует access: импорт здесь, а не наверху
+    )
 
     rescue_mod.rescue.resume_access(source)
 

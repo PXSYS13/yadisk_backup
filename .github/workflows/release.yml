@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "utils.py"
+      - "pyproject.toml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Read and verify version
+        id: ver
+        shell: python3 {0}
+        run: |
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          utils_text = Path("utils.py").read_text(encoding="utf-8")
+          m = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', utils_text, re.M)
+          if not m:
+              sys.exit("APP_VERSION not found in utils.py")
+          app_ver = m.group(1).strip()
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_ver = str(pyproject["project"]["version"]).strip()
+          if app_ver != pkg_ver:
+              sys.exit(f"Version mismatch: utils.py={app_ver!r} != pyproject.toml={pkg_ver!r}")
+          if not re.fullmatch(r"\d+\.\d+\.\d+", app_ver):
+              sys.exit(f"APP_VERSION must be X.Y.Z, got {app_ver!r}")
+
+          tag = f"v{app_ver}"
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/") and ref != f"refs/tags/{tag}":
+              sys.exit(f"Tag {ref!r} does not match APP_VERSION ({tag!r})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={app_ver}\n")
+              out.write(f"tag={tag}\n")
+          print(f"Verified release version: {app_ver} ({tag})")
+
+      - name: Publish release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — nothing to do."
+            exit 0
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --generate-notes \
+            --latest

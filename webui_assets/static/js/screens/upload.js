@@ -230,14 +230,22 @@
       </div><button type="button" data-action="up-check-cookies">${App.icon('shield-check')}Проверить безлимит</button>`);
     }
 
-    // Кнопки управления
-    byId('up-pick-btn').disabled = running;
-    byId('up-scan-btn').disabled = running;
-    byId('up-start-btn').disabled = running || !ck.ok;
+    // Кнопки управления (с учётом офлайн-состояния без затирания условий disabled)
+    const off = !!App.state.offline;
+    const setDis = (id, cond) => {
+      const btn = byId(id);
+      if (!btn) return;
+      if (btn.dataset) delete btn.dataset.offDis;
+      btn.disabled = off || cond;
+    };
+    setDis('up-pick-btn', running);
+    setDis('up-scan-btn', running);
+    setDis('up-start-btn', running || !ck.ok);
     byId('up-stop-btn').classList.toggle('hidden', !running);
-    byId('up-retry-btn').disabled = running || !(stats.failed > 0);
-    byId('up-reset-btn').disabled = running;
-    applyOfflineUpload(!!App.state.offline);
+    setDis('up-stop-btn', false);
+    setDis('up-save-btn', false);
+    setDis('up-retry-btn', running || !(stats.failed > 0));
+    setDis('up-reset-btn', running);
 
     // Прогресс и счётчики
     const phaseMap = {

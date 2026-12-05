@@ -11,15 +11,33 @@ import time
 from fastapi import APIRouter
 
 import utils
-from utils import DONATION_URL, LINKS_DIRNAME, TELEGRAM_CHANNEL, TELEGRAM_HANDLE, YOUTUBE_VIDEO_URL
-from webapp import access, config, diagnostics, paths, selfupdate, updates
-from webapp import rescue as rescue_mod
+from utils import (
+    DONATION_URL,
+    LINKS_DIRNAME,
+    TELEGRAM_CHANNEL,
+    TELEGRAM_HANDLE,
+    YOUTUBE_VIDEO_URL,
+)
+from webapp import (
+    access,
+    config,
+    diagnostics,
+    paths,
+    rescue as rescue_mod,
+    selfupdate,
+    updates,
+)
 from webapp.demo import DEMO_STATES, demo_on, demo_rescue
 from webapp.folders import disk_folders_summary
 from webapp.links import demo_links, links_status
 from webapp.local_disk import free_space, local_size
 from webapp.queue_db import disk_db_stats, unlim_db_stats
-from webapp.rescue_view import build_rescue_status, db_checked_done, progress_meter, source_live
+from webapp.rescue_view import (
+    build_rescue_status,
+    db_checked_done,
+    progress_meter,
+    source_live,
+)
 from webapp.tasks import tm
 
 router = APIRouter()
@@ -103,6 +121,10 @@ def api_status(demo: str | None = None):
         "exit_codes": {str(code): text for code, text in diagnostics.EXIT_EXPLAIN.items()},
         # Вышла новая версия: {current, latest, url, install}, иначе None. GitHub спрашивается в фоне
         "update": _update_block(demo if demo_data else None, cfg),
+        # Служебная сводка проверки обновлений для «Настроек» (когда проверяли, ответил ли GitHub)
+        "update_meta": {"checked_at": time.time() - 600, "last_ok": True, "busy": False,
+                        "latest": utils.APP_VERSION, "url": updates.RELEASES_PAGE} if demo_data
+        else updates.meta(),
         # Кнопка «Обновить программу»: как идёт обновление (webapp.selfupdate), иначе None
         "update_job": selfupdate.demo_job(demo) if demo_data else selfupdate.job_status(),
         # Эту версию только что поставило обновление: {from, to, at, backup} — первые 10 минут

@@ -22,15 +22,16 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import requests
 import yadisk
-from urllib.parse import urlsplit
 from tqdm import tqdm
 
 import fs_helpers
-
 from disk_api import (  # noqa: F401 — реэкспорт для обратной совместимости
+    _FOLDER_DATE_FIELDS,
+    _FOLDER_FIELDS,
     BROWSE_CAP,
     BROWSE_TIMEOUT,
     DEFAULT_N_RETRIES,
@@ -40,15 +41,13 @@ from disk_api import (  # noqa: F401 — реэкспорт для обратн�
     OVERDRAFT_DAYS,
     OVERDRAFT_ERROR,
     RATE_LIMIT_WAIT_SEC,
-    SERVER_ERRORS,
     SERVER_ERROR_WAIT_SEC,
+    SERVER_ERRORS,
     TIMEOUT_ERRORS,
     FetchError,
     RepeatedPages,
     RootNotFound,
     StorageUnavailable,
-    _FOLDER_DATE_FIELDS,
-    _FOLDER_FIELDS,
     _created_ts,
     _entry_ts,
     _is_retryable,
@@ -71,31 +70,37 @@ from disk_api import (  # noqa: F401 — реэкспорт для обратн�
 )
 from file_dates import apply_folder_dates, restore_all, set_file_time
 from state import DEFERRED_MARKER, State
-from storage_fetch import DeadHosts, FetchFailure, fetch_preview, fetch_to_file, preview_failure_text
+from storage_fetch import (
+    DeadHosts,
+    FetchFailure,
+    fetch_preview,
+    fetch_to_file,
+    preview_failure_text,
+)
 from utils import (
     APP_VERSION,
     MAX_DISK_WORKERS,
     SKIP_PATH_PREFIXES,  # noqa: F401 — реэкспорт: корзину никогда не качаем
-    categorize,
-    in_trash,
-    local_error_kind,
-    name_with_tag,
-    part_path_for,
-    path_key,
-    preview_path_for,
-    previews_enabled,
     TELEGRAM_CHANNEL,
     avoid_case_collision,
+    categorize,
     classify_yandex_error,
     compute_md5,
     ensure_dir,
     file_size_safe,
     human_bytes,
+    in_trash,
     is_local_disk_error,
+    local_error_kind,
+    name_with_tag,
+    part_path_for,
+    path_key,
+    plural,
+    preview_path_for,
+    previews_enabled,
+    remote_parts,
     remove_preview,
     remove_quiet,
-    plural,
-    remote_parts,
     resolve_local_path,
     scrub_urls,
     short_hash,

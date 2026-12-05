@@ -47,7 +47,10 @@
       `<span class="chip-label"><span class="dot"></span>${label}</span>` +
       `<span class="chip-value">${esc(field === 'folder' ? fmt.shortPath(value, 30) : value)}</span></button>`;
     App.html(chips, chip(disk, 'Диск', 'token') + chip(unlim, 'Безлимит', 'cookies') + chip(folder, 'Папка', 'folder'));
-    App.text(App.byId('brand-version'), `версия ${s.app_version || ''}${s.demo ? ` · демо: ${s.demo}` : ''}`);
+    const brandVer = App.byId('brand-version');
+    const hasNewVer = !!(s.update && s.update.latest && !s.demo);
+    App.text(brandVer, `версия ${s.app_version || ''}${s.demo ? ` · демо: ${s.demo}` : hasNewVer ? ` · новая ${s.update.latest}` : ''}`);
+    if (brandVer && brandVer.classList) brandVer.classList.toggle('has-update', hasNewVer);
     App.text(App.byId('footer-text'), s.app_version ? `Бэкап Яндекс.Диска ${s.app_version}` : 'Бэкап Яндекс.Диска');
     const tgUrl = App.safeHref ? App.safeHref(s.telegram_url, '') : '';
     // Адрес пишем только при смене: одинаковая запись на каждом опросе — лишняя правка страницы
@@ -408,6 +411,19 @@
   };
 
   App.telegramUrl = () => ((App.state.status || {}).telegram_url) || 'https://t.me/davronsv';
+
+  App.action('update-check', async (btn) => {
+    if (App.demo) { App.toast('Это демо: проверка обновлений на GitHub здесь не запускается', 'info'); return; }
+    const res = await App.run(btn, () => App.api.post('/api/update/check'), { okToast: false });
+    if (!res || !res.ok) return;
+    const d = res.data || {};
+    if (d.state === 'available' && d.latest) {
+      if (App.updateHidden.get() === d.latest) App.updateHidden.save('');
+      App.toast(d.msg || `Вышла версия ${d.latest}`, 'ok', 6500);
+    } else if (d.msg) {
+      App.toast(d.msg, 'ok');
+    }
+  });
 
   App.action('update-install', async (btn) => {
     const u = (App.state.status || {}).update || {};
@@ -1076,6 +1092,8 @@
     App.api.post('/api/rescue/retry_failed', { source: btn.dataset.source || 'all' })));
   App.action('open-folder', (btn) => App.run(btn, () =>
     App.api.post('/api/open_folder', { which: btn.dataset.which || 'download' })));
+  App.action('create-shortcut', (btn) => App.run(btn, () =>
+    App.api.post('/api/shortcut/desktop')));
   App.action('copy-path', async (btn) => {
     try {
       await navigator.clipboard.writeText(btn.dataset.path || '');

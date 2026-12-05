@@ -3,6 +3,7 @@
 import contextlib
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -329,7 +330,7 @@ def test_clean_start_runs_the_script(client, started, tmp_path):
     assert client.post("/api/unlim/clean/start", json={"ids": ids}).json()["ok"] is True
     assert started[0] == ("unlim_collect", "unlim_clean.py", ["--all"])
     slot, script, args = started[1]
-    assert args[0] == "--ids" and json.loads(open(args[1], encoding="utf-8").read()) == ids
+    assert args[0] == "--ids" and json.loads(Path(args[1]).read_text(encoding="utf-8")) == ids
 
 
 def test_running_clean_blocks_downloads_and_is_stoppable(client, monkeypatch, tmp_path):

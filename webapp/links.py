@@ -17,8 +17,16 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from public_download import LinkError, PublicApi, add_link, link_key, normalize_public_url, poke, remove_link
-from public_download import connect_db as links_connect
+from public_download import (
+    LinkError,
+    PublicApi,
+    add_link,
+    connect_db as links_connect,
+    link_key,
+    normalize_public_url,
+    poke,
+    remove_link,
+)
 from unlim_common import DEFERRED_MARKER
 from utils import EXIT_DISK_FULL, LINKS_DIRNAME, files_text, hhmm, sqlite_tx
 from webapp import config, paths
@@ -69,7 +77,7 @@ def links_rows() -> tuple[list[dict], dict]:
             """,
             (DEFERRED_MARKER,),
         )]
-        meta = {k: v for k, v in c.execute("SELECT key, value FROM links_meta")}
+        meta = dict(c.execute("SELECT key, value FROM links_meta"))
     except (sqlite3.Error, OSError):
         return [], {}
     finally:
@@ -177,6 +185,10 @@ def links_start() -> tuple[bool, str]:
         return True, "Скачивание по ссылкам уже идёт"
     if organize_moving():
         return False, "Сначала дождитесь конца сортировки: она переносит файлы, и скачивание их перепутает"
+    from webapp import people as people_mod
+
+    if people_mod.people_moving():
+        return False, "Сейчас идёт сортировка или откат по людям — дождитесь её конца"
     workers = 2 if config.get_settings().get("gentle") else 3
     return tm.start(SLOT_LINKS, "public_download.py", ["--wait", "--workers", str(workers)])
 

@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
 import math
 import mimetypes
@@ -17,6 +16,7 @@ import re
 import struct
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from uploader.utils import to_long_path
 

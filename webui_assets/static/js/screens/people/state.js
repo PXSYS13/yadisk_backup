@@ -590,7 +590,10 @@
 
     update() {
       const offline = !!App.state.offline;
-      if (!offline) P.paintOfflineState(false);
+      if (!offline) {
+        P.paintOfflineState(false);
+        if (P.paintStatus) P.paintStatus();
+      }
       P.refreshPeopleStatus(false);
       if (offline) P.paintOfflineState(true);
     },

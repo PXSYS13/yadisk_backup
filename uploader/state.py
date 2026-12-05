@@ -27,8 +27,7 @@ from typing import Any
 
 from uploader import paths
 from uploader.utils import name_with_tag, path_key, sanitize_remote_name, sqlite_tx
-from utils import path_key as root_path_key
-from utils import sqlite_ro_uri
+from utils import path_key as root_path_key, sqlite_ro_uri
 
 log = logging.getLogger("unlim_uploader")
 

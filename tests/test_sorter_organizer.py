@@ -17,10 +17,10 @@ from sorter.organizer import (
     build_sort_plan,
     check_hardlink_support,
     execute_sort_plan,
+    planner as planner_mod,
     resume_sort_run,
     rollback_sort_run,
 )
-from sorter.organizer import planner as planner_mod
 from sorter.state import SorterState
 from sorter.utils import compute_sha256
 

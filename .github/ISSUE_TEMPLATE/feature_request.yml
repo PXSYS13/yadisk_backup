@@ -1,0 +1,20 @@
+name: Предложить улучшение
+description: Идея новой функции или удобства в интерфейсе
+title: "[Идея] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решит?
+      description: Опишите ситуацию, в которой не хватает этой возможности.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Как вы это себе представляете?
+      description: Что должно появиться в интерфейсе или как программа должна себя вести.
+    validations:
+      required: true

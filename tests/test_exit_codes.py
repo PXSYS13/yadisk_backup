@@ -163,7 +163,7 @@ def test_unwritable_download_folder_is_a_local_disk_problem(monkeypatch, capsys)
         raise OSError(22, "Синтаксическая ошибка в имени файла")
 
     monkeypatch.setattr(main, "ensure_dir", broken)
-    assert main._run_download({"download_dir": "X:\нет", "token": "t"}, None, 1) == EXIT_DISK_FULL
+    assert main._run_download({"download_dir": r"X:\нет", "token": "t"}, None, 1) == EXIT_DISK_FULL
     assert "local_disk |" in capsys.readouterr().out
 
 

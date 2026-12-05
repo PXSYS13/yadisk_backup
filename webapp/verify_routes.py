@@ -11,9 +11,7 @@ from pydantic import BaseModel, Field
 from state import State
 from unlim_common import requeue_verify_problems
 from utils import SET_ASIDE_DIRNAME, files_text
-from webapp import config, paths
-from webapp import rescue as rescue_mod
-from webapp import tasks as tasks_mod
+from webapp import config, paths, rescue as rescue_mod, tasks as tasks_mod
 from webapp.tasks import SLOT_DISK, SLOT_UNLIM_COLLECT, UNLIM_SLOT_PREFIX, tm
 
 log = logging.getLogger("webui")

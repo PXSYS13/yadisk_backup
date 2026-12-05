@@ -207,7 +207,11 @@ def local_size(path: str, *, exclude_names: tuple[str, ...] = (), sync: bool = T
                         with _local_size_lock:
                             _local_size_refreshing.discard(cache_key)
 
-                threading.Thread(target=_bg_refresh, daemon=True, name="local-size-refresh").start()
+                try:
+                    threading.Thread(target=_bg_refresh, daemon=True, name="local-size-refresh").start()
+                except RuntimeError:
+                    with _local_size_lock:
+                        _local_size_refreshing.discard(cache_key)
             return stale_data
 
         if wait_evt is not None:

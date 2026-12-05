@@ -47,13 +47,27 @@ def _isolate_project_files(tmp_path, monkeypatch):
     monkeypatch.setattr(supporters, "_cache", None)
     # Проверка новой версии: без похода на GitHub, память о прошлых ответах — с нуля
     monkeypatch.setattr(webapp.updates, "RELEASES_URL", "")
-    monkeypatch.setattr(webapp.updates, "_state", {"asked_at": None, "latest": None, "busy": False})
+    monkeypatch.setattr(
+        webapp.updates,
+        "_state",
+        {"asked_at": None, "latest": None, "busy": False, "checked_at": None, "last_ok": None},
+    )
     monkeypatch.setattr(webapp.updates, "_thread", None)
     # «Обновить программу»: никакого обновления, перезапуска и запрета задач из прошлых тестов
     import webapp.selfupdate
     import webapp.tasks
 
-    for name in ("_job", "_thread", "_restart_hook", "_port", "exit_code", "_updated", "_fallback"):
+    for name in (
+        "_job",
+        "_thread",
+        "_restart_hook",
+        "_port",
+        "exit_code",
+        "_updated",
+        "_restart_timer",
+        "_fallback",
+        "_auto_attempted_version",
+    ):
         monkeypatch.setattr(webapp.selfupdate, name, None)
     monkeypatch.setattr(webapp.tasks.tm, "_frozen", None)
     monkeypatch.delenv(webapp.selfupdate.RESTART_ENV, raising=False)
@@ -65,7 +79,8 @@ def _isolate_project_files(tmp_path, monkeypatch):
     # Пустое значение = «по умолчанию» (всё качать, превью включены, демо выключено)
     for key in ("BACKUP_SOURCES", "BACKUP_CATEGORIES", "BACKUP_DISK_FOLDERS", "GENTLE_MODE",
                 "YADISK_PREVIEWS", "YADISK_DEMO", "YADISK_RETRY_EVERY_SEC", "YA_DISK_TOKEN",
-                "YADISK_WEBUI", "BACKUP_RESUME_ON_START", "BACKUP_RESUME_PENDING"):
+                "YADISK_WEBUI", "BACKUP_RESUME_ON_START", "BACKUP_RESUME_PENDING",
+                "BACKUP_AUTO_UPDATE"):
         monkeypatch.setenv(key, "")
     monkeypatch.setenv("DOWNLOAD_DIR", str(tmp_path / "downloads"))
     import sorter.paths as sorter_paths
@@ -80,10 +95,8 @@ def _isolate_project_files(tmp_path, monkeypatch):
     monkeypatch.setattr(sorter_mgr_mod, "manager", fresh_people_mgr)
     monkeypatch.setattr(people_mod, "manager", fresh_people_mgr)
     yield
-    # Жёсткий выход после перезапуска (os._exit) не должен сработать посреди следующих тестов
-    fallback = webapp.selfupdate._fallback
-    if fallback is not None:
-        fallback.cancel()
+    # Таймеры перезапуска / жёсткого выхода не должны сработать посреди следующих тестов
+    webapp.selfupdate.cancel_timers()
     fresh_upload_mgr.shutdown(timeout=5.0)
     fresh_people_mgr.shutdown(timeout=5.0)
     sorter_paths.configure_data_dir(None)

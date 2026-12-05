@@ -8,8 +8,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from utils import is_safe_dir
-from webapp import paths
-from webapp import rescue as rescue_mod
+from webapp import paths, rescue as rescue_mod
 from webapp.tasks import SLOT_DISK, SLOT_LINKS, SLOT_ORGANIZE, UNLIM_SLOT_PREFIX, tm
 from webapp.verify_routes import verify_running
 
@@ -62,6 +61,11 @@ def organize(payload: OrganizePayload):
     if payload.action == "move" and verify_running():
         return {"ok": False, "msg": "Сейчас идёт проверка скачанных файлов: дождитесь её конца или "
                                     "остановите её в «Подробнее» — потом раскладывайте"}
+    if payload.action == "move":
+        from webapp.clean_routes import CLEAN_BUSY, clean_running
+
+        if clean_running():
+            return {"ok": False, "msg": CLEAN_BUSY}
     # И во время ожидания раунда: следующий раунд скачал бы разложенные файлы заново
     if payload.action == "move" and (rescue_mod.rescue.is_running() or tm.any_alive(SLOT_DISK)
                                      or tm.any_alive(UNLIM_SLOT_PREFIX) or tm.any_alive(SLOT_LINKS)):

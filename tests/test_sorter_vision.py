@@ -6,18 +6,18 @@ import hashlib
 import io
 import json
 import math
-from pathlib import Path
 import stat
 import struct
 import threading
+import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-import zipfile
 
 import av
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
 import pytest
+from PIL import Image, ImageDraw, ImageFilter
 
 from sorter.media_scan import scan_directory
 from sorter.state import SorterState, decode_embedding
@@ -52,7 +52,6 @@ from sorter.vision.video import (
     get_stream_rotation_cw,
     parse_display_matrix_rotation_cw,
 )
-
 
 # ---------------------------------------------------------------------------
 # 1. Выравнивание Umeyama + align_face_112 (< 0.5 px) + кропы/превью

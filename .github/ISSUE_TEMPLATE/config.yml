@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Telegram-канал и помощь сообщества
+    url: https://t.me/davronsv
+    about: Новости, состояние серверов Яндекса и быстрые ответы на вопросы.
+  - name: Пошаговая инструкция для новичков
+    url: https://github.com/PXSYS13/yadisk_backup/blob/main/INSTRUCTION_GET_TOKEN.md
+    about: Настройка за 3 шага, токен, cookies, ответы на частые вопросы.
+  - name: Обсуждения (Discussions)
+    url: https://github.com/PXSYS13/yadisk_backup/discussions
+    about: Вопросы, советы и обмен опытом.

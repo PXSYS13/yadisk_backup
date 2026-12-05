@@ -171,7 +171,7 @@
           `скачано ${fmt.num(rc.done)}, отложено ${fmt.num(Math.max(0, rc.checked - rc.done))}`)
         : tile('run', 'Скорость', '…', 'считаю — нужно полминуты');
     } else if (sm.failed_files) {
-      fourth = tile('err', 'Не скачались', fmt.num(sm.failed_files), 'можно повторить');
+      fourth = tile('err', 'Не скачались', fmt.num(sm.failed_files), 'повторить или забыть');
     } else if (sm.preview_only_files) {
       fourth = tile('violet', 'Есть превью', fmt.num(sm.preview_only_files), 'уменьшенные копии фото');
     } else {

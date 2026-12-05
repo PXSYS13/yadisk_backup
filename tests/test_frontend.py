@@ -4538,3 +4538,161 @@ def test_regressions_360_links_setup_sort_and_wrap_text():
     assert len(out["drawnLines"]) == 2
     assert out["drawnLines"][0] == "alpha beta"
     assert out["drawnLines"][1].startswith("gamma delta") and out["drawnLines"][1].endswith("…")
+
+
+_IGNORE_AND_SHORTCUT_HARNESS = r"""
+const path = require('path');
+global.window = globalThis;
+global.addEventListener = () => {};
+global.removeEventListener = () => {};
+global.location = { search: '', hash: '#/details/disk', pathname: '/' };
+const nodes = {};
+const mkEl = (id) => {
+  const e = {
+    id: id || '', innerHTML: '', textContent: '', value: '', className: '', disabled: false,
+    dataset: {}, style: {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {}, focus() {},
+    querySelector: () => null, querySelectorAll: () => [],
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+  };
+  if (id) nodes[id] = e;
+  return e;
+};
+global.document = Object.assign(mkEl('doc'), {
+  documentElement: mkEl('html'), body: mkEl('body'), createElement: () => mkEl(''),
+  querySelectorAll: () => [], querySelector: () => null,
+  getElementById: (id) => (nodes[id] = nodes[id] || mkEl(id)),
+});
+global.localStorage = { getItem: () => null, setItem() {} };
+global.matchMedia = () => ({ matches: false, addEventListener() {} });
+
+for (const f of ['core.js', 'shared.js', 'components.js', 'screens/details.js', 'screens/settings.js', 'screens/setup.js']) {
+  require(path.join(process.env.JS_DIR, f));
+}
+
+const App = window.App;
+const posts = [];
+App.confirm = async () => true;
+App.refresh = () => {};
+App.api.post = async (url, body) => {
+  posts.push({ url, body });
+  return { ok: true, data: { ok: true, count: 1, msg: 'ok' } };
+};
+
+let fileListStatus = 'failed';
+App.api.get = async (url) => {
+  if (url.startsWith('/api/disk/failed')) {
+    return {
+      ok: true,
+      data: {
+        total: 1, failed: 1, gone: 1,
+        reasons: { 'Файла больше нет на Диске': 1 },
+        items: [{
+          path: 'disk:/tools/DrWeb_04_024/YandexDisk30Setup.exe',
+          name: 'YandexDisk30Setup.exe',
+          size: 1800000, state: 'failed', reason: 'Файла больше нет на Диске', preview: false, gone: true,
+        }],
+      },
+    };
+  }
+  if (url.startsWith('/api/disk/files')) {
+    const items = fileListStatus === 'excluded'
+      ? [{
+        path: 'disk:/tools/DrWeb_04_024/YandexDisk30Setup.exe',
+        name: 'YandexDisk30Setup.exe', dir: '/tools/DrWeb_04_024',
+        size: 1800000, state: 'excluded', state_label: 'Забыт',
+        reason: 'Забыт вами — программа его не качает', ignored: true, gone: false, preview: false, trashed: false,
+      }]
+      : [{
+        path: 'disk:/tools/DrWeb_04_024/YandexDisk30Setup.exe',
+        name: 'YandexDisk30Setup.exe', dir: '/tools/DrWeb_04_024',
+        size: 1800000, state: 'failed', state_label: 'Не скачался',
+        reason: 'Файла больше нет на Диске', ignored: false, gone: true, preview: false, trashed: false,
+      }];
+    return {
+      ok: true,
+      data: {
+        ok: true, source: 'disk', status: fileListStatus, total: 1, page: 1, pages: 1, limit: 100,
+        counts: { all: 2, downloaded: 1, not_downloaded: 1, queued: 0, deferred: 0, failed: 1, excluded: 1, limited: 0 },
+        items,
+      },
+    };
+  }
+  if (url.startsWith('/api/disk/folder_progress')) {
+    return { ok: true, data: { ok: true, path: 'disk:/', folders: [], total: 0, complete: 0, empty: true } };
+  }
+  return { ok: true, data: {} };
+};
+
+const tick = () => new Promise((r) => setTimeout(r, 20));
+(async () => {
+  App.state.route = 'details';
+  App.screens.details.mount(mkEl('screen-details'));
+  App.screens.details.show({ source: 'disk' });
+  await tick();
+  const problemsHtml = nodes['det-problems'].innerHTML;
+  const failedTableHtml = nodes['det-files-body'].innerHTML;
+
+  await App.actions['ignore-file']({
+    disabled: false,
+    dataset: { source: 'disk', path: 'disk:/tools/DrWeb_04_024/YandexDisk30Setup.exe', name: 'YandexDisk30Setup.exe', state: 'failed' },
+  });
+  await App.actions['ignore-bulk']({
+    disabled: false,
+    dataset: { source: 'disk', mode: 'gone', count: '1' },
+  });
+
+  fileListStatus = 'excluded';
+  App.actions['files-filter']({ dataset: { status: 'excluded' } });
+  await tick();
+  const excludedTableHtml = nodes['det-files-body'].innerHTML;
+
+  await App.actions['unignore-file']({
+    disabled: false,
+    dataset: { source: 'disk', path: 'disk:/tools/DrWeb_04_024/YandexDisk30Setup.exe', name: 'YandexDisk30Setup.exe' },
+  });
+
+  const setRoot = mkEl('screen-settings');
+  App.screens.settings.mount(setRoot);
+  const settingsHtml = setRoot.innerHTML;
+
+  App.state.status = { token: { ok: true }, config: { download_dir_set: true }, cookies: { ok: true } };
+  App.screens.setup.mount(mkEl('screen-setup'));
+  App.screens.setup.show();
+  const setupDoneHtml = nodes['setup-step'].innerHTML;
+
+  await App.actions['create-shortcut']({ disabled: false, dataset: {} });
+
+  process.stdout.write(JSON.stringify({
+    problemsHtml, failedTableHtml, excludedTableHtml, settingsHtml, setupDoneHtml, posts,
+  }));
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
+def test_details_ignore_unignore_and_desktop_shortcut_ui():
+    res = subprocess.run(["node", "-e", _IGNORE_AND_SHORTCUT_HARNESS], capture_output=True, text=True,
+                         encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert 'data-action="ignore-file"' in out["problemsHtml"]
+    assert "Забыть удалённый с Диска" in out["problemsHtml"]
+    assert 'data-action="ignore-file"' in out["failedTableHtml"]
+    assert ">забыт<" in out["excludedTableHtml"]
+    assert 'data-action="unignore-file"' in out["excludedTableHtml"] and "Вернуть" in out["excludedTableHtml"]
+    assert 'data-action="create-shortcut"' in out["settingsHtml"] and "Ярлык на рабочем столе" in out["settingsHtml"]
+    assert 'data-action="update-check"' in out["settingsHtml"] and 'data-option="auto_update"' in out["settingsHtml"]
+    assert 'data-action="create-shortcut"' in out["setupDoneHtml"]
+    assert out["posts"] == [
+        {"url": "/api/disk/ignore", "body": {"mode": "paths", "paths": ["disk:/tools/DrWeb_04_024/YandexDisk30Setup.exe"]}},
+        {"url": "/api/disk/ignore", "body": {"mode": "gone"}},
+        {"url": "/api/disk/unignore", "body": {"paths": ["disk:/tools/DrWeb_04_024/YandexDisk30Setup.exe"]}},
+        {"url": "/api/shortcut/desktop"},
+    ]
+
+
+def test_release_workflow_yaml_parses_and_checks_version():
+    wf = (Path(webapp.paths.PROJECT) / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "APP_VERSION" in wf and "pyproject.toml" in wf and "gh release create" in wf
+    assert "contents: write" in wf and "workflow_dispatch" in wf

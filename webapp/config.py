@@ -14,7 +14,13 @@ import threading
 from dotenv import dotenv_values, load_dotenv, set_key
 from fastapi import HTTPException
 
-from utils import CATEGORY_LABELS, MAX_DISK_FOLDERS, decode_disk_folders, previews_enabled, safe_int
+from utils import (
+    CATEGORY_LABELS,
+    MAX_DISK_FOLDERS,
+    decode_disk_folders,
+    previews_enabled,
+    safe_int,
+)
 from webapp import paths
 
 log = logging.getLogger("webui")
@@ -97,6 +103,8 @@ def get_settings() -> dict:
             "previews": previews_enabled(),
             # Закрыли программу посреди скачивания — при следующем запуске продолжить самой
             "resume": env_flag("BACKUP_RESUME_ON_START", True),
+            # Автоматически ставить новые версии с GitHub, когда ничего не качается
+            "auto_update": env_flag("BACKUP_AUTO_UPDATE", False),
             "category_labels": dict(CATEGORY_LABELS),
         }
 

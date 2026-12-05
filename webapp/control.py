@@ -32,9 +32,14 @@ from utils import (
     to_disk_path,
     to_long_path,
 )
-from webapp import access, config, folders, paths
-from webapp import people as people_mod
-from webapp import rescue as rescue_mod
+from webapp import (
+    access,
+    config,
+    folders,
+    paths,
+    people as people_mod,
+    rescue as rescue_mod,
+)
 from webapp.clean_routes import (  # noqa: F401 — реэкспорт для обратной совместимости
     CLEAN_BUSY,
     CLEAN_IDS_FILE,
@@ -57,7 +62,14 @@ from webapp.organize_routes import (  # noqa: F401 — реэкспорт для
     organize,
     organize_stop,
 )
-from webapp.queue_db import list_problem_files, preview_db, reset_failed_disk_files
+from webapp.queue_db import (
+    ignore_files,
+    invalidate_db_stats_cache,
+    list_problem_files,
+    preview_db,
+    reset_failed_disk_files,
+    unignore_files,
+)
 from webapp.tasks import (
     SLOT_DISK,
     SLOT_LINKS,
@@ -117,6 +129,7 @@ class SettingsPayload(BaseModel):
     gentle: bool | None = None
     previews: bool | None = None
     resume: bool | None = None
+    auto_update: bool | None = None
 
 
 @router.get("/api/settings")
@@ -163,6 +176,8 @@ def api_set_settings(p: SettingsPayload):
         updates["YADISK_PREVIEWS"] = "1" if p.previews else "0"
     if p.resume is not None:
         updates["BACKUP_RESUME_ON_START"] = "1" if p.resume else "0"
+    if p.auto_update is not None:
+        updates["BACKUP_AUTO_UPDATE"] = "1" if p.auto_update else "0"
     config.ensure_env_file()
     if updates:
         config.env_set_many_verified(updates)
@@ -391,11 +406,98 @@ def api_problem_files(source: str, limit: int = 200, demo: str | None = None):
     if source not in ("disk", "unlim"):
         raise HTTPException(404, "Нет такого источника")
     if demo_on(demo):
-        return {"items": [], "reasons": {}, "total": 0, "failed": 0}
+        return {"items": [], "reasons": {}, "total": 0, "failed": 0, "gone": 0}
     limit = max(1, min(limit, 2000))
     if source == "disk":
         return list_problem_files(paths.DB_FILE, "files", "remote_path", limit)
     return list_problem_files(paths.UNLIM_DB_FILE, "unlim_files", "file_id", limit)
+
+
+class IgnoreFilesPayload(BaseModel):
+    paths: list[str] = Field(default_factory=list, max_length=500)
+    mode: str = Field(default="paths", pattern="^(paths|gone|all_failed)$")
+
+
+class UnignoreFilesPayload(BaseModel):
+    paths: list[str] = Field(default_factory=list, max_length=500)
+    all: bool = False
+
+
+def _source_db_spec(source: str) -> tuple[Path, str, str]:
+    if source == "disk":
+        return paths.DB_FILE, "files", "remote_path"
+    if source == "unlim":
+        return paths.UNLIM_DB_FILE, "unlim_files", "file_id"
+    raise HTTPException(404, "Нет такого источника")
+
+
+@router.post("/api/{source}/ignore")
+def api_ignore_files(source: str, p: IgnoreFilesPayload):
+    """«Забыть файл»: помечает упавшие (или отложенные вне активного скачивания) файлы
+    как забытые, чтобы программа перестала их качать и прогресс дошёл до 100%."""
+    db_file, table, id_col = _source_db_spec(source)
+    frozen = tm.frozen()
+    if frozen:
+        return {"ok": False, "msg": frozen}
+    if busy := busy_msg():
+        return {"ok": False, "msg": busy}
+    if p.mode == "paths" and not p.paths:
+        raise HTTPException(400, "Не выбран файл")
+    r = _rescue()
+    source_alive = tm.any_alive(SLOT_DISK) if source == "disk" else tm.any_alive(UNLIM_SLOT_PREFIX)
+    # Отложенные файлы (pending) трогаем только вне запущенного скачивания, а failed — всегда
+    allow_deferred = not r.is_running() and not source_alive
+    try:
+        n, blocked_def = ignore_files(
+            db_file, table, id_col,
+            file_paths=p.paths, mode=p.mode, allow_deferred=allow_deferred,
+        )
+    except sqlite3.Error as e:
+        return {"ok": False, "msg": f"База данных занята: {e}"}
+    if source == "disk" and n:
+        folders.invalidate_folders_summary_cache()
+    if not n and blocked_def:
+        return {"ok": False, "msg": "Чтобы забыть файл, который ждёт Яндекса, сначала остановите скачивание"}
+    if not n:
+        return {"ok": True, "count": 0, "msg": "Нечего забывать — этот файл уже не в списке ошибок"}
+    log.info("забыто файлов (%s, %s): %d", source, p.mode, n)
+    if n == 1:
+        msg = "Файл забыт — программа больше не будет его скачивать. Вернуть его можно во вкладке «Не выбраны»."
+    else:
+        msg = f"Забыто: {files_text(n)}. Программа больше не будет их скачивать; вернуть можно во вкладке «Не выбраны»."
+    return {"ok": True, "count": n, "msg": msg}
+
+
+@router.post("/api/{source}/unignore")
+def api_unignore_files(source: str, p: UnignoreFilesPayload):
+    """«Вернуть в очередь»: снимает пометку «забыт пользователем» и возвращает файл в очередь."""
+    db_file, table, id_col = _source_db_spec(source)
+    frozen = tm.frozen()
+    if frozen:
+        return {"ok": False, "msg": frozen}
+    if busy := busy_msg():
+        return {"ok": False, "msg": busy}
+    if not p.all and not p.paths:
+        raise HTTPException(400, "Не выбран файл")
+    try:
+        n = unignore_files(db_file, table, id_col, file_paths=p.paths, all_ignored=p.all)
+    except sqlite3.Error as e:
+        return {"ok": False, "msg": f"База данных занята: {e}"}
+    if source == "disk" and n:
+        folders.invalidate_folders_summary_cache()
+    if not n:
+        return {"ok": True, "count": 0, "msg": "Нечего возвращать — файл уже в очереди"}
+    log.info("возвращено из забытых (%s): %d", source, n)
+    r = _rescue()
+    if r.is_running():
+        ok, msg = r.requeue_now(source)
+        if ok:
+            return {"ok": True, "count": n, "msg": f"Вернул в очередь {files_text(n)}: {msg}"}
+    if n == 1:
+        msg = "Файл снова в очереди — скачается при следующем запуске."
+    else:
+        msg = f"Снова в очереди: {files_text(n)} — скачаются при следующем запуске."
+    return {"ok": True, "count": n, "msg": msg}
 
 
 @router.get("/api/disk/preview")
@@ -510,6 +612,10 @@ def safe_remove_db_files(base_file: Path) -> tuple[bool, str]:
 @router.post("/api/disk/clear")
 def disk_clear():
     """«Забыть список файлов» Диска: очистка БД + надёжная остановка задач."""
+    if frozen := tm.frozen():
+        return {"ok": False, "msg": frozen}
+    if busy := busy_msg():
+        return {"ok": False, "msg": busy}
     config.set_resume_pending(False)
     r = _rescue()
     if r.is_running():
@@ -517,6 +623,7 @@ def disk_clear():
     r.forget()
     stop_and_wait(tm.stop_matching(SLOT_DISK))
     res = safe_remove_db_files(paths.DB_FILE)
+    invalidate_db_stats_cache(paths.DB_FILE)
     folders.invalidate_folders_summary_cache()
     return _resp(res)
 
@@ -524,10 +631,16 @@ def disk_clear():
 @router.post("/api/unlim/clear")
 def unlim_clear():
     """«Забыть список файлов» Безлимита: очистка БД + надёжная остановка воркеров."""
+    if frozen := tm.frozen():
+        return {"ok": False, "msg": frozen}
+    if busy := busy_msg():
+        return {"ok": False, "msg": busy}
     config.set_resume_pending(False)
     r = _rescue()
     if r.is_running():
         r.stop()
     r.forget()
     stop_and_wait(tm.stop_matching(UNLIM_SLOT_PREFIX))
-    return _resp(safe_remove_db_files(paths.UNLIM_DB_FILE))
+    res = safe_remove_db_files(paths.UNLIM_DB_FILE)
+    invalidate_db_stats_cache(paths.UNLIM_DB_FILE)
+    return _resp(res)

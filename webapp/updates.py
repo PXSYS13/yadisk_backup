@@ -37,9 +37,11 @@ MAX_BYTES = 512 * 1024
 _VERSION_RE = re.compile(r"v?(\d{1,6})\.(\d{1,6})(?:\.(\d{1,6}))?")
 
 _lock = threading.Lock()
-# asked_at — когда последний раз спрашивали GitHub (time.monotonic), latest — последний удачный ответ
-_state: dict = {"asked_at": None, "latest": None, "busy": False}
+# asked_at — когда последний раз спрашивали GitHub (time.monotonic), latest — последний удачный ответ,
+# checked_at — когда завершилась последняя проверка (unix-время для UI), last_ok — ответил ли GitHub
+_state: dict = {"asked_at": None, "latest": None, "busy": False, "checked_at": None, "last_ok": None}
 _thread: threading.Thread | None = None  # последняя фоновая проверка (тесты ждут её)
+_on_found = None  # хук: новая версия найдена в фоне (webapp.selfupdate.maybe_auto_install)
 
 
 def parse_version(text) -> tuple[int, int, int] | None:
@@ -111,21 +113,110 @@ def update_info(latest: dict | None, current: str | None = None) -> dict | None:
     return {"current": current, "latest": latest["version"], "url": latest["url"]}
 
 
-def check() -> dict | None:
+def set_on_found(hook) -> None:
+    """Регистрирует обработчик, вызываемый после удачной фоновой проверки новой версии."""
+    global _on_found
+    _on_found = hook
+
+
+def meta() -> dict:
+    """Служебное состояние проверки обновлений для «Настроек» (без сетевых запросов)."""
+    with _lock:
+        latest = _state.get("latest")
+        return {
+            "checked_at": _state.get("checked_at"),
+            "last_ok": _state.get("last_ok"),
+            "busy": bool(_state.get("busy")),
+            "latest": latest.get("version") if isinstance(latest, dict) else None,
+            "url": latest.get("url") if isinstance(latest, dict) else RELEASES_PAGE,
+        }
+
+
+def check(*, trigger_auto: bool = True) -> dict | None:
     """Спросить GitHub сейчас. Удачный ответ запоминается, неудача ничего не стирает."""
     found = None
     try:
         found = fetch_latest()
     finally:
+        now_wall = time.time()
         with _lock:
             if found is not None:
                 _state["latest"] = found
+            _state["checked_at"] = now_wall
+            _state["last_ok"] = found is not None
             _state["busy"] = False
     if found is None:
         log.info("проверка новой версии: GitHub не ответил, спрошу снова через %d ч", CHECK_EVERY_SEC // 3600)
     elif is_newer(found["version"], utils.APP_VERSION):
         log.info("на GitHub вышла версия %s (у нас %s)", found["version"], utils.APP_VERSION)
+        if trigger_auto and _on_found is not None:
+            try:
+                _on_found(found)
+            except Exception as e:
+                log.debug("хук автообновления: %s: %s", type(e).__name__, e)
     return found
+
+
+def check_now() -> dict:
+    """Ручная проверка обновлений по кнопке «Проверить сейчас»: сразу спрашивает GitHub."""
+    current = utils.APP_VERSION
+    if not RELEASES_URL:
+        return {
+            "ok": False,
+            "state": "disabled",
+            "current": current,
+            "latest": None,
+            "url": RELEASES_PAGE,
+            "checked_at": None,
+            "msg": "Проверка обновлений сейчас отключена",
+        }
+    wait_thread: threading.Thread | None = None
+    with _lock:
+        if _state["busy"]:
+            wait_thread = _thread
+        else:
+            _state["asked_at"] = time.monotonic()
+            _state["busy"] = True
+    if wait_thread is not None:
+        wait_thread.join(timeout=10.0)
+        with _lock:
+            found = _state.get("latest") if _state.get("last_ok") else None
+            checked_at = _state.get("checked_at")
+    else:
+        found = check(trigger_auto=False)
+        with _lock:
+            checked_at = _state.get("checked_at")
+    if found is None:
+        with _lock:
+            prev = _state.get("latest")
+        return {
+            "ok": False,
+            "state": "offline",
+            "current": current,
+            "latest": prev["version"] if isinstance(prev, dict) else None,
+            "url": prev["url"] if isinstance(prev, dict) else RELEASES_PAGE,
+            "checked_at": checked_at,
+            "msg": "GitHub сейчас не ответил — проверьте интернет и попробуйте позже",
+        }
+    if is_newer(found["version"], current):
+        return {
+            "ok": True,
+            "state": "available",
+            "current": current,
+            "latest": found["version"],
+            "url": found["url"],
+            "checked_at": checked_at,
+            "msg": f"Вышла версия {found['version']} — можно обновиться одной кнопкой",
+        }
+    return {
+        "ok": True,
+        "state": "up_to_date",
+        "current": current,
+        "latest": found["version"],
+        "url": found["url"],
+        "checked_at": checked_at,
+        "msg": f"У вас последняя версия ({current})",
+    }
 
 
 def snapshot(now: float | None = None) -> dict | None:

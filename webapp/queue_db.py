@@ -14,7 +14,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from state import CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER
+from state import (
+    CATEGORY_SKIP_MARKER,
+    EXCLUDED_MARKERS,
+    FOLDER_SKIP_MARKER,
+    USER_SKIP_MARKER,
+)
 from unlim_common import DEFERRED_MARKER, RELEASE_IN_PROGRESS_SQL, unlim_tx
 from utils import CATEGORY_LABELS, categorize, sqlite_tx, utc_ts
 from webapp import paths
@@ -67,10 +72,11 @@ def empty_db_stats() -> dict:
     return {
         "total": 0, "pending": 0, "downloaded": 0, "skipped": 0,
         "failed": 0, "in_progress": 0,
-        # Сняты выбором человека: category_* — категории и папки вместе (так их
-        # показывает интерфейс: «не выбраны»), folder_* — только выбор папок
+        # Сняты выбором человека: category_* — категории, папки и забытые файлы вместе (так их
+        # показывает интерфейс: «не выбраны»), folder_* — только папки, user_* — забытые кнопкой
         "category_skipped": 0, "category_skipped_bytes": 0,
         "folder_skipped": 0, "folder_skipped_bytes": 0,
+        "user_skipped": 0, "user_skipped_bytes": 0,
         "bytes_total": 0, "bytes_done": 0,
         "bytes_done_real": 0, "bytes_pending": 0,
         "bytes_in_progress": 0, "bytes_failed": 0,
@@ -83,6 +89,17 @@ def empty_db_stats() -> dict:
         # Страховочные превью у ещё не скачанных оригиналов
         "previews": 0,
     }
+
+
+def invalidate_db_stats_cache(db_file: Path | None = None) -> None:
+    """Сбрасывает кэш db_stats для указанной БД (или всех БД)."""
+    with _DB_STATS_LOCK:
+        if db_file is None:
+            _DB_STATS_CACHE.clear()
+        else:
+            key_prefix = str(db_file)
+            for k in [k for k in _DB_STATS_CACHE if k[0] == key_prefix]:
+                _DB_STATS_CACHE.pop(k, None)
 
 
 _DB_STATS_LOCK = threading.Lock()
@@ -124,9 +141,10 @@ def db_stats(db_file: Path, table: str = "files",
         for r in c.execute(
             f"SELECT status, ({def_expr}) AS deferred, "
             f"(COALESCE(error, '') = ?) AS cat_x, (COALESCE(error, '') = ?) AS fold_x, "
+            f"(COALESCE(error, '') = ?) AS user_x, "
             f"COUNT(*) AS n, COALESCE(SUM(size),0) AS b "
-            f"FROM {table} GROUP BY status, deferred, cat_x, fold_x",
-            (DEFERRED_MARKER, CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER),
+            f"FROM {table} GROUP BY status, deferred, cat_x, fold_x, user_x",
+            (DEFERRED_MARKER, CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, USER_SKIP_MARKER),
         ):
             st = r["status"]
             n = r["n"]
@@ -147,14 +165,17 @@ def db_stats(db_file: Path, table: str = "files",
                 out["bytes_done_real"] += b
                 out["bytes_done"] += b
             elif st == "skipped":
-                # У Безлимита все skipped — исключённые выбором (как в file_list.py);
-                # у Диска skipped без маркера выбора — файлы, найденные на диске при докачке
-                if table == "unlim_files" or r["cat_x"] or r["fold_x"]:
+                # У Безлимита все skipped — исключённые выбором или забытые (как в file_list.py);
+                # у Диска skipped без маркера исключения — файлы, найденные на диске при докачке
+                if table == "unlim_files" or r["cat_x"] or r["fold_x"] or r["user_x"]:
                     out["category_skipped"] += n
                     out["category_skipped_bytes"] += b
                     if r["fold_x"]:
                         out["folder_skipped"] += n
                         out["folder_skipped_bytes"] += b
+                    if r["user_x"]:
+                        out["user_skipped"] += n
+                        out["user_skipped_bytes"] += b
                 else:
                     out["bytes_done"] += b
 
@@ -170,10 +191,11 @@ def db_stats(db_file: Path, table: str = "files",
                 pass
         try:
             if table == "files":
+                marks = ",".join("?" * len(EXCLUDED_MARKERS))
                 out["previews"] = c.execute(
-                    "SELECT COUNT(*) FROM files WHERE preview_path IS NOT NULL "
-                    "AND NOT (status = 'downloaded' OR (status = 'skipped' AND COALESCE(error, '') NOT IN (?, ?)))",
-                    (CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER),
+                    f"SELECT COUNT(*) FROM files WHERE preview_path IS NOT NULL "
+                    f"AND NOT (status = 'downloaded' OR (status = 'skipped' AND COALESCE(error, '') NOT IN ({marks})))",
+                    EXCLUDED_MARKERS,
                 ).fetchone()[0]
             else:
                 out["previews"] = c.execute(
@@ -342,13 +364,13 @@ def preview_db(db_file: Path, table: str, id_col: str) -> dict:
             for k, label in CATEGORY_LABELS.items()
         }
         total = 0
-        # Снятое выбором папок не считаем: галочки категорий должны показывать то,
-        # что реально попадёт в очередь
+        # Снятое выбором папок и забытое пользователем не считаем: галочки категорий
+        # должны показывать то, что реально попадёт в очередь
         for row in c.execute(
             f"SELECT {category_key_expr(table, id_col)}, COALESCE(size, 0) FROM {table} "
             f"WHERE status IN ('pending','downloaded','skipped','in_progress','failed') "
-            f"AND COALESCE(error, '') <> ?",
-            (FOLDER_SKIP_MARKER,),
+            f"AND COALESCE(error, '') NOT IN (?, ?)",
+            (FOLDER_SKIP_MARKER, USER_SKIP_MARKER),
         ):
             cat = categorize(row[0])
             summary[cat]["count"] += 1
@@ -450,6 +472,159 @@ def filter_to_folders(db_file: Path, folders: list[str]) -> tuple[int, int]:
             c.close()
 
 
+# ── Забыть файл / вернуть в очередь ──
+
+GONE_ERROR_SQL = (
+    "(lower(substr(COALESCE(error, ''), 1, 6)) = 'gone |' "
+    "OR lower(substr(COALESCE(error, ''), 1, 40)) LIKE '%pathnotfound%')"
+)
+
+
+def is_gone_error(error: str | None) -> bool:
+    """True, если ошибка означает «Файла больше нет на Диске» (gone | / PathNotFound)."""
+    low = (error or "").lower()
+    return low.startswith("gone |") or "pathnotfound" in low[:40]
+
+
+def ignore_files(
+    db_file: Path,
+    table: str,
+    id_col: str,
+    *,
+    file_paths: list[str] | None = None,
+    mode: str = "paths",
+    allow_deferred: bool = True,
+) -> tuple[int, int]:
+    """Помечает проблемные файлы как «забытые пользователем» (status='skipped', error=USER_SKIP_MARKER).
+
+    mode:
+      - 'paths': конкретные пути/file_id из file_paths (упавшие, а при allow_deferred=True и отложенные).
+      - 'gone': все упавшие с ошибкой «Файла больше нет на Диске».
+      - 'all_failed': все упавшие (status='failed').
+
+    Возвращает (сколько забыто, сколько из запрошенных сейчас отложены и заблокированы активным скачиванием).
+    Скачанные файлы и файлы в работе (in_progress) никогда не трогает.
+    """
+    table = validate_sql_ident(table, ALLOWED_TABLES, "table")
+    id_col = validate_sql_ident(id_col, ALLOWED_COLUMNS, "column")
+    if not db_file.exists():
+        return (0, 0)
+    c = None
+    try:
+        c = connect_rw(db_file)
+        c.execute("PRAGMA journal_mode=WAL")
+        cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        if not cols:
+            return (0, 0)
+        sets = ["status='skipped'", "error=?"]
+        if "storage_host" in cols:
+            sets.append("storage_host=NULL")
+        if table == "files" and "local_path" in cols:
+            sets.append("local_path=NULL")
+        if table == "unlim_files":
+            if "worker_id" in cols:
+                sets.append("worker_id=NULL")
+            if "attempts" in cols:
+                sets.append("attempts=0")
+        set_sql = ", ".join(sets)
+        def_expr = deferred_sql()
+        updated = 0
+        blocked_deferred = 0
+        with sqlite_tx(c):
+            if mode == "gone":
+                updated = c.execute(
+                    f"UPDATE {table} SET {set_sql} WHERE status='failed' AND {GONE_ERROR_SQL}",
+                    (USER_SKIP_MARKER,),
+                ).rowcount
+            elif mode == "all_failed":
+                updated = c.execute(
+                    f"UPDATE {table} SET {set_sql} WHERE status='failed'",
+                    (USER_SKIP_MARKER,),
+                ).rowcount
+            else:
+                unique = list(dict.fromkeys(p for p in (file_paths or []) if p))
+                if not unique:
+                    return (0, 0)
+                if allow_deferred:
+                    where = f"{id_col}=? AND (status='failed' OR (status='pending' AND {def_expr}))"
+                    params = [(USER_SKIP_MARKER, p, DEFERRED_MARKER) for p in unique]
+                else:
+                    where = f"{id_col}=? AND status='failed'"
+                    params = [(USER_SKIP_MARKER, p) for p in unique]
+                for p_row in params:
+                    cur = c.execute(f"UPDATE {table} SET {set_sql} WHERE {where}", p_row)
+                    if cur.rowcount and cur.rowcount > 0:
+                        updated += cur.rowcount
+                if not allow_deferred and updated < len(unique):
+                    marks = ",".join("?" * len(unique))
+                    blocked_deferred = int(c.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE {id_col} IN ({marks}) "
+                        f"AND status='pending' AND {def_expr}",
+                        [*unique, DEFERRED_MARKER],
+                    ).fetchone()[0])
+        if updated:
+            invalidate_db_stats_cache(db_file)
+        return (updated, blocked_deferred)
+    finally:
+        if c is not None:
+            c.close()
+
+
+def unignore_files(
+    db_file: Path,
+    table: str,
+    id_col: str,
+    *,
+    file_paths: list[str] | None = None,
+    all_ignored: bool = False,
+) -> int:
+    """Возвращает забытые пользователем файлы (USER_SKIP_MARKER) обратно в очередь (pending)."""
+    table = validate_sql_ident(table, ALLOWED_TABLES, "table")
+    id_col = validate_sql_ident(id_col, ALLOWED_COLUMNS, "column")
+    if not db_file.exists():
+        return 0
+    c = None
+    try:
+        c = connect_rw(db_file)
+        c.execute("PRAGMA journal_mode=WAL")
+        cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        if not cols:
+            return 0
+        sets = ["status='pending'", "error=NULL"]
+        if "storage_host" in cols:
+            sets.append("storage_host=NULL")
+        if table == "unlim_files":
+            if "worker_id" in cols:
+                sets.append("worker_id=NULL")
+            if "attempts" in cols:
+                sets.append("attempts=0")
+        set_sql = ", ".join(sets)
+        restored = 0
+        with sqlite_tx(c):
+            if all_ignored:
+                restored = c.execute(
+                    f"UPDATE {table} SET {set_sql} WHERE status='skipped' AND error=?",
+                    (USER_SKIP_MARKER,),
+                ).rowcount
+            else:
+                unique = list(dict.fromkeys(p for p in (file_paths or []) if p))
+                if not unique:
+                    return 0
+                for p in unique:
+                    cur = c.execute(
+                        f"UPDATE {table} SET {set_sql} WHERE {id_col}=? AND status='skipped' AND error=?",
+                        (p, USER_SKIP_MARKER),
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        restored += cur.rowcount
+        if restored:
+            invalidate_db_stats_cache(db_file)
+        return restored
+    finally:
+        if c is not None:
+            c.close()
+
+
 # ── Что не скачалось и почему ──
 
 
@@ -465,7 +640,7 @@ def list_problem_files(db_file: Path, table: str, id_col: str, limit: int) -> di
     """Нескачанные файлы: упавшие и отложенные, с причиной простыми словами."""
     table = validate_sql_ident(table, ALLOWED_TABLES, "table")
     id_col = validate_sql_ident(id_col, ALLOWED_COLUMNS, "column")
-    out: dict = {"items": [], "reasons": {}, "total": 0, "failed": 0}
+    out: dict = {"items": [], "reasons": {}, "total": 0, "failed": 0, "gone": 0}
     if not db_file.exists():
         return out
     c = None
@@ -475,25 +650,29 @@ def list_problem_files(db_file: Path, table: str, id_col: str, limit: int) -> di
         preview_col = "preview_path" if "preview_path" in cols else "NULL AS preview_path"
         where = f"status='failed' OR (status='pending' AND {deferred_sql()})"
         for r in c.execute(f"SELECT status, error, COUNT(*) AS n FROM {table} WHERE {where} "
-                           f"GROUP BY status, substr(error, 1, 20)", (DEFERRED_MARKER,)):
+                           f"GROUP BY status, substr(error, 1, 40)", (DEFERRED_MARKER,)):
             text = reason_text(r["error"])
             out["reasons"][text] = out["reasons"].get(text, 0) + r["n"]
             out["total"] += r["n"]
             if r["status"] == "failed":
                 out["failed"] += r["n"]
-        # Сначала упавшие: их можно повторить кнопкой, а отложенных бывают тысячи, и за ними
+                if is_gone_error(r["error"]):
+                    out["gone"] += r["n"]
+        # Сначала упавшие: их можно повторить или забыть, а отложенных бывают тысячи, и за ними
         # упавшие не попадали в первые limit строк
         for r in c.execute(
             f"SELECT {id_col} AS path, size, status, error, {preview_col} FROM {table} WHERE {where} "
             f"ORDER BY status, {id_col} LIMIT ?",
             (DEFERRED_MARKER, limit),
         ):
+            is_failed = r["status"] == "failed"
             out["items"].append({
                 "path": r["path"], "name": os.path.basename(str(r["path"]).rstrip("/")),
                 "size": r["size"] or 0,
                 "state": "deferred" if r["status"] == "pending" else "failed",
                 "reason": reason_text(r["error"]),
                 "preview": bool(r["preview_path"]),
+                "gone": is_failed and is_gone_error(r["error"]),
             })
     except sqlite3.Error as e:
         out["error"] = str(e)

@@ -139,6 +139,7 @@ code{font-family:var(--mono);font-size:.9em;background:var(--surface-2);padding:
 .brand-text{display:flex;flex-direction:column;min-width:0}
 .brand-name{font-family:var(--font-display);font-weight:600;font-size:15px;line-height:1.25;letter-spacing:-.01em}
 .brand-sub{font-size:12px;color:var(--text-3);margin-top:1px}
+.brand-sub.has-update{color:var(--ok);font-weight:600}
 .nav{position:relative;display:flex;flex-direction:column;gap:2px}
 .nav a{position:relative;z-index:1;display:flex;align-items:center;gap:12px;min-height:36px;padding:0 12px;border-radius:10px;color:var(--text-2);font-weight:500;font-size:14.5px;transition:background-color .15s ease,color .15s ease}
 .nav a:hover{background:var(--surface-2);color:var(--text);text-decoration:none}
@@ -712,6 +713,7 @@ fieldset.bare:disabled .tree,fieldset.bare:disabled .folders-summary{opacity:.6}
 .switch input:checked{background:var(--accent)}
 .switch input:checked::after{transform:translateX(20px)}
 .switch input:disabled{opacity:.45;cursor:not-allowed}
+.switch button{flex:none}
 /* Спокойная подсказка под переключателем: например, браузер запретил уведомления */
 .switch:has(.switch-hint:not(.hidden)){align-items:flex-start}
 .switch .switch-hint{display:flex;align-items:flex-start;gap:10px;max-width:68ch;margin-top:10px;padding:10px 14px;border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-2);font-size:14px}
@@ -783,6 +785,7 @@ table.list td{padding:12px;border-bottom:1px solid var(--border);vertical-align:
 table.list tr:last-child td{border-bottom:none}
 table.list .pick{width:28px;padding-right:0}
 table.list .pick input{width:16px;height:16px;accent-color:var(--accent);margin:2px 0 0}
+table.list .row-act{width:1%;white-space:nowrap;text-align:right;padding-left:8px}
 .clean-bar{gap:10px;align-items:center;margin:4px 0 12px;flex-wrap:wrap}
 .view-switch{display:inline-flex;margin:0}
 .view-switch .seg-tab svg{width:15px;height:15px;margin-right:6px;vertical-align:-2px}

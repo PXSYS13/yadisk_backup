@@ -2,7 +2,9 @@
 
 import json
 import sqlite3
+
 import pytest
+
 import unlim_common as uc
 from utils import EXIT_OUTAGE
 
@@ -652,6 +654,7 @@ def test_make_session_sets_secure_cookies_and_missing_required_cookies_domain_al
 
 def test_unlim_verify_cache_logs_read_error_and_normalizes_writes(tmp_path, caplog):
     import logging
+
     from utils import path_key
 
     bad_db = tmp_path / "corrupt.db"

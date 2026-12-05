@@ -211,9 +211,9 @@ def test_many_donations_do_not_push_out_newer_manual_records():
 
 
 def test_invisible_characters_are_dropped_from_names_and_messages():
-    raw = {"supporters": [{"name": "Ан​на‮", "message": "t​.me/канал⁦ спасибо"}]}
+    raw = {"supporters": [{"name": "Ан\u200bна\u202e", "message": "t\u200b.me/канал\u2066 спасибо"}]}
     item = supporters.normalize(raw)["supporters"][0]
-    assert item["name"] == "Анна" and "​" not in item["message"] and "⁦" not in item["message"]
+    assert item["name"] == "Анна" and "\u200b" not in item["message"] and "\u2066" not in item["message"]
 
 
 def test_fetch_remote_survives_a_stalled_body(monkeypatch):

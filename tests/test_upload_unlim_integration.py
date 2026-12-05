@@ -559,8 +559,7 @@ def test_scan_source_folder_skips_unchanged_and_chunk_stream_throttles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Повторный скан пропускает чтение неизменившихся файлов; _ChunkStream ограничивает on_progress."""
-    from uploader import engine as eng_mod
-    from uploader import transport_web as tw_mod
+    from uploader import engine as eng_mod, transport_web as tw_mod
     from uploader.state import UploadState
 
     src = tmp_path / "src"

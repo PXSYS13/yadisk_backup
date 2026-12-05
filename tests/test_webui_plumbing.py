@@ -154,6 +154,7 @@ def test_task_read_closes_stdout_wait_or_kill_reaps_and_redact_hides_input():
     """Task._read закрывает stdout в finally, wait_or_kill ждёт после kill, _redact_cmd маскирует --input."""
     import io
     import subprocess
+
     from fastapi import HTTPException
 
     class ClosedTrackingStream(io.StringIO):
@@ -374,8 +375,8 @@ def test_upload_unlim_read_endpoints_do_not_create_db_when_missing(tmp_path, mon
 
 def test_webui_contracts_version_router_order_and_shutdown_cancels_update_timers(tmp_path, monkeypatch):
     """webui.APP_VERSION импортируется, порядок роутеров сохранён, shutdown отменяет таймеры selfupdate."""
-    from uploader import paths as up_paths
     import webapp.selfupdate
+    from uploader import paths as up_paths
 
     assert isinstance(webui.APP_VERSION, str) and webui.APP_VERSION
     monkeypatch.setattr(up_paths, "DB_FILE", tmp_path / "no_upload.db")
@@ -463,9 +464,9 @@ def test_demo_isolation_clean_and_failed_routes(monkeypatch, tmp_path):
     clean_demo = client.get("/api/unlim/clean?demo=done").json()
     assert clean_demo == {"ok": True, "ready": 0, "ready_bytes": 0, "trashed": 0, "trashed_bytes": 0}
     disk_failed = client.get("/api/disk/failed?demo=done").json()
-    assert disk_failed == {"items": [], "reasons": {}, "total": 0, "failed": 0}
+    assert disk_failed == {"items": [], "reasons": {}, "total": 0, "failed": 0, "gone": 0}
     unlim_failed = client.get("/api/unlim/failed?demo=done").json()
-    assert unlim_failed == {"items": [], "reasons": {}, "total": 0, "failed": 0}
+    assert unlim_failed == {"items": [], "reasons": {}, "total": 0, "failed": 0, "gone": 0}
 
 
 def test_task_last_summary_and_local_disk_swr_and_gallery_long_path(monkeypatch, tmp_path):

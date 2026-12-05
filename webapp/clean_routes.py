@@ -10,9 +10,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from utils import files_text
-from webapp import paths
-from webapp import rescue as rescue_mod
-from webapp import tasks as tasks_mod
+from webapp import paths, rescue as rescue_mod, tasks as tasks_mod
 from webapp.db_predicates import connect_ro
 from webapp.demo import demo_on
 from webapp.organize_routes import ORGANIZE_BUSY
@@ -40,7 +38,7 @@ class CleanPayload(BaseModel):
 
 
 def _unlim_id(fid: str) -> bool:
-    return len(fid) <= 4096 and (fid.startswith("/photounlim/") or fid.startswith("photounlim:/"))
+    return len(fid) <= 4096 and fid.startswith(("/photounlim/", "photounlim:/"))
 
 
 @router.get("/api/unlim/clean")

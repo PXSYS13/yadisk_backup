@@ -36,15 +36,33 @@
       .map(([text, n]) => `<li>${esc(text)} — <b>${fmt.files(n)}</b></li>`).join('');
     // Все упавшие, а не только из первых строк: за тысячами отложенных их могло не быть видно
     const failed = problems.failed || 0;
-    const rows = problems.items.map((x) => `<tr>
+    const gone = problems.gone || 0;
+    const rows = problems.items.map((x) => {
+      const canForget = x.state === 'failed' || x.state === 'deferred';
+      const forgetBtn = canForget
+        ? `<button type="button" class="small ghost" data-action="ignore-file" data-source="${source}" ` +
+          `data-path="${esc(x.path)}" data-name="${esc(x.name)}" data-state="${esc(x.state)}" ` +
+          `title="Перестать скачивать этот файл и убрать из ошибок">${App.icon('x')}Забыть</button>`
+        : '';
+      return `<tr>
         <td class="name">${esc(x.name)}${x.preview ? ' <span class="badge">есть превью</span>' : ''}</td>
         <td>${fmt.bytes(x.size)}</td>
         <td><span class="badge ${x.state === 'deferred' ? 'wait' : 'err'}">${x.state === 'deferred' ? 'ждёт Яндекса' : 'не скачался'}</span></td>
-        <td class="small muted">${esc(x.state === 'deferred' ? 'сервер Яндекса не отвечает' : x.reason)}</td></tr>`).join('');
+        <td class="small muted">${esc(x.state === 'deferred' ? 'сервер Яндекса не отвечает' : x.reason)}</td>
+        <td class="row-act">${forgetBtn}</td></tr>`;
+    }).join('');
+    let bulkIgnore = '';
+    if (gone > 0) {
+      const label = gone === 1 ? 'Забыть удалённый с Диска' : `Забыть удалённые с Диска (${fmt.num(gone)})`;
+      bulkIgnore = `<button type="button" data-action="ignore-bulk" data-source="${source}" data-mode="gone" data-count="${gone}">${App.icon('x')}${label}</button>`;
+    } else if (failed > 1) {
+      bulkIgnore = `<button type="button" data-action="ignore-bulk" data-source="${source}" data-mode="all_failed" data-count="${failed}">${App.icon('x')}Забыть все не скачавшиеся (${fmt.num(failed)})</button>`;
+    }
     App.html(box, `<ul class="reasons">${reasons}</ul>
       ${failed ? `<div class="row" style="margin-bottom:14px"><button type="button" class="primary" data-action="retry-failed" data-source="${source}">${App.icon('refresh')}Повторить не скачавшиеся</button>
+        ${bulkIgnore}
         <span class="tiny">Файлы, которые ждут Яндекса, программа повторяет сама.</span></div>` : ''}
-      <div class="scroll"><table class="list"><thead><tr><th>Файл</th><th>Размер</th><th>Состояние</th><th>Почему</th></tr></thead>
+      <div class="scroll"><table class="list"><thead><tr><th>Файл</th><th>Размер</th><th>Состояние</th><th>Почему</th><th class="row-act" aria-label="Действие"></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
       ${problems.total > problems.items.length ? `<p class="tiny" style="margin-top:8px">Показаны первые ${problems.items.length} из ${fmt.num(problems.total)}.</p>` : ''}`);
   }
@@ -101,7 +119,7 @@
       ? `<button type="button" class="link fp-name" data-action="fp-open" data-path="${esc(f.path)}" title="Показать папки внутри">${label}${App.icon('chevron')}</button>`
       : `<span class="fp-name">${label}</span>`;
     const meta = f.files ? `${fmt.num(f.done)} из ${fmt.filesOf(f.files)} · ${fmt.bytes(f.bytes_done)} из ${fmt.bytes(f.bytes)}`
-      : `${fmt.files(f.excluded)} — ${fmt.plural(f.excluded, 'не выбран', 'не выбраны', 'не выбраны')} в «Настройках»`;
+      : `${fmt.files(f.excluded)} — ${fmt.plural(f.excluded, 'не выбран или забыт', 'не выбраны или забыты', 'не выбраны или забыты')}`;
     let tail = '';
     if (f.complete && f.on_disk) {
       tail = `<button type="button" class="small ghost" data-action="open-disk-folder" data-path="${esc(f.path)}">${App.icon('folder')}Открыть папку</button>`;
@@ -442,15 +460,31 @@
           `<span class="tiny">${x.size ? fmt.bytes(x.size) : ''}</span></div></div>`;
       }).join('')}</div>`);
     } else {
+      const hasRowAct = items.some((x) => x.state === 'failed' || x.state === 'deferred' || x.ignored);
       const rows = items.map((x) => {
         const pickHtml = !pick ? '' : `<td class="pick">${x.trashed ? '' : `<input type="checkbox" data-action="clean-pick" ` +
           `data-path="${esc(x.path)}" aria-label="Выбрать ${esc(x.name)}"${picked.has(x.path) ? ' checked' : ''}>`}</td>`;
-        return FT.rowHtml(x, { pickHtml });
+        let actionHtml = '';
+        if (hasRowAct) {
+          if (x.state === 'failed' || x.state === 'deferred') {
+            actionHtml = `<td class="row-act"><button type="button" class="small ghost" data-action="ignore-file" ` +
+              `data-source="${source}" data-path="${esc(x.path)}" data-name="${esc(x.name)}" data-state="${esc(x.state)}" ` +
+              `title="Перестать скачивать этот файл">${App.icon('x')}Забыть</button></td>`;
+          } else if (x.ignored) {
+            actionHtml = `<td class="row-act"><button type="button" class="small ghost" data-action="unignore-file" ` +
+              `data-source="${source}" data-path="${esc(x.path)}" data-name="${esc(x.name)}" ` +
+              `title="Вернуть этот файл в очередь скачивания">${App.icon('refresh')}Вернуть</button></td>`;
+          } else {
+            actionHtml = '<td class="row-act"></td>';
+          }
+        }
+        return FT.rowHtml(x, { pickHtml, actionHtml });
       }).join('');
       const pageBox = !pick ? '' : `<th class="pick">${free.length ? `<input type="checkbox" data-action="clean-pick-page" ` +
         `aria-label="Выбрать все на этой странице"${free.every((x) => picked.has(x.path)) ? ' checked' : ''}>` : ''}</th>`;
+      const actHead = hasRowAct ? '<th class="row-act" aria-label="Действие"></th>' : '';
       FT.renderTable(bodyBox, {
-        headHtml: `${pageBox}<th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th>`,
+        headHtml: `${pageBox}<th>Файл</th><th>Размер</th><th>Состояние</th><th>Подробности</th>${actHead}`,
         rowsHtml: rows,
       });
     }
@@ -766,7 +800,8 @@
       const root = byId('screen-details');
       const mutSel = '[data-action="verify-start"],[data-action="verify-stop"],[data-action="verify-requeue"],' +
         '[data-action="clean-start"],[data-action="clean-stop"],[data-action="details-relist"],' +
-        '[data-action="retry-failed"],[data-action="rescue-start"]';
+        '[data-action="retry-failed"],[data-action="rescue-start"],' +
+        '[data-action="ignore-file"],[data-action="ignore-bulk"],[data-action="unignore-file"]';
       if (!offline && root && typeof root.querySelectorAll === 'function') {
         for (const b of root.querySelectorAll(mutSel)) {
           if (b.dataset && b.dataset.offDis === '1') {
@@ -1013,6 +1048,67 @@
     const yes = await App.confirm({ title: 'Остановить чистку?', ok: 'Остановить',
       text: 'Уже убранные файлы останутся в Корзине Яндекса и отмечены в списке. Остальные останутся на Безлимите.' });
     if (yes) App.run(btn, () => App.api.post('/api/unlim/clean/stop', {}));
+  });
+
+  function reloadDetailsLists(src) {
+    loadProblems();
+    loadFiles();
+    if (src === 'disk') loadFolders();
+  }
+
+  App.action('ignore-file', async (btn) => {
+    const src = btn.dataset.source || source;
+    const filePath = btn.dataset.path || '';
+    const name = btn.dataset.name || 'этот файл';
+    const st = btn.dataset.state || 'failed';
+    if (!filePath) return;
+    const yes = await App.confirm(st === 'deferred'
+      ? {
+        title: `Забыть «${name}»?`,
+        ok: 'Забыть файл',
+        text: 'Этот файл сейчас ждёт ответа сервера Яндекса и может докачаться сам. Если забыть его, ' +
+          'программа перестанет пытаться его скачать и не будет учитывать в процентах. Если передумаете, ' +
+          'файл можно вернуть в очередь во вкладке «Не выбраны».',
+      }
+      : {
+        title: `Забыть «${name}»?`,
+        ok: 'Забыть файл',
+        text: 'Программа перестанет пытаться скачать этот файл и уберёт его из ошибок — прогресс дойдёт до 100%, ' +
+          'если других проблем нет. Если передумаете, его всегда можно вернуть в очередь во вкладке «Не выбраны».',
+      });
+    if (!yes) return;
+    const res = await App.run(btn, () => App.api.post(`/api/${src}/ignore`, { mode: 'paths', paths: [filePath] }));
+    if (res && res.ok) reloadDetailsLists(src);
+  });
+
+  App.action('ignore-bulk', async (btn) => {
+    const src = btn.dataset.source || source;
+    const mode = btn.dataset.mode === 'gone' ? 'gone' : 'all_failed';
+    const count = Number(btn.dataset.count) || 0;
+    const yes = await App.confirm(mode === 'gone'
+      ? {
+        title: `Забыть удалённые с Диска (${fmt.files(count)})?`,
+        ok: 'Забыть файлы',
+        text: 'Программа перестанет пытаться скачать файлы, которых больше нет на Диске, и уберёт их из ошибок. ' +
+          'Если какой-то файл восстановите из Корзины Диска, его можно вернуть в очередь во вкладке «Не выбраны».',
+      }
+      : {
+        title: `Забыть все не скачавшиеся (${fmt.files(count)})?`,
+        ok: 'Забыть все',
+        text: 'Программа перестанет пытаться скачать эти файлы и уберёт их из ошибок. ' +
+          'Если передумаете, вернуть их в очередь можно во вкладке «Не выбраны».',
+      });
+    if (!yes) return;
+    const res = await App.run(btn, () => App.api.post(`/api/${src}/ignore`, { mode }));
+    if (res && res.ok) reloadDetailsLists(src);
+  });
+
+  App.action('unignore-file', async (btn) => {
+    const src = btn.dataset.source || source;
+    const filePath = btn.dataset.path || '';
+    if (!filePath) return;
+    const res = await App.run(btn, () => App.api.post(`/api/${src}/unignore`, { paths: [filePath] }));
+    if (res && res.ok) reloadDetailsLists(src);
   });
 
   // Тот же путь, что «Обновить список» на Главной: с выбранными папками, и ход сбора виден на Главной

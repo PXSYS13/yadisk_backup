@@ -307,8 +307,7 @@ def test_sorter_manager_frozen_config_order_cancelled_rollback_and_single_model_
 
     from sorter.organizer import SortOptions, build_sort_plan, execute_sort_plan
     from sorter.vision.models import ModelPackPaths
-    from sorter.webapp import config as sorter_cfg
-    from sorter.webapp import manager as sorter_mgr
+    from sorter.webapp import config as sorter_cfg, manager as sorter_mgr
     from webapp.tasks import tm
 
     src1 = tmp_path / "src1"

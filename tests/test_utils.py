@@ -238,6 +238,7 @@ def test_resolve_local_path_windows_case_collision(tmp_path):
 def test_cleaned_folder_keeps_file_names(tmp_path, folder, local_folder):
     """Чистка имени папки не трогает имена файлов внутри — связи между файлами проекта живы."""
     import os
+
     from utils import resolve_local_path
 
     out_dir = str(tmp_path / "downloads")
@@ -247,6 +248,7 @@ def test_cleaned_folder_keeps_file_names(tmp_path, folder, local_folder):
 
 def test_cleaned_file_name_still_gets_hash(tmp_path):
     import os
+
     from utils import _short_hash, resolve_local_path
 
     out_dir = str(tmp_path / "downloads")
@@ -257,6 +259,7 @@ def test_cleaned_file_name_still_gets_hash(tmp_path):
 
 def test_twin_of_cleaned_folder_gets_hash_only_on_collision(tmp_path):
     import os
+
     from utils import _short_hash, resolve_local_path
 
     out_dir = str(tmp_path / "downloads")
@@ -272,6 +275,7 @@ def test_twin_of_cleaned_folder_gets_hash_only_on_collision(tmp_path):
 def test_without_existing_paths_keeps_pre_231_rule(tmp_path):
     """Без набора занятых путей (ссылки, запасной путь downloader) — хеш при любой чистке, как раньше."""
     import os
+
     from utils import _short_hash, legacy_local_path, resolve_local_path
 
     out_dir = str(tmp_path / "downloads")
@@ -286,6 +290,7 @@ def test_without_existing_paths_keeps_pre_231_rule(tmp_path):
 
 def test_taken_hashed_name_gets_a_number(tmp_path):
     import os
+
     from utils import _short_hash, path_key, resolve_local_path
 
     out_dir = str(tmp_path / "downloads")
@@ -312,6 +317,7 @@ def test_remote_path_is_clean(path, clean):
 
 def test_path_key_folds_case_only_where_fs_ignores_it(monkeypatch):
     import os
+
     import utils
 
     upper, lower = os.path.join("Out", "Docs", "A.txt"), os.path.join("out", "docs", "a.txt")
@@ -330,6 +336,7 @@ def test_path_key_mixed_slashes_on_windows():
 
 def test_is_safe_download_dir(tmp_path):
     import os
+
     from utils import is_safe_download_dir
 
     # Корни дисков
@@ -442,6 +449,7 @@ def test_organize_get_date_jpeg_exif(tmp_path):
 
 def test_organize_get_date_mtime_fallback(tmp_path):
     import os
+
     import organize
 
     unknown = tmp_path / "random_file.doc"

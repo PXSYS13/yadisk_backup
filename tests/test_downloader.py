@@ -569,6 +569,7 @@ def test_download_one_diagnostics_classification(tmp_path, monkeypatch):
 
 def test_download_all_lazy_bounded_queue(tmp_path, monkeypatch):
     import threading
+
     import downloader
 
     yielded_count = 0
@@ -648,6 +649,7 @@ def test_download_all_lazy_bounded_queue(tmp_path, monkeypatch):
 
 def test_download_all_closes_clients_on_non_keyboard_interrupt_error(tmp_path, monkeypatch):
     import sqlite3
+
     import downloader
 
     closed = []
@@ -696,6 +698,7 @@ def test_download_all_closes_clients_on_non_keyboard_interrupt_error(tmp_path, m
 
 def test_token_state_logs_exceptions_at_debug_level(monkeypatch, caplog):
     import logging
+
     import downloader
 
     class BadClient:

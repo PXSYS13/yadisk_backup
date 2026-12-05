@@ -342,8 +342,8 @@ def test_widget_import_takes_every_paid_type_and_still_hides(tmp_path):
 
 
 @pytest.mark.parametrize("text", [
-    "Пишите t​.me/spamchan",       # нулевая ширина внутри ссылки
-    "Пишите @​spamchan",           # и после @
+    "Пишите t\u200b.me/spamchan",       # нулевая ширина внутри ссылки
+    "Пишите @\u200bspamchan",           # и после @
     "Подписывайтесь@spamchan",          # @ сразу после слова
     "Спасибо...@spamchan",
     "Пишите ＠spamchan",                # широкий @
@@ -462,6 +462,7 @@ def test_get_supporters_force_refresh_respects_cooldown(monkeypatch):
 
 def test_api_supporters_passes_force_refresh(monkeypatch):
     from fastapi.testclient import TestClient
+
     import webui
 
     seen = []

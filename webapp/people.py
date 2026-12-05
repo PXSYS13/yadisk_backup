@@ -17,10 +17,12 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from webapp import control as control_mod
-from webapp import db_predicates
-from webapp import rescue as rescue_mod
-from webapp import tasks as tasks_mod
+from webapp import (
+    control as control_mod,
+    db_predicates,
+    rescue as rescue_mod,
+    tasks as tasks_mod,
+)
 from webapp.tasks import check_not_frozen
 
 log = logging.getLogger("webui.people")
@@ -30,6 +32,8 @@ PEOPLE_AVAILABLE: bool = True
 PEOPLE_UNAVAILABLE_REASON: str = ""
 
 try:
+    import sorter.webapp.config as cfg_mod
+    import sorter.webapp.manager as mgr_mod
     from sorter import paths
     from sorter.clustering import (
         find_age_bridge_candidates,
@@ -53,8 +57,6 @@ try:
         to_long_path,
         validate_dir_safe,
     )
-    import sorter.webapp.config as cfg_mod
-    import sorter.webapp.manager as mgr_mod
 
     manager: Any = mgr_mod.manager
 except ImportError as _imp_exc:

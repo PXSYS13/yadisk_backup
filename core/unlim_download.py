@@ -66,7 +66,10 @@ from utils import (  # noqa: E402
     remove_preview,
     sqlite_tx,
 )
-from verify import Item as VerifyItem, run_check  # noqa: E402
+from verify import (  # noqa: E402
+    Item as VerifyItem,
+    run_check,
+)
 
 LOG_FILE = os.path.join(LOG_DIR, "unlim.log")
 # Сколько кластеров (дней) запрашиваем одним вызовом API
@@ -94,7 +97,7 @@ class ListBroken(UnlimError):
 
 def is_unlim_id(file_id: str) -> bool:
     """Файл безлимита: путь mpfs «/photounlim/…» или имя фотосреза «photounlim:/…»."""
-    return file_id.startswith(UNLIM_ROOT + "/") or file_id.startswith("photounlim:")
+    return file_id.startswith((UNLIM_ROOT + "/", "photounlim:"))
 
 
 def unlim_twin(file_id: str) -> str:
@@ -274,6 +277,34 @@ def drop_rows_outside_unlim() -> int:
     return len(rows)
 
 
+def prune_gone_failed_unlim(seen_paths: set[str]) -> int:
+    """Убирает из unlim_files упавшие с gone/PathNotFound строки, которых нет в полном списке mpfs/list."""
+    c = db()
+    rows = c.execute(
+        "SELECT file_id FROM unlim_files WHERE status = 'failed' "
+        "AND (lower(substr(COALESCE(error, ''), 1, 6)) = 'gone |' "
+        "OR lower(substr(COALESCE(error, ''), 1, 40)) LIKE '%pathnotfound%')"
+    ).fetchall()
+    stale = [
+        (str(r["file_id"]),)
+        for r in rows
+        if is_unlim_id(str(r["file_id"]))
+        and str(r["file_id"]) not in seen_paths
+        and unlim_twin(str(r["file_id"])) not in seen_paths
+    ]
+    if not stale:
+        return 0
+    with sqlite_tx(c):
+        c.executemany(
+            "DELETE FROM unlim_files WHERE file_id = ? AND status = 'failed' "
+            "AND (lower(substr(COALESCE(error, ''), 1, 6)) = 'gone |' "
+            "OR lower(substr(COALESCE(error, ''), 1, 40)) LIKE '%pathnotfound%')",
+            stale,
+        )
+    log.info("mpfs/list: убраны пропавшие failed-строки безлимита: %d", len(stale))
+    return len(stale)
+
+
 def _list_page_patiently(s, sk, uid, offset: int) -> list[dict]:
     """Страница списка; не пришла — ещё попытки с паузами LIST_PAGE_PAUSES. Отказ во входе — сразу наружу."""
     for pause in LIST_PAGE_PAUSES:
@@ -355,6 +386,10 @@ def collect_via_list(s, sk, uid) -> int:
         log.warning("mpfs/list: в %s есть вложенные папки (%d) — их содержимое не собрано", UNLIM_ROOT, dirs)
         print(f"  ⚠️ В безлимите есть вложенные папки ({dirs}): файлы внутри них программа пока не "
               f"скачивает. Если они вам нужны, напишите нам: {TELEGRAM_CHANNEL}", flush=True)
+    else:
+        pruned = prune_gone_failed_unlim(known)
+        if pruned:
+            print(f"  ↷ Убрал из списка пропавшие файлы безлимита: {files_text(pruned)}", flush=True)
     log.info("mpfs/list: %d файлов, %s, новых %d", seen, human_bytes(total_bytes), added)
     return seen
 

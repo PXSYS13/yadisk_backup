@@ -62,7 +62,10 @@ from utils import (  # noqa: E402
     is_sqlite_disk_error,
     to_long_path,
 )
-from verify import Item as VerifyItem, _not_owners  # noqa: E402
+from verify import (  # noqa: E402
+    Item as VerifyItem,
+    _not_owners,
+)
 
 DB_FILE = UNLIM_DB_FILE
 log = logging.getLogger("unlim_clean")

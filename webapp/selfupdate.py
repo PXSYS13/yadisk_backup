@@ -21,8 +21,7 @@ from fastapi import APIRouter
 
 import utils
 from utils import IS_WINDOWS
-from webapp import config, paths, selfupdate_pkg, updates
-from webapp import rescue as rescue_mod
+from webapp import config, paths, rescue as rescue_mod, selfupdate_pkg, updates
 from webapp.selfupdate_pkg import (  # noqa: F401 — реэкспорт публичного и тестового API
     ASK_AUTHOR,
     BACKUP_DIRNAME,
@@ -125,6 +124,8 @@ exit_code: int | None = None
 _updated: dict | None = None
 _restart_timer: threading.Timer | None = None  # отложенный вызов _exit_for_restart
 _fallback: threading.Timer | None = None  # жёсткий выход, если сервер не остановился сам
+# Версия, которую автообновление уже пробовало поставить в этом запуске (чтобы не крутить в цикле)
+_auto_attempted_version: str | None = None
 
 
 # ── Обёртки над selfupdate_pkg, учитывающие monkeypatch атрибутов webapp.selfupdate ──
@@ -553,7 +554,54 @@ def demo_job(kind: str) -> dict | None:
     return job
 
 
-# ── Адрес ──
+def maybe_auto_install(_found: dict | None = None) -> bool:
+    """Если включено «Устанавливать обновления автоматически», запускает установку в фоне.
+
+    Срабатывает только когда: не демо, установка возможна, лаунчер умеет автоперезапуск
+    (код 75), ничего не качается/не загружается/не сортируется, и эту версию ещё не пробовали.
+    """
+    global _auto_attempted_version
+    if os.environ.get("YADISK_DEMO") == "1":
+        return False
+    if not config.get_settings().get("auto_update"):
+        return False
+    offered = updates.offered_version()
+    if not offered:
+        return False
+    with _lock:
+        if _auto_attempted_version == offered:
+            return False
+        if _job is not None and _job.get("state") in ("running", "restarting", "restart_manual"):
+            return False
+    cfg = config.get_config()
+    info = install_info(cfg)
+    if not info["ok"] or info["busy"] or info["restart"] != "auto":
+        return False
+    with _lock:
+        if _auto_attempted_version == offered:
+            return False
+        _auto_attempted_version = offered
+    ok, msg = start_install()
+    if ok:
+        log.info("автообновление: запускаю установку версии %s", offered)
+    else:
+        log.info("автообновление пропущено (%s): %s", offered, msg)
+    return ok
+
+
+updates.set_on_found(maybe_auto_install)
+
+
+# ── Адреса ──
+
+
+@router.post("/api/update/check")
+def api_update_check():
+    """«Проверить обновления»: сразу спросить GitHub о последней версии."""
+    res = updates.check_now()
+    if res.get("state") == "available":
+        res["install"] = install_info(config.get_config())
+    return res
 
 
 @router.post("/api/update/install")

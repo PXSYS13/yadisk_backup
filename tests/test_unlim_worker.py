@@ -1795,6 +1795,7 @@ def test_prepare_zip_captcha_403_is_rate_limit():
 
 def test_save_preview_guards_exceptions_and_rejects_foreign_host_with_auth_session(db, quiet_worker, dirs, monkeypatch, caplog):
     import logging
+
     import unlim_common as uc
 
     w = quiet_worker

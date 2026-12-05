@@ -53,7 +53,6 @@ from webapp.listing import (
     write_listing,
 )
 from webapp.local_disk import LOW_FREE_BYTES, free_space
-from webapp.rescue_view import progress_meter
 from webapp.queue_db import (
     db_has_pending,
     db_has_rows,
@@ -66,6 +65,7 @@ from webapp.queue_db import (
     unskip_category_marker,
     unskip_markers,
 )
+from webapp.rescue_view import progress_meter
 from webapp.tasks import (
     SLOT_DISK,
     SLOT_UNLIM_COLLECT,

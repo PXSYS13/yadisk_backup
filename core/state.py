@@ -110,7 +110,11 @@ _DATES_TO_CHECK = (
 # снимает их webui.py; сбор списка обновляет у таких строк размер и MD5, но не статус
 CATEGORY_SKIP_MARKER = "not in selected categories"
 FOLDER_SKIP_MARKER = "not in selected folders"
+# Файл явно «забыт» человеком (кнопка «Забыть файл»): не скачивается, не портит 100%,
+# переживает смену категорий/папок и обновление списка; вернуть в очередь можно вручную
+USER_SKIP_MARKER = "ignored by user"
 SELECTION_MARKERS = (CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER)
+EXCLUDED_MARKERS = (CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, USER_SKIP_MARKER)
 
 
 class State:
@@ -244,14 +248,15 @@ class State:
         """
         items_list = [
             (*item[:3], item[3] if len(item) > 3 else None,
-             item[4] if len(item) > 4 else None, *SELECTION_MARKERS)
+             item[4] if len(item) > 4 else None, *EXCLUDED_MARKERS)
             for item in items
         ]
         if not items_list:
             return
+        marks = ", ".join("?" * len(EXCLUDED_MARKERS))
         with self._tx() as conn:
             conn.executemany(
-                """
+                f"""
                 INSERT INTO files (remote_path, size, md5, modified, created, status)
                 VALUES (?, ?, ?, ?, ?, 'pending')
                 ON CONFLICT(remote_path) DO UPDATE SET
@@ -266,7 +271,7 @@ class State:
                         THEN 'pending'
                         ELSE files.status
                     END
-                WHERE files.status <> 'skipped' OR files.error IS NULL OR files.error IN (?, ?)
+                WHERE files.status <> 'skipped' OR files.error IS NULL OR files.error IN ({marks})
                 """,
                 items_list,
             )
@@ -640,6 +645,34 @@ class State:
         return self._conn().execute(
             "SELECT remote_path, size, md5, error FROM files WHERE status='failed'"
         )
+
+    def get_gone_failed_paths(self) -> set[str]:
+        """Упавшие файлы с пометкой «файла больше нет на Диске» — кандидаты на очистку после полного scan."""
+        rows = self._conn().execute(
+            "SELECT remote_path FROM files WHERE status = 'failed' "
+            "AND (lower(substr(COALESCE(error, ''), 1, 40)) LIKE '%pathnotfound%' "
+            "OR lower(substr(COALESCE(error, ''), 1, 6)) = 'gone |')"
+        )
+        return {str(r["remote_path"]) for r in rows}
+
+    def prune_gone_failed(self, remote_paths: Iterable[str]) -> int:
+        """Удаляет из БД упавшие с PathNotFound/gone строки, которых нет в свежем полном списке."""
+        items = [(p,) for p in remote_paths if p]
+        if not items:
+            return 0
+        removed = 0
+        with self._tx() as conn:
+            for start in range(0, len(items), 500):
+                chunk = items[start:start + 500]
+                cur = conn.executemany(
+                    "DELETE FROM files WHERE remote_path = ? AND status = 'failed' "
+                    "AND (lower(substr(COALESCE(error, ''), 1, 40)) LIKE '%pathnotfound%' "
+                    "OR lower(substr(COALESCE(error, ''), 1, 6)) = 'gone |')",
+                    chunk,
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    removed += cur.rowcount
+        return removed
 
     def get_all_downloaded(self) -> Iterable[sqlite3.Row]:
         """Файлы, которые лежат в папке: скачанные и найденные при докачке (skipped без маркера).

@@ -916,9 +916,12 @@ def test_local_disk_cache_long_prefix_and_people_mutual_exclusion(tmp_path, monk
     """local_size снимает \\\\?\\ перед защитой корня, free_space кеширует и чистится, а busy_msg учитывает people_moving."""
     import os
     import shutil
-    from webapp import control as control_mod
-    from webapp import people as people_mod
-    from webapp import verify_routes as verify_mod
+
+    from webapp import (
+        control as control_mod,
+        people as people_mod,
+        verify_routes as verify_mod,
+    )
 
     webapp.local_disk.clear_size_cache()
     if os.name == "nt":

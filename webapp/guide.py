@@ -20,7 +20,7 @@ _DEFAULT_PROJECT = paths.PROJECT
 GUIDE_FILE = paths.PROJECT / "INSTRUCTION_GET_TOKEN.md"
 GUIDE_IMAGES = paths.PROJECT / "docs" / "images"
 GUIDE_GITHUB_URL = "https://github.com/PXSYS13/yadisk_backup/blob/main/INSTRUCTION_GET_TOKEN.md"
-_GUIDE_IMAGE_RE = re.compile(r"[a-z0-9-]+\.(?:webp|png)")
+_GUIDE_IMAGE_RE = re.compile(r"[a-z0-9-]+\.(?:webp|png|svg)")
 _guide_cache: dict = {"key": None, "html": None}
 _ALERT_TITLES = {"NOTE": "Примечание", "TIP": "Совет", "IMPORTANT": "Важно",
                  "WARNING": "Внимание", "CAUTION": "Осторожно"}
@@ -36,20 +36,26 @@ def _guide_images() -> Path:
 _GUIDE_PAGE = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Инструкция · Yandex.Disk Backup</title>
+<meta name="color-scheme" content="light dark">
+<title>Инструкция · Бэкап Яндекс.Диска</title>
 <style>
-  :root{--bg:#000;--surface:#1c1c1e;--surface2:#2c2c2e;--text:#f5f5f7;--muted:#aeaeb2;
-        --line:rgba(255,255,255,.1);--link:#6cb8ff;--green:#30d158;--yellow:#ffd60a;--red:#ff453a}
+  :root{--bg:#0b1117;--surface:#121b24;--surface2:#1b2836;--text:#e6edf3;--muted:#8b9bb0;
+        --line:rgba(255,255,255,.1);--link:#58b4ff;--green:#10b981;--yellow:#f59e0b;--red:#ef4444}
+  @media (prefers-color-scheme: light){
+    :root{--bg:#f6f8fa;--surface:#ffffff;--surface2:#eef2f6;--text:#111827;--muted:#4b5563;
+          --line:rgba(15,23,42,.1);--link:#0284c7;--green:#059669;--yellow:#d97706;--red:#dc2626}
+  }
   body{background:var(--bg);color:var(--text);margin:0;padding:24px 16px 64px;
-       font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,system-ui,sans-serif}
+       font:15px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,system-ui,sans-serif}
   main{max-width:860px;margin:0 auto}
   a{color:var(--link)} a:hover{text-decoration:underline}
   .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;gap:12px;flex-wrap:wrap}
-  .top a{text-decoration:none;padding:6px 12px;border:1px solid var(--line);border-radius:10px}
+  .top a{text-decoration:none;padding:7px 14px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+  .top a:hover{border-color:var(--green);text-decoration:none}
   h1{font-size:26px;line-height:1.25} h2{font-size:21px;margin-top:40px;padding-top:16px;border-top:1px solid var(--line)}
   h3{font-size:17px;margin-top:24px}
   code{background:var(--surface2);padding:2px 6px;border-radius:6px;font-size:13.5px}
-  pre{background:var(--surface);padding:12px 14px;border-radius:10px;overflow:auto} pre code{background:none;padding:0}
+  pre{background:var(--surface);padding:12px 14px;border:1px solid var(--line);border-radius:10px;overflow:auto} pre code{background:none;padding:0}
   kbd{background:var(--surface2);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 6px;font-size:13px}
   table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px;display:block;overflow-x:auto}
   th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top} th{background:var(--surface)}
@@ -66,8 +72,8 @@ _GUIDE_PAGE = """<!doctype html>
 
 
 _GUIDE_SCHEME = (
-    "**Схема:** ваш аккаунт Яндекса → 🔑 токен (Полигон) и 🍪 cookies (Cookie-Editor) → "
-    "программа на `http://localhost:8000` → «Скачать всё» → 📁 папка на вашем компьютере.\n\n"
+    "**Схема:** ваш аккаунт Яндекса → ключ доступа (Полигон) и данные входа для Безлимита → "
+    "программа на `http://localhost:8000` → «Сохранить мои файлы» → папка на вашем компьютере.\n\n"
 )
 
 
@@ -83,7 +89,8 @@ def render_guide() -> str:
     import markdown
 
     gf = _guide_file()
-    key = (str(gf), gf.stat().st_mtime)
+    st = gf.stat()
+    key = (str(gf), st.st_mtime_ns, st.st_size)
     if _guide_cache["key"] == key:
         return _guide_cache["html"]
     text = gf.read_text(encoding="utf-8")
@@ -124,4 +131,9 @@ def guide_image(name: str):
     path = _guide_images() / name
     if not _GUIDE_IMAGE_RE.fullmatch(name) or not path.is_file():
         return JSONResponse({"ok": False, "error": "нет такой картинки"}, status_code=404)
-    return FileResponse(str(path), media_type="image/webp" if name.endswith(".webp") else "image/png")
+    media = (
+        "image/webp" if name.endswith(".webp")
+        else "image/svg+xml" if name.endswith(".svg")
+        else "image/png"
+    )
+    return FileResponse(str(path), media_type=media)

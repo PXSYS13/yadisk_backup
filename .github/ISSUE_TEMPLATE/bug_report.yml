@@ -1,0 +1,45 @@
+name: Сообщить об ошибке
+description: Что-то не работает или ведёт себя неожиданно
+title: "[Баг] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Перед отправкой загляните в раздел **«Помощь»** внутри программы — там можно скачать отчёт для поддержки (без ключа доступа, паролей и cookies) и приложить его сюда.
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Операционная система
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Версия программы
+      description: Указана в левом верхнем углу окна программы (например, 3.6.1).
+      placeholder: "3.6.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: Что произошло?
+      description: Опишите простыми словами, что вы делали и что пошло не так.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Отчёт для поддержки или текст ошибки
+      description: Прикрепите ZIP из «Помощь» → «Скачать отчёт для поддержки» (просто перетащите файл сюда) или вставьте текст ошибки. Не вставляйте свой OAuth-токен и cookies.json!

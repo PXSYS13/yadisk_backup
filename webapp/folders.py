@@ -12,8 +12,13 @@ from pathlib import Path
 import yadisk
 from fastapi import APIRouter
 
-from downloader import api_error_details, is_overdraft, list_disk_folders, make_browse_client
-from state import SELECTION_MARKERS
+from downloader import (
+    api_error_details,
+    is_overdraft,
+    list_disk_folders,
+    make_browse_client,
+)
+from state import EXCLUDED_MARKERS
 from unlim_common import DEFERRED_MARKER
 from utils import remote_parts, to_disk_path, to_long_path
 from webapp import config, paths
@@ -28,6 +33,8 @@ FOLDERS_SUMMARY_SEC = 60
 # Столько папок одного уровня отдаём интерфейсу; об остальных — только число
 FOLDER_PROGRESS_LIMIT = 500
 
+_EXC_MARKS = ",".join("?" * len(EXCLUDED_MARKERS))
+
 # rest — путь внутри папки, cut — где кончается имя подпапки (0 — файл лежит прямо в папке)
 _FOLDER_PROGRESS_SQL = f"""
 SELECT child, COUNT(*) AS n, MAX(deep) AS deep,
@@ -38,10 +45,10 @@ FROM (
     SELECT CASE WHEN cut > 0 THEN substr(rest, 1, cut - 1) END AS child,
            cut > 0 AND instr(substr(rest, cut + 1), '/') > 0 AS deep,
            COALESCE(size, 0) AS size,
-           status = 'downloaded' OR (status = 'skipped' AND COALESCE(error, '') NOT IN (?, ?)) AS done,
+           status = 'downloaded' OR (status = 'skipped' AND COALESCE(error, '') NOT IN ({_EXC_MARKS})) AS done,
            status = 'pending' AND {deferred_sql()} AS deferred,
            status = 'failed' AS failed,
-           status = 'skipped' AND COALESCE(error, '') IN (?, ?) AS excluded
+           status = 'skipped' AND COALESCE(error, '') IN ({_EXC_MARKS}) AS excluded
     FROM (SELECT substr(remote_path, ?) AS rest, instr(substr(remote_path, ?), '/') AS cut,
                  status, error, size
           FROM files WHERE remote_path >= ? AND remote_path < ?)
@@ -98,7 +105,7 @@ def folder_progress(db_file: Path, parent: str = "disk:/", download_dir: str = "
             c = connect_ro(db_file)
             n = len(prefix)
             hi = prefix[:-1] + chr(ord(prefix[-1]) + 1)
-            raw_rows = c.execute(_FOLDER_PROGRESS_SQL, (*SELECTION_MARKERS, DEFERRED_MARKER, *SELECTION_MARKERS,
+            raw_rows = c.execute(_FOLDER_PROGRESS_SQL, (*EXCLUDED_MARKERS, DEFERRED_MARKER, *EXCLUDED_MARKERS,
                                                         n + 1, n + 1, prefix, hi)).fetchall()
             cached_rows = [
                 {"child": r["child"], "deep": r["deep"], **(_progress_counts(r))}

@@ -6,17 +6,17 @@ import hashlib
 import json
 import logging
 import os
-from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import tempfile
 import threading
+import zipfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 from urllib.parse import urljoin, urlparse
-import zipfile
 
 import requests
 

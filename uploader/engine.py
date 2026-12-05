@@ -32,7 +32,12 @@ from uploader.cookies import (
     make_session,
 )
 from uploader.media import classify_local_file, extract_shot_time, should_skip_dir
-from uploader.quota_guard import QuotaGuard, QuotaGuardError, QuotaSnapshot, fetch_quota_snapshot
+from uploader.quota_guard import (
+    QuotaGuard,
+    QuotaGuardError,
+    QuotaSnapshot,
+    fetch_quota_snapshot,
+)
 from uploader.remote_index import sync_remote_index
 from uploader.state import MAX_ATTEMPTS, UploadRow, UploadState
 from uploader.transport_base import UploadTransport

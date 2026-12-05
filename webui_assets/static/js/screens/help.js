@@ -57,6 +57,7 @@
             <a class="btn" href="/guide" target="_blank" rel="noopener">${I('book')}Открыть инструкцию</a>
             <a class="btn primary" href="/api/logs/bundle">${I('download')}Скачать отчёт для поддержки</a>
             <a class="btn" id="help-telegram" href="https://t.me/davronsv" target="_blank" rel="noopener">${I('send')}Написать в Telegram</a>
+            <button type="button" data-action="update-check" id="help-update-check-btn">${I('refresh')}Проверить обновления</button>
           </div></div>
         <div class="card"><details id="help-logs-box"><summary>Журналы программы — для поддержки</summary><div class="body">
           <div class="row" style="margin-bottom:10px"><select id="help-log-select" aria-label="Выбор журнала" style="max-width:360px"></select>
@@ -71,6 +72,8 @@
       App.html(byId('help-health'), healthHtml(s.yandex_health, s));
       App.html(byId('help-news'), (s.news || []).map((n) =>
         `<li><a href="${esc(safeHref(n.url, '#'))}" target="_blank" rel="noopener">${App.icon('external')}${esc(n.title)}</a></li>`).join(''));
+      const updBtn = byId('help-update-check-btn');
+      if (updBtn) updBtn.disabled = !!App.state.offline || !!(s.update_meta && s.update_meta.busy);
       if (s.telegram_url) {
         const tg = byId('help-telegram');
         const nextHref = safeHref(s.telegram_url, 'https://t.me/davronsv');

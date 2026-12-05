@@ -227,3 +227,111 @@ def test_demo_state_update(monkeypatch):
     # Без YADISK_DEMO демо выключено — настоящий ответ
     monkeypatch.delenv("YADISK_DEMO")
     assert client.get("/api/status?demo=update").json()["update"]["latest"] == "999.0.0"
+
+
+def test_manual_update_check_endpoint_states(github, monkeypatch):
+    answers, calls = github
+    monkeypatch.setattr(utils, "APP_VERSION", "3.6.1")
+    monkeypatch.setattr(webapp.access, "check_token", lambda tok: {"ok": False, "msg": "Токен не задан"})
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+
+    # 1. Найдена новая версия
+    answers.append({"version": "3.7.0", "url": PAGE})
+    r1 = client.post("/api/update/check").json()
+    assert r1["ok"] is True and r1["state"] == "available" and r1["latest"] == "3.7.0"
+    assert isinstance(r1["checked_at"], float) and "install" in r1
+    st = client.get("/api/status").json()
+    assert st["update"]["latest"] == "3.7.0"
+    assert st["update_meta"]["last_ok"] is True and st["update_meta"]["latest"] == "3.7.0"
+
+    # 2. Уже последняя версия
+    answers.append({"version": "3.6.1", "url": PAGE})
+    r2 = client.post("/api/update/check").json()
+    assert r2["ok"] is True and r2["state"] == "up_to_date" and "3.6.1" in r2["msg"]
+    assert client.get("/api/status").json()["update"] is None
+
+    # 3. GitHub не ответил
+    answers.append(None)
+    r3 = client.post("/api/update/check").json()
+    assert r3["ok"] is False and r3["state"] == "offline"
+    assert client.get("/api/status").json()["update_meta"]["last_ok"] is False
+    assert len(calls) == 3
+
+    # 4. Проверка выключена (пустой RELEASES_URL)
+    monkeypatch.setattr(updates, "RELEASES_URL", "")
+    r4 = client.post("/api/update/check").json()
+    assert r4["ok"] is False and r4["state"] == "disabled"
+
+
+def test_auto_update_setting_and_maybe_auto_install(github, monkeypatch):
+    import webapp.selfupdate as su
+
+    answers, _calls = github
+    monkeypatch.setattr(utils, "APP_VERSION", "3.6.1")
+    started = []
+    monkeypatch.setattr(su, "start_install", lambda: (started.append(1) or True, "ok"))
+    monkeypatch.setattr(
+        su,
+        "install_info",
+        lambda cfg=None: {"ok": True, "why": None, "busy": None, "restart": "auto", "launcher": "webui.bat"},
+    )
+
+    # По умолчанию auto_update выключен — фоновая проверка не запускает установку
+    answers.append({"version": "3.7.0", "url": PAGE})
+    updates.check()
+    assert started == []
+
+    # Включаем через API настроек — при следующей находке запускается ровно один раз на версию
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+    resp = client.post("/api/settings", json={"auto_update": True}).json()
+    assert resp["ok"] is True and resp["settings"]["auto_update"] is True
+
+    answers.append({"version": "3.7.0", "url": PAGE})
+    updates.check()
+    assert len(started) == 1
+
+    # Повторная проверка той же версии не запускает установку по кругу
+    answers.append({"version": "3.7.0", "url": PAGE})
+    updates.check()
+    assert len(started) == 1
+
+    # Если перезапуск только вручную — автоустановка молчит
+    monkeypatch.setattr(
+        su,
+        "install_info",
+        lambda cfg=None: {"ok": True, "why": None, "busy": None, "restart": "manual", "launcher": "webui.bat"},
+    )
+    answers.append({"version": "3.8.0", "url": PAGE})
+    updates.check()
+    assert len(started) == 1
+
+
+def test_disk_clear_respects_frozen_and_verify(monkeypatch):
+    import webapp.control
+    import webapp.tasks
+
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+    monkeypatch.setattr(webapp.tasks.tm, "_frozen", "Идёт обновление программы")
+    r_frozen = client.post("/api/disk/clear").json()
+    assert r_frozen["ok"] is False and "обновление" in r_frozen["msg"]
+
+    monkeypatch.setattr(webapp.tasks.tm, "_frozen", None)
+    monkeypatch.setattr(webapp.control, "verify_running", lambda: True)
+    r_busy = client.post("/api/unlim/clear").json()
+    assert r_busy["ok"] is False and "проверка" in r_busy["msg"].lower()
+
+
+def test_guide_serves_svg_and_updated_scheme(tmp_path, monkeypatch):
+    import webapp.guide as guide_mod
+
+    (tmp_path / "docs" / "images").mkdir(parents=True)
+    (tmp_path / "docs" / "images" / "ny-banner.svg").write_text("<svg/>", encoding="utf-8")
+    (tmp_path / "INSTRUCTION_GET_TOKEN.md").write_text("```mermaid\ngraph LR\nA-->B\n```\n", encoding="utf-8")
+    monkeypatch.setattr(webapp.paths, "PROJECT", tmp_path)
+    monkeypatch.setattr(guide_mod, "_guide_cache", {"key": None, "html": None})
+
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+    r_guide = client.get("/guide")
+    assert r_guide.status_code == 200 and "Сохранить мои файлы" in r_guide.text
+    r_svg = client.get("/docs/images/ny-banner.svg")
+    assert r_svg.status_code == 200 and "image/svg+xml" in r_svg.headers["content-type"]

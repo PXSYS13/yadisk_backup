@@ -19,7 +19,13 @@ import webapp.rescue_view
 import webapp.tasks
 import webui
 from state import CATEGORY_SKIP_MARKER, DEFERRED_MARKER, FOLDER_SKIP_MARKER, State
-from utils import EXIT_DEFERRED, filesystem_type, fs_type_from_mounts, is_fat_filesystem, remove_preview
+from utils import (
+    EXIT_DEFERRED,
+    filesystem_type,
+    fs_type_from_mounts,
+    is_fat_filesystem,
+    remove_preview,
+)
 
 
 @pytest.fixture()
