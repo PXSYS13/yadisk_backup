@@ -32,6 +32,66 @@ cd "$(dirname "$0")"
 export PYTHONIOENCODING=utf-8
 export PYTHONUTF8=1
 
+# Проверяем поддержку симлинков (на exFAT/FAT32 под Linux/macOS они не поддерживаются файловой системой)
+CAN_SYMLINK=1
+_test_link=".test_symlink_$$"
+if ! ln -s . "$_test_link" 2>/dev/null; then
+    CAN_SYMLINK=0
+else
+    rm -f "$_test_link" 2>/dev/null || true
+fi
+
+# Если предыдущая попытка оставила битый каталог .venv (без python), удаляем его,
+# иначе uv sync падает с ошибкой «no Python executable was found»
+if [ -d .venv ] && [ ! -f .venv/bin/python ] && [ ! -f .venv/Scripts/python.exe ]; then
+    rm -rf .venv
+fi
+
+os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
+arch_name="$(uname -m)"
+
+# Портативный режим: маркер .portable — хранить uv-кэш, Python и виртуальные окружения в папке
+# программы (отдельное venv для каждой ОС/архитектуры), чтобы диск можно было переносить между компьютерами.
+if [ -f .portable ]; then
+    export UV_CACHE_DIR="$(pwd)/.uv/cache"
+    export UV_PYTHON_INSTALL_DIR="$(pwd)/.uv/python"
+    export UV_PYTHON_PREFERENCE="only-managed"
+    export UV_PROJECT_ENVIRONMENT="$(pwd)/.uv/venv-${os_name}-${arch_name}"
+
+    # При переносе папки на другой компьютер или точку монтирования обновляем путь к Python
+    # в pyvenv.cfg и symlink bin/python, чтобы uv не сносил и не пересоздавал venv заново
+    venv_dir="$UV_PROJECT_ENVIRONMENT"
+    venv_cfg="$venv_dir/pyvenv.cfg"
+    if [ -f "$venv_cfg" ] && [ -d "$(pwd)/.uv/python" ]; then
+        for cpydir in "$(pwd)"/.uv/python/cpython-*; do
+            if [ -f "$cpydir/bin/python3" ]; then
+                cur_py_bin="$cpydir/bin"
+                if ! grep -q "^home = $cur_py_bin$" "$venv_cfg" 2>/dev/null; then
+                    sed "s|^home = .*|home = $cur_py_bin|" "$venv_cfg" > "${venv_cfg}.tmp" && mv "${venv_cfg}.tmp" "$venv_cfg"
+                    rm -f "$venv_dir/bin/python"
+                    ln -s "$cur_py_bin/python3" "$venv_dir/bin/python" 2>/dev/null || true
+                fi
+                break
+            fi
+        done
+    fi
+fi
+
+# На exFAT/FAT32 (флешки Ventoy, карты памяти, внешние диски) симлинки запрещены файловой системой.
+# Сам проект, база, кэш и скачанные файлы работают на внешнем диске, а Python и venv выносятся на хост.
+if [ "$CAN_SYMLINK" = "0" ]; then
+    export UV_LINK_MODE="copy"
+    unset UV_PYTHON_INSTALL_DIR
+    rm -rf .uv/python/.temp 2>/dev/null || true
+    proj_hash="$(printf '%s' "$PWD" | cksum | cut -d' ' -f1)"
+    host_venv="${XDG_CACHE_HOME:-$HOME/.cache}/yadisk_backup/venvs/${proj_hash}-${os_name}-${arch_name}"
+    mkdir -p "$(dirname "$host_venv")" 2>/dev/null || host_venv="/tmp/yadisk_backup-${USER:-user}/${proj_hash}-${os_name}-${arch_name}"
+    if [ -d "$host_venv" ] && [ ! -f "$host_venv/bin/python" ] && [ ! -f "$host_venv/Scripts/python.exe" ]; then
+        rm -rf "$host_venv"
+    fi
+    export UV_PROJECT_ENVIRONMENT="$host_venv"
+fi
+
 echo "============================================================"
 echo "  Yandex.Disk Backup"
 echo "============================================================"
@@ -54,7 +114,7 @@ sha256_of() {
     fi
 }
 
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$(pwd)/.uv:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 if ! command -v uv >/dev/null 2>&1; then
     echo "[setup] uv not found. Installing uv $UV_VERSION - runs ONLY ONCE..."
@@ -76,7 +136,11 @@ if ! command -v uv >/dev/null 2>&1; then
         echo "    https://docs.astral.sh/uv/getting-started/installation/"
         exit 1
     fi
-    INSTALLER_NO_MODIFY_PATH=1 sh "$installer" || { echo "[!] The uv installer failed."; exit 1; }
+    if [ -f .portable ]; then
+        INSTALLER_NO_MODIFY_PATH=1 UV_INSTALL_DIR="$(pwd)/.uv" sh "$installer" || { echo "[!] The uv installer failed."; exit 1; }
+    else
+        INSTALLER_NO_MODIFY_PATH=1 sh "$installer" || { echo "[!] The uv installer failed."; exit 1; }
+    fi
     rm -f "$installer"
     if ! command -v uv >/dev/null 2>&1; then
         echo "[!] Could not install uv automatically. Install it manually:"

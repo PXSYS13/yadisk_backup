@@ -571,6 +571,25 @@ def legacy_local_path(download_dir: str, remote_path: str) -> str | None:
     return resolve_local_path(download_dir, remote_path)  # без набора — прежнее правило
 
 
+def resolve_download_dir(value: str | os.PathLike | None, base: str | os.PathLike) -> str:
+    """Абсолютный путь папки скачивания из настройки DOWNLOAD_DIR.
+
+    Пустое значение — папка `downloads` внутри приложения (`base`). Относительный
+    путь (`downloads`, `backup/файлы`) разрешается относительно `base`, а не текущего
+    каталога, — приложение, скопированное на внешний диск, качает в свою папку на
+    любом компьютере. Абсолютный путь возвращается как есть.
+    """
+    import ntpath
+
+    base_str = os.fspath(base)
+    text = (os.fspath(value) if value is not None else "").strip()
+    if not text:
+        return os.path.abspath(os.path.join(base_str, "downloads"))
+    if os.path.isabs(text) or ntpath.isabs(text):
+        return os.path.normpath(text)
+    return os.path.abspath(os.path.join(base_str, text))
+
+
 def ensure_dir(path: str | os.PathLike) -> None:
     """Создаёт директорию и все родительские, если их нет."""
     os.makedirs(to_long_path(str(path)), exist_ok=True)

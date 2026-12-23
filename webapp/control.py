@@ -32,6 +32,7 @@ from utils import (
     is_safe_download_dir,
     normalize_disk_folders,
     remote_parts,
+    resolve_download_dir,
     to_disk_path,
     to_long_path,
 )
@@ -144,6 +145,7 @@ class SettingsPayload(BaseModel):
     resume: bool | None = None
     auto_update: bool | None = None
     autocheck_hours: int | None = None
+    portable: bool | None = None
 
 
 @router.get("/api/settings")
@@ -196,6 +198,9 @@ def api_set_settings(p: SettingsPayload):
         if p.autocheck_hours not in config.AUTOCHECK_HOURS:
             raise HTTPException(400, "Проверять новые файлы можно раз в 6, 12 или 24 часа")
         updates["BACKUP_AUTOCHECK_HOURS"] = str(p.autocheck_hours)
+    portable_toggled = p.portable is not None
+    if portable_toggled:
+        config.set_portable(p.portable)
     config.ensure_env_file()
     if updates:
         config.env_set_many_verified(updates)
@@ -209,9 +214,15 @@ def api_set_settings(p: SettingsPayload):
         autocheck.auto.switched()
     # Число одновременных скачиваний задаётся при запуске: идущее скачивание
     # переключатель не меняет, и человек ждал бы, что интернет освободится сразу
+    msgs: list[str] = []
     if p.gentle is not None and p.gentle != gentle_was and _rescue().is_running():
-        out["msg"] = (f"{'Бережный' if p.gentle else 'Обычный'} режим заработает после перезапуска: "
-                      f"нажмите на Главной «Остановить», а потом «Продолжить». Скачанное сохранится.")
+        msgs.append(f"{'Бережный' if p.gentle else 'Обычный'} режим заработает после перезапуска: "
+                    f"нажмите на Главной «Остановить», а потом «Продолжить». Скачанное сохранится.")
+    if portable_toggled:
+        msgs.append(f"Портативный режим {'включён' if p.portable else 'выключен'}. "
+                    f"Он заработает после перезапуска программы.")
+    if msgs:
+        out["msg"] = " ".join(msgs)
     return out
 
 
@@ -272,17 +283,30 @@ def api_pick_dir():
 @router.post("/api/config/download_dir")
 def api_set_dir(payload: DownloadDirPayload):
     d = (payload.download_dir or "").strip()
+    if not d:
+        raise HTTPException(400, "Пустой путь")
     if locked := _dir_locked():
         raise HTTPException(409, locked)
-    ok, msg = is_safe_download_dir(d)
-    if ok and _inside_program(d):
+    resolved = resolve_download_dir(d, paths.PROJECT)
+    ok, msg = is_safe_download_dir(resolved)
+    if ok and _inside_program(resolved):
         ok, msg = False, "Это папка самой программы: файлы с Диска легли бы поверх её файлов. Выберите другую"
     if not ok:
         log.warning("папка отклонена: %r — %s", d, msg)
         raise HTTPException(400, msg)
-    config.env_set_verified("DOWNLOAD_DIR", d)
-    log.info("папка скачивания сохранена: %s", d)
-    return {"ok": True, "download_dir": d, "free_space": free_space(d, fresh=True)}
+    # Если папка находится внутри папки программы (например, downloads), сохраняем относительный путь,
+    # чтобы при переносе папки на другой компьютер или внешний диск не фиксировалась буква диска.
+    save_val = resolved
+    try:
+        resolved_p = Path(resolved).resolve()
+        project_p = paths.PROJECT.resolve()
+        if resolved_p == project_p / "downloads" or (project_p in resolved_p.parents and not _inside_program(resolved)):
+            save_val = os.path.relpath(resolved, paths.PROJECT).replace("\\", "/")
+    except (ValueError, OSError):
+        save_val = resolved
+    config.env_set_verified("DOWNLOAD_DIR", save_val)
+    log.info("папка скачивания сохранена: %s (записано: %s)", resolved, save_val)
+    return {"ok": True, "download_dir": resolved, "free_space": free_space(resolved, fresh=True)}
 
 
 # ── «Режим спасения»: запуск, повторы, остановка ──

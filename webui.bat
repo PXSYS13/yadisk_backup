@@ -10,6 +10,27 @@ set "VENV_REBUILT="
 REM Started together with Windows: work quietly, without opening the page in the browser
 if /i "%~1"=="--no-browser" set "YADISK_NO_BROWSER=1"
 
+REM Portable mode: the .portable marker keeps the uv cache, managed Python and virtual
+REM environments inside the app folder, so the folder can be moved between computers without re-downloading.
+if exist ".portable" (
+    set "UV_CACHE_DIR=%~dp0.uv\cache"
+    set "UV_PYTHON_INSTALL_DIR=%~dp0.uv\python"
+    set "UV_PYTHON_PREFERENCE=only-managed"
+    set "UV_PROJECT_ENVIRONMENT=%~dp0.uv\venv-windows"
+
+    REM Relocate venv on drive letter change so uv reuses it without recreation
+    if exist "%~dp0.uv\venv-windows\pyvenv.cfg" (
+        for /d %%D in ("%~dp0.uv\python\cpython-*") do (
+            if exist "%%D\python.exe" (
+                (for /f "usebackq delims=" %%L in ("%~dp0.uv\venv-windows\pyvenv.cfg") do (
+                    echo %%L | findstr /b /c:"home = " >nul && (echo home = %%D) || (echo %%L)
+                )) > "%~dp0.uv\venv-windows\pyvenv.cfg.tmp" 2>nul
+                if exist "%~dp0.uv\venv-windows\pyvenv.cfg.tmp" move /y "%~dp0.uv\venv-windows\pyvenv.cfg.tmp" "%~dp0.uv\venv-windows\pyvenv.cfg" >nul 2>&1
+            )
+        )
+    )
+)
+
 REM uv version and SHA-256 of its official Windows archives (github.com/astral-sh/uv/releases).
 REM uv.exe is unpacked into the .uv folder next to this file, only if the archive matches.
 REM Nothing downloaded is run as a script; PATH and the registry are not touched.
@@ -27,10 +48,14 @@ REM uv manages Python and all dependencies (pyproject.toml + uv.lock); --no-dev 
 REM Use the uv already on this computer, else the one in .uv, else download it once.
 REM Paths below are relative to this folder (cd above): curl and tar get no non-ASCII names.
 set "UV=uv"
+if exist ".portable" if exist ".uv\uv.exe" (
+    set "UV=.uv\uv.exe"
+    goto :yadisk_run
+)
 where uv >nul 2>&1
-if not errorlevel 1 goto :yadisk_run
+if not errorlevel 1 if not exist ".portable" goto :yadisk_run
 set "UV=%USERPROFILE%\.local\bin\uv.exe"
-if exist "%UV%" goto :yadisk_run
+if exist "%UV%" if not exist ".portable" goto :yadisk_run
 set "UV=.uv\uv.exe"
 if exist "%UV%" goto :yadisk_run
 
@@ -64,6 +89,7 @@ echo [OK] uv installed.
 echo.
 
 :yadisk_run
+if exist ".venv" if not exist ".venv\Scripts\python.exe" if not exist ".venv\python.exe" rmdir /s /q ".venv"
 set "YADISK_RESTART_CODE=75"
 set "PY_VER=3.13"
 if exist ".python-version" set /p PY_VER=<".python-version"

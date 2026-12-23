@@ -68,6 +68,7 @@ PROTECTED_DIRS = frozenset({
     ".pytest_cache", ".ruff_cache", ".mypy_cache", ".claude", ".idea", ".vscode",
 })
 _PROTECTED_FILES = frozenset({
+    ".portable",
     "upload_unlim_config.json",
     "people_sorter_config.json",
     "cookies.json.tmp",
