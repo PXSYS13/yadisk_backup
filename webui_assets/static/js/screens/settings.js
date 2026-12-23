@@ -237,6 +237,7 @@
     const st = s.settings || {};
     for (const [field, value] of [
       ['gentle', st.gentle], ['previews', st.previews], ['resume', st.resume], ['auto-update', st.auto_update],
+      ['portable', st.portable],
     ]) {
       const input = byId('set-root').querySelector(`[data-field="opt-${field}"]`);
       if (input && !input.disabled && document.activeElement !== input) input.checked = !!value;
@@ -585,6 +586,13 @@
                     сохранит копию прежней версии и перезапустится. Работает при запуске через ярлык или лаунчер.</p></div>
                   <input type="checkbox" data-field="opt-auto-update" data-action="settings-toggle" data-option="auto_update"
                     aria-label="Устанавливать обновления автоматически"></div>
+                <div class="switch"><div><b>Портативный режим</b>
+                    <p>Хранить настройки, скачанные файлы и всё необходимое внутри папки программы на этом накопителе.
+                    На Windows (а также на дисках ext4/APFS) программа переносится полностью автономно.
+                    На флешках exFAT под Linux/macOS системное окружение создаётся на хосте из-за ограничений файловой системы.
+                    Действует после перезапуска программы.</p></div>
+                  <input type="checkbox" data-field="opt-portable" data-action="portable-toggle"
+                    aria-label="Портативный режим"></div>
                 <div class="switch act"><div><b>Ярлык на рабочем столе</b>
                     <p>Создаст значок «Бэкап Яндекс.Диска» на рабочем столе — запускать программу можно одним кликом,
                     не открывая папку программы.</p></div>
@@ -786,6 +794,16 @@
     } catch (e) {
       App.toast(link.url, 'info', 12000);
     }
+  });
+
+  App.action('portable-toggle', async (input) => {
+    const want = input.checked;
+    const res = await App.run(input, () => App.api.post('/api/settings', { portable: want }));
+    if (!res || res.ok === false) { input.checked = !want; return; }
+    if (res.data && res.data.settings && App.state.status) App.state.status.settings = res.data.settings;
+    App.toast(want
+      ? 'Портативный режим включён. Перезапустите программу, чтобы всё хранилось на этом диске.'
+      : 'Портативный режим выключен. Действует после перезапуска программы.', 'ok');
   });
 
   // Флажок уже переключился: checked — то, чего хочет человек. Разрешение спрашиваем сразу,

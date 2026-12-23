@@ -20,6 +20,7 @@ from utils import (
     atomic_write_bytes,
     decode_disk_folders,
     previews_enabled,
+    resolve_download_dir,
     safe_int,
 )
 from webapp import paths
@@ -63,7 +64,7 @@ def get_config() -> dict:
         saved = _sync_dotenv()
         return {
             "token": (os.getenv("YA_DISK_TOKEN", "") or "").strip(),
-            "download_dir": (os.getenv("DOWNLOAD_DIR", str(paths.PROJECT / "downloads")) or "").strip(),
+            "download_dir": resolve_download_dir(os.getenv("DOWNLOAD_DIR"), paths.PROJECT),
             # Папку выбирали осознанно (есть в .env), а не взяли дефолт
             "download_dir_set": bool((saved.get("DOWNLOAD_DIR") or "").strip()),
             "max_workers": safe_int(os.getenv("MAX_WORKERS"), default=4, min_val=1, max_val=16),
@@ -95,6 +96,26 @@ def _autocheck_hours() -> int:
     return next((h for h in AUTOCHECK_HOURS if str(h) == raw), 0)
 
 
+def portable_enabled() -> bool:
+    """Портативный режим: всё (Python, библиотеки, файлы) — внутри папки программы.
+
+    Маркер `.portable` читают лаунчеры (webui.bat/webui.sh) до запуска Python: по нему
+    они кладут uv-кэш и Python в папку программы, а не в профиль пользователя.
+    """
+    return paths.PORTABLE_FLAG.exists()
+
+
+def set_portable(on: bool) -> None:
+    """Включает/выключает портативный режим (создаёт или удаляет маркер `.portable`)."""
+    if on:
+        paths.PORTABLE_FLAG.touch(exist_ok=True)
+    else:
+        try:
+            paths.PORTABLE_FLAG.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def get_settings() -> dict:
     """Что и как качать — живёт в .env, чтобы пережить перезапуск программы."""
     with ENV_LOCK:
@@ -117,6 +138,8 @@ def get_settings() -> dict:
             "auto_update": env_flag("BACKUP_AUTO_UPDATE", False),
             # Раз во сколько часов самой проверять новые файлы (webapp.autocheck); 0 — не проверять
             "autocheck_hours": _autocheck_hours(),
+            # Портативный режим: всё хранится в папке программы (см. config.portable_enabled)
+            "portable": portable_enabled(),
             "category_labels": dict(CATEGORY_LABELS),
         }
 

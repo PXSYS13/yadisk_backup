@@ -14,6 +14,9 @@ from utils import repair_env_file
 
 PROJECT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT / ".env"
+# Маркер портативного режима: лаунчеры читают его до запуска Python и кладут uv-кэш
+# и Python в папку программы, чтобы папку можно было переносить между компьютерами.
+PORTABLE_FLAG = PROJECT / ".portable"
 # .env читаем раньше всего остального: в нём бывает YADISK_PORT, а порт выбирается при импорте
 repair_env_file(ENV_FILE)  # Блокнот мог сохранить его не в UTF-8
 load_dotenv(ENV_FILE)

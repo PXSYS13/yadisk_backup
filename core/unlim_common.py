@@ -24,6 +24,7 @@ from storage_fetch import response_trace  # noqa: F401 — заодно реэк
 from utils import (
     path_key,
     repair_env_file,
+    resolve_download_dir,
     scrub_urls,
     set_aside,
     sqlite_tx,
@@ -47,7 +48,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # При наличии кук с нескольких доменов приоритет всегда у yandex.ru.
 YANDEX_COOKIE_DOMAINS = ("yandex.ru", "yandex.com", "yandex.kz", "yandex.by", "yandex.uz", "yandex.com.tr")
 
-DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", os.path.join(PROJECT, "downloads")).rstrip("/\\")
+DOWNLOAD_DIR = resolve_download_dir(os.getenv("DOWNLOAD_DIR"), PROJECT)
 
 UNLIM_SCHEMA = """
 CREATE TABLE IF NOT EXISTS unlim_files (

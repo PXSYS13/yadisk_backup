@@ -117,6 +117,7 @@ def _isolate_project_files(_owner_files_guard, tmp_path, monkeypatch):
     import webapp.updates
 
     monkeypatch.setattr(webapp.paths, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(webapp.paths, "PORTABLE_FLAG", tmp_path / ".portable")
     monkeypatch.setattr(webapp.paths, "COOKIES_FILE", tmp_path / "cookies.json")
     monkeypatch.setattr(webapp.paths, "DB_FILE", tmp_path / "state.db")
     monkeypatch.setattr(webapp.paths, "UNLIM_DB_FILE", tmp_path / "unlim_state.db")
