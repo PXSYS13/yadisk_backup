@@ -146,7 +146,7 @@ def test_photo_deleted_from_unlim_is_shown_and_not_sent_back(cloud, state, src) 
     engine = build(cloud, state, refresh_remote_index=True)
     res = engine.run_once(str(src))
 
-    assert cloud.uploads == ["a.jpg", "b.jpg"]  # сам обратно не загрузил
+    assert sorted(cloud.uploads) == ["a.jpg", "b.jpg"]  # сам обратно не загрузил
     assert statuses(state) == {"a.jpg": "uploaded", "b.jpg": "failed"}
     assert state.list_files(status="failed")[0][0]["error"] == GONE_ERROR
     assert res.exit_code == EXIT_PARTIAL
@@ -157,7 +157,7 @@ def test_photo_deleted_from_unlim_is_shown_and_not_sent_back(cloud, state, src) 
     # «Повторить ошибки» — человек решил вернуть
     assert state.retry_failed(str(src)) == 1
     assert build(cloud, state).run_once(str(src)).exit_code == EXIT_OK
-    assert cloud.uploads == ["a.jpg", "b.jpg", "b.jpg"]
+    assert sorted(cloud.uploads) == ["a.jpg", "b.jpg", "b.jpg"]
 
 
 def test_photo_returned_from_trash_is_forgiven(cloud, state, src) -> None:
@@ -170,7 +170,7 @@ def test_photo_returned_from_trash_is_forgiven(cloud, state, src) -> None:
 
     assert build(cloud, state, refresh_remote_index=True).run_once(str(src)).exit_code == EXIT_OK
     assert statuses(state)["b.jpg"] == "skipped_remote"
-    assert cloud.uploads == ["a.jpg", "b.jpg"]
+    assert sorted(cloud.uploads) == ["a.jpg", "b.jpg"]
 
 
 def test_page_shift_does_not_make_a_photo_look_deleted(cloud, state, src) -> None:
@@ -446,8 +446,10 @@ def test_two_workers_in_one_pause_are_one_strike(cloud, state) -> None:
 def test_same_refusal_for_every_file_stops_the_run(cloud, state, src) -> None:
     for n in range(30):
         photo(src, f"{n:02}.jpg")
+    refused: set[str] = set()
 
     def refuse(row, _stop) -> None:
+        refused.add(row.name)
         raise UnlimApiError(f"mpfs/store: HTTP 400 (code=77): запрос {row.id * 100000:x}abcdef01")
 
     cloud.on_upload = refuse
@@ -456,9 +458,10 @@ def test_same_refusal_for_every_file_stops_the_run(cloud, state, src) -> None:
     assert state.stats()["pending"] == 30 and state.stats()["failed"] == 0
 
     # Плохими могли оказаться сами эти файлы: следующий запуск начинает с других
-    cloud.on_upload = lambda row, stop: refuse(row, stop) if row.name < "10.jpg" else None
+    bad = set(refused)
+    cloud.on_upload = lambda row, stop: refuse(row, stop) if row.name in bad else None
     build(cloud, state).run_once(str(src))
-    assert len(cloud.uploads) == 20
+    assert len(bad) == 10 and len(cloud.uploads) == 20
 
 
 def test_different_refusals_do_not_stop_the_run(cloud, state, src) -> None:

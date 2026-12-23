@@ -126,7 +126,8 @@ def test_settings_saved_at_once_do_not_overwrite_each_other():
 
 
 @pytest.mark.skipif(utils.IS_WINDOWS, reason="права доступа POSIX")
-def test_token_and_cookies_are_readable_only_by_the_owner(client):
+def test_token_and_cookies_are_readable_only_by_the_owner(client, monkeypatch):
+    monkeypatch.setattr(webapp.access, "check_token", lambda tok: {"ok": True, "login": "t", "used": 1})
     client.post("/api/config/token", json={"token": "y0_secret"})
     assert stat.S_IMODE(os.stat(webapp.paths.ENV_FILE).st_mode) == 0o600
     cookies = [{"name": n, "value": "v", "domain": ".yandex.ru"} for n in ("Session_id", "yandexuid", "sessionid2")]

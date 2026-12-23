@@ -66,7 +66,13 @@ def _guard(event: str, args: tuple) -> None:
         return
     if event not in ("open", "sqlite3.connect", "os.rename", "os.remove"):
         return
-    for target in args[:2] if event == "os.rename" else args[:1]:
+    n = 2 if event == "os.rename" else 1
+    # После путей идут открытые папки, от которых они отсчитаны: так удаляет rmtree в Linux и macOS
+    folders = args[n:n * 2] if event in ("os.rename", "os.remove") else ()
+    for i, target in enumerate(args[:n]):
+        fd = folders[i] if i < len(folders) else -1
+        if fd >= 0 and not os.path.samestat(os.fstat(fd), os.stat(ROOT)):
+            continue
         name = owner_file(target)
         if name:
             # Обрываем на месте, пока файл цел. Программа может проглотить эту ошибку,

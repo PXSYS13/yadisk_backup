@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import ROOT, _dialed, owner_file
+from conftest import ROOT, _dialed, _guard, owner_file
 
 
 def test_guard_stops_access_to_owner_files(_owner_files_guard, tmp_path):
@@ -27,6 +27,19 @@ def test_guard_stops_access_to_owner_files(_owner_files_guard, tmp_path):
     # Временные базы и файлы самого проекта сторож не трогает
     sqlite3.connect(tmp_path / "state.db").close()
     assert (ROOT / "supporters.json").read_text(encoding="utf-8")
+
+
+def test_guard_tells_folders_apart_when_names_are_relative(_owner_files_guard, tmp_path, monkeypatch):
+    """rmtree в Linux и macOS удаляет по имени внутри открытой папки: из временной можно, из корня проекта — нет."""
+    monkeypatch.setattr(os, "fstat", lambda fd: os.stat(tmp_path))
+    _guard("os.remove", ("guard_check.db", 7))
+    _guard("os.rename", ("guard_check.db", "guard_check2.db", 7, 7))
+    monkeypatch.setattr(os, "fstat", lambda fd: os.stat(ROOT))
+    for event, args in (("os.remove", ("guard_check.db", 7)), ("os.rename", ("нет", "guard_check.db", 7, 7))):
+        with pytest.raises(RuntimeError, match="настоящему файлу"):
+            _guard(event, args)
+    assert _owner_files_guard == ["guard_check.db"] * 2
+    _owner_files_guard.clear()
 
 
 def test_guard_stops_requests_to_the_internet():
