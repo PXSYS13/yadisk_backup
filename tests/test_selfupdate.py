@@ -23,6 +23,7 @@ import webapp.people
 import webapp.rescue
 import webapp.selfupdate as su
 import webapp.tasks
+import webapp.update_recovery as recovery
 import webui
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -219,6 +220,16 @@ def utils_version(text):
     return webapp.updates.parse_version(text)
 
 
+def test_archive_with_a_forgotten_lock_is_refused(tmp_path):
+    """Номер версии сменили, а uv lock забыли: недоделанный выпуск не ставим."""
+    files = program("9.9.9")
+    files["uv.lock"] = files["uv.lock"].replace(b"9.9.9", b"9.9.8").replace(b"\n", b"\r\n")
+    archive = make_zip(tmp_path / "a.zip", files)
+    with pytest.raises(su.UpdateError, match=r"9\.9\.9 выпущена с ошибкой.*9\.9\.8") as e:
+        su.check_archive(archive, "2.7.3")
+    assert "Программа не изменилась" in e.value.text and "uv.lock" not in e.value.text
+
+
 @pytest.mark.parametrize("change,match", [
     ({"__top__": "yadisk_backup-dev"}, "не та программа"),
     ({"webapp/__init__.py": None}, "нет файла webapp/__init__.py"),
@@ -342,6 +353,17 @@ def test_user_data_is_protected(rel):
 ])
 def test_program_files_are_not_protected(rel):
     assert not su.is_protected(rel)
+
+
+def test_readme_lists_everything_to_move_to_a_new_folder():
+    """На macOS вручную обновляются переездом в новую папку: чего нет в списке README, то человек потеряет."""
+    lines = (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+    mac = next(line for line in lines if line.startswith("- **macOS (самый надёжный способ):**"))
+    own = {".env", "cookies.json", "*.db", "downloads/", ".models/", ".cache/"}
+    own |= su.selfupdate_pkg._PROTECTED_FILES - {"cookies.json.tmp"}
+    assert [name for name in sorted(own) if f"`{name}`" not in mac] == []
+    # README предлагал удалить uv.lock как служебный, а без него программа не запускается
+    assert any("`uv.lock` — часть программы" in line for line in lines)
 
 
 def test_no_file_of_the_repository_is_skipped_by_the_update():
@@ -591,6 +613,153 @@ def test_unique_backup_path_handles_same_second_retries(tmp_path):
     p4.mkdir(parents=True)
     su.prune_backups(root, keep=2)
     assert sorted(p.name for p in root.iterdir()) == [f"{OLD}_{stamp}-3", f"{OLD}_{stamp}-4"]
+
+
+# ── Обновление прервалось посреди замены файлов: доводим до конца при следующем запуске ──
+
+
+class PowerOff(BaseException):
+    """Пропал свет или закрыли окно: замена файлов обрывается без отката."""
+
+
+NEW_MODULE = {"webapp/new_module.py": b"x = 1\n"}
+
+
+def _interrupted(tmp_path: Path, done: int, extra: dict | None = None) -> Path:
+    """Папка программы, где обновление оборвалось после done замен (-1 — перед самой последней)."""
+    project, _release, changes = prepared(tmp_path, new_extra=NEW_MODULE | (extra or {}), old_extra=extra)
+    budget = iter(range(done if done >= 0 else len(changes) + done))
+
+    def replace(src, dst):
+        if next(budget, None) is None:
+            raise PowerOff
+        os.replace(src, dst)
+
+    with pytest.raises(PowerOff):
+        su.selfupdate_pkg.install(changes, project, project / BACKUP, old=OLD, new=NEW, replace=replace)
+    return project
+
+
+def _update_state(project: Path) -> str:
+    return json.loads((project / BACKUP / "update.json").read_text(encoding="utf-8"))["state"]
+
+
+@pytest.fixture
+def launcher_loops(monkeypatch):
+    """Запущено лаунчером, который умеет перезапускать; паузу «не обновляет ли другая копия» не ждём."""
+    monkeypatch.setenv(su.RESTART_ENV, str(su.RESTART_CODE))
+    monkeypatch.setattr(recovery, "UPDATER_PAUSE_SEC", 0)
+
+
+def test_dependency_lists_are_replaced_last(tmp_path):
+    """Прервётся обновление раньше — лаунчер запустит программу с прежними библиотеками. Окажись новый
+    uv.lock рядом со старым pyproject.toml, программа не запустилась бы вовсе."""
+    _project, _release, changes = prepared(tmp_path, new_extra=NEW_MODULE | {".python-version": b"3.14\n"})
+    assert [c.rel for c in changes][-3:] == [".python-version", "pyproject.toml", "uv.lock"]
+
+
+@pytest.mark.parametrize("done", [0, 1, 4, -1])
+def test_interrupted_update_is_finished_on_the_next_start(tmp_path, launcher_loops, done):
+    project = _interrupted(tmp_path, done)
+    assert _update_state(project) == "committing"
+    with pytest.raises(SystemExit) as e:
+        recovery.finish_interrupted_update(project)
+    assert e.value.code == su.RESTART_CODE  # лаунчер поставит новые библиотеки и запустит снова
+    after, new = snapshot(project), program(NEW) | NEW_MODULE
+    assert {name: after[name] for name in new} == new
+    assert {name: after[name] for name in USER_DATA} == USER_DATA
+    assert not [name for name in after if name.endswith(su.STAGE_SUFFIX)]
+    assert _update_state(project) == "done"
+    recovery.finish_interrupted_update(project)  # второй раз делать нечего: программа просто запускается
+
+
+def test_without_a_looping_launcher_the_person_starts_it_again(tmp_path, launcher_loops, monkeypatch, capsys):
+    monkeypatch.delenv(su.RESTART_ENV)
+    with pytest.raises(SystemExit) as e:
+        recovery.finish_interrupted_update(_interrupted(tmp_path, 3))
+    assert not e.value.code and "Запустите программу ещё раз" in capsys.readouterr().out
+
+
+def test_recovery_leaves_files_restored_by_hand(tmp_path, launcher_loops):
+    """Человек вернул прежние файлы из копии, как написано в её README, — новые к ним не подмешиваем."""
+    project = _interrupted(tmp_path, 4)
+    backup = project / BACKUP
+    for rel in json.loads((backup / "update.json").read_text(encoding="utf-8"))["replaced"]:
+        (project / rel).write_bytes((backup / rel).read_bytes())
+    recovery.finish_interrupted_update(project)
+    after, old = snapshot(project), program(OLD)
+    assert {name: after[name] for name in old} == old
+    assert _update_state(project) == "abandoned"
+
+
+def test_recovery_leaves_another_version_installed_by_hand(tmp_path, launcher_loops):
+    project = _interrupted(tmp_path, 4)
+    newer = make_tree(project, program("3.2.0"))
+    recovery.finish_interrupted_update(newer)
+    after, want = snapshot(project), program("3.2.0")
+    assert {name: after[name] for name in want} == want
+
+
+def test_recovery_does_not_disturb_an_update_that_is_running(tmp_path, launcher_loops, monkeypatch):
+    """Программу запустили второй раз, пока первая копия меняет файлы: ждём её и берём готовое."""
+    project = _interrupted(tmp_path, 2)
+    staged = sorted(p for p in project.rglob("*") if p.name.endswith(su.STAGE_SUFFIX))
+
+    def the_other_copy_works(_seconds):
+        for p in staged[:3]:
+            os.replace(p, p.with_name(p.name.removesuffix(su.STAGE_SUFFIX)))
+        del staged[:3]
+
+    monkeypatch.setattr(recovery.time, "sleep", the_other_copy_works)
+    monkeypatch.setattr(recovery, "_replace", lambda src, dst: pytest.fail("вмешались в чужое обновление"))
+    with pytest.raises(SystemExit) as e:
+        recovery.finish_interrupted_update(project)
+    assert e.value.code == su.RESTART_CODE and not staged
+
+
+def test_recovery_explains_a_locked_file_and_tries_again_next_time(tmp_path, launcher_loops, monkeypatch, capsys):
+    project = _interrupted(tmp_path, 1)
+    real = recovery._replace
+
+    def locked(src, dst):
+        if dst.endswith("utils.py"):
+            raise PermissionError(errno.EACCES, "Отказано в доступе", dst)
+        real(src, dst)
+
+    monkeypatch.setattr(recovery, "_replace", locked)
+    recovery.finish_interrupted_update(project)  # не мешает программе запуститься
+    assert "Не получилось заменить файл utils.py (Отказано в доступе)" in capsys.readouterr().out
+    assert _update_state(project) == "committing"
+    monkeypatch.setattr(recovery, "_replace", real)
+    with pytest.raises(SystemExit):
+        recovery.finish_interrupted_update(project)
+    assert snapshot(project)["utils.py"] == program(NEW)["utils.py"]
+
+
+@pytest.mark.parametrize("damage", [None, "", "не JSON", "[]", '{"state": "committing"}', '{"state": "done"}'])
+def test_recovery_never_stops_a_normal_start(tmp_path, monkeypatch, damage):
+    project = make_tree(tmp_path / "app", program(OLD))
+    if damage is not None:
+        (project / BACKUP).mkdir(parents=True)
+        (project / BACKUP / "update.json").write_text(damage, encoding="utf-8")
+    before = snapshot(project)
+    monkeypatch.setattr(recovery.time, "sleep", lambda seconds: pytest.fail("обычный запуск не ждёт"))
+    recovery.finish_interrupted_update(project)
+    assert snapshot(project) == before
+
+
+def test_webui_finishes_the_update_before_importing_libraries(tmp_path):
+    """Новой версии могут быть нужны другие библиотеки, поэтому webui.py доводит обновление раньше их импорта:
+    с -S у Python нет установленных библиотек вообще."""
+    own = {name: (ROOT / name).read_bytes() for name in ("webui.py", "webapp/__init__.py", "webapp/update_recovery.py")}
+    own["webapp/update_recovery.py"] = own["webapp/update_recovery.py"].replace(b"PAUSE_SEC = 3.0", b"PAUSE_SEC = 0.0")
+    project = _interrupted(tmp_path, 3, extra=own)
+    env = {**os.environ, su.RESTART_ENV: str(su.RESTART_CODE), "PYTHONUTF8": "1"}
+    r = subprocess.run([sys.executable, "-S", "webui.py"], cwd=project, env=env, capture_output=True, text=True,
+                       encoding="utf-8", timeout=60)
+    assert r.returncode == su.RESTART_CODE, r.stderr
+    assert "довожу его до конца" in r.stdout
+    assert snapshot(project)["utils.py"] == program(NEW)["utils.py"]
 
 
 def test_prune_keeps_three_newest_and_foreign_folders(tmp_path):
@@ -1068,6 +1237,7 @@ def test_webui_main_restarts_with_code_75(fake_main):
         webui.main()
     assert e.value.code == su.RESTART_CODE
     assert su._port == 8123 and su._restart_hook is not None
+    assert su._auto_stop.is_set()  # автообновление запускалось и остановлено вместе с сервером
     assert calls == [(8000, webui.ports.PORT_TRIES)]  # метки нет — порт выбирается как обычно
 
 
@@ -1231,6 +1401,26 @@ def test_restart_timer_stored_and_cancelled_by_cancel_timers(monkeypatch):
     assert su._restart_timer is not None
     su.cancel_timers()
     assert su._restart_timer is None and cancelled == ["cancelled"]
+
+
+def test_open_folder_dialog_does_not_hold_the_restart(monkeypatch):
+    """Новая версия поставлена, а окно «Выбрать папку» ещё открыто: его поток не даёт программе закончиться.
+    Жёсткий выход остаётся заведённым, и новая версия запустится сама, а не когда окно закроют."""
+
+    class FakeTimer:
+        cancelled = False
+
+        def cancel(self):
+            self.cancelled = True
+
+    timer = FakeTimer()
+    monkeypatch.setattr(su, "_fallback", timer)
+    monkeypatch.setattr(su, "exit_code", su.RESTART_CODE)
+    webui._shutdown_subsystems()
+    assert su._fallback is timer and not timer.cancelled
+    monkeypatch.setattr(su, "exit_code", None)  # обычная остановка: Ctrl+C
+    webui._shutdown_subsystems()
+    assert su._fallback is None and timer.cancelled
 
 
 def test_bad_part_rejects_windows_reserved_with_trailing_spaces():

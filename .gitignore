@@ -13,6 +13,8 @@ cookies.json.tmp
 *.db-wal
 *.db-shm
 *.db-journal
+*.db-lock
+organize_moves.jsonl
 .models/
 .cache/
 upload_unlim_config.json

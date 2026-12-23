@@ -30,6 +30,7 @@ from utils import (
     files_text,
     human_bytes,
     human_duration_ru,
+    is_stale_part,
     keep_awake,
     path_key,
     to_long_path,
@@ -42,6 +43,8 @@ log = logging.getLogger("verify")
 EXAMPLES_PER_KIND = 50
 # Строку прогресса для Web UI печатаем не чаще, чем раз в столько секунд
 PROGRESS_EVERY_SEC = 2.0
+# Как часто посчитанные MD5 уходят в базу
+CACHE_SAVE_EVERY_SEC = 15.0
 # Нет файла, другой размер, другой MD5 — такие файлы можно скачать заново.
 # «Не прочитать» (файл открыт в другой программе, нет прав) — не порча: новая копия
 # его тоже не заменит, поэтому в очередь он не возвращается
@@ -212,6 +215,19 @@ def check_files(
         report(stage="md5", done=hashed, total=len(to_hash), bytes_done=bytes_done,
                bytes_total=bytes_total, eta_sec=eta)
 
+    saved_at = time.monotonic()
+
+    def flush_cache() -> None:
+        """Посчитанное — в базу и по ходу: «Остановить» обрывает процесс, а читать всё заново — часы."""
+        nonlocal saved_at
+        saved_at = time.monotonic()
+        if save_cache is not None and new_cache:
+            try:
+                save_cache(new_cache)
+                new_cache.clear()
+            except Exception as e:  # noqa: BLE001 — кэш не должен ломать проверку
+                log.warning("verify_cache: не удалось сохранить кэш MD5: %s", e)
+
     def on_chunk(n: int) -> None:
         nonlocal bytes_done
         bytes_done += n
@@ -237,12 +253,9 @@ def check_files(
         bytes_done = start + got
         hashed += 1
         md5_progress()
-
-    if save_cache is not None and new_cache:
-        try:
-            save_cache(new_cache)
-        except Exception as e:  # noqa: BLE001 — кэш не должен ломать проверку
-            log.warning("verify_cache: не удалось сохранить кэш MD5: %s", e)
+        if time.monotonic() - saved_at >= CACHE_SAVE_EVERY_SEC:
+            flush_cache()
+    flush_cache()
 
     summary = {
         "checked": len(todo),
@@ -343,6 +356,27 @@ def print_report(summary: dict) -> None:
     print(summary_line(s), flush=True)
 
 
+def _drop_stale_parts(items: list[Item]) -> None:
+    """Убирает временные файлы прерванных скачиваний (старше суток) из папок проверенных файлов."""
+    count = size = 0
+    for folder in {os.path.dirname(it.local_path) for it in items if it.local_path}:
+        try:
+            with os.scandir(to_long_path(folder)) as entries:
+                stale = [(e.path, e.stat(follow_symlinks=False).st_size) for e in entries if is_stale_part(e)]
+        except OSError:
+            continue
+        for path, n in stale:
+            try:
+                os.remove(path)
+            except OSError as e:
+                log.debug("не удалось убрать %s: %s", path, e)
+            else:
+                count, size = count + 1, size + n
+    if count:
+        print(f"Убраны временные файлы прерванных скачиваний: {files_text(count)} ({human_bytes(size)})",
+              flush=True)
+
+
 def run_check(
     items: list[Item],
     save_problems: Callable[[list[tuple[str, str]]], None],
@@ -369,6 +403,7 @@ def run_check(
             summary, problems = check_files(items, progress, cache=cache, save_cache=save_cache)
         finally:
             progress.close()
+        _drop_stale_parts(items)
     # Сначала база, потом итог: кнопки возврата в очередь появляются в интерфейсе по строке итога
     save_problems(problems)
     print_report(summary)

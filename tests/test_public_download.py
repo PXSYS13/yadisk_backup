@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -548,6 +549,218 @@ def test_full_disk_under_the_links_database_is_exit_4(db, net, tmp_path, monkeyp
     monkeypatch.setenv("DOWNLOAD_DIR", str(tmp_path / "dl"))
     assert pd.main([]) == EXIT_DISK_FULL
     assert "local_disk |" in capsys.readouterr().out
+
+
+# ── Место уже занято: чужое не затираем, своё не качаем дважды ──────────────
+
+
+def _folder(tmp_path, name="Свадьба"):
+    return tmp_path / "dl" / LINKS_DIRNAME / name
+
+
+def _on_disk(folder):
+    return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+
+def _downloads(fake):
+    return [c for c in fake.calls if c[0] == "download"]
+
+
+def test_file_the_program_did_not_write_is_never_overwritten(db, net, tmp_path):
+    """На месте файла ссылки лежит документ человека: наш ложится рядом и там же обновляется."""
+    fake = net(FakeYandex({"/Договор.docx": b"text from the link"}))
+    folder, dl = _folder(tmp_path), str(tmp_path / "dl")
+    folder.mkdir(parents=True)
+    mine = folder / "Договор.docx"
+    mine.write_bytes(b"a week of my own work")
+    _add(db)
+    assert pd.run(db, dl, workers=1) == EXIT_OK
+    beside = Path(_files(db)["/Договор.docx"]["local_path"])
+    assert _on_disk(folder) == {mine.name: b"a week of my own work", beside.name: b"text from the link"}
+
+    # Следующий раунд с новым сбором списка: второй раз не качаем, третьей копии нет
+    fake.calls.clear()
+    db.execute("UPDATE links SET listed_at=NULL")
+    assert pd.run(db, dl, workers=1) == EXIT_OK
+    assert _downloads(fake) == [] and len(_on_disk(folder)) == 2
+
+    # Владелец заменил файл: новая версия встаёт на место нашей копии, документ человека цел
+    fake.files["/Договор.docx"] = b"new text"
+    db.execute("UPDATE links SET listed_at=NULL")
+    assert pd.run(db, dl, workers=1) == EXIT_OK
+    assert _on_disk(folder) == {mine.name: b"a week of my own work", beside.name: b"new text"}
+
+    # Ссылку убрали и добавили снова: о своей копии программа забыла, но узнаёт её по содержимому
+    pd.remove_link(db, 1, purge=True)
+    _add(db)
+    fake.calls.clear()
+    assert pd.run(db, dl, workers=1) == EXIT_OK
+    assert _downloads(fake) == [] and len(_on_disk(folder)) == 2
+    assert _files(db)["/Договор.docx"]["local_path"] == str(beside)
+
+    # Программу поставили заново, и ссылка в новой базе под другим номером: третьей копии всё равно нет
+    new = pd.connect_db(tmp_path / "new.db")
+    try:
+        pd.remove_link(new, _add(new, "https://disk.yandex.ru/d/other", name="Другая"), purge=True)
+        assert _add(new) == 2
+        assert pd.run(new, dl, workers=1) == EXIT_OK
+        assert _files(new)["/Договор.docx"]["local_path"] == str(beside)
+    finally:
+        new.close()
+    assert _downloads(fake) == [] and len(_on_disk(folder)) == 2
+
+
+def test_links_named_alike_in_a_new_database_keep_the_old_files(net, tmp_path):
+    """Программу поставили заново, папка скачивания прежняя: «Фото» другой ссылки — та же папка."""
+    for key, blob in (("one", b"photo of link ONE"), ("two", b"photo of link TWO")):
+        net(FakeYandex({"/IMG_0001.JPG": blob}, name="Фото"))
+        conn = pd.connect_db(tmp_path / f"{key}.db")
+        try:
+            pd.add_link(conn, f"https://disk.yandex.ru/d/{key}", "/", {"name": "Фото", "type": "dir"})
+            assert pd.run(conn, str(tmp_path / "dl"), workers=1) == EXIT_OK
+        finally:
+            conn.close()
+    assert sorted(_on_disk(_folder(tmp_path, "Фото")).values()) == [b"photo of link ONE", b"photo of link TWO"]
+
+
+def test_single_file_link_leaves_a_file_with_its_name_alone(db, net, tmp_path):
+    net(FakeYandex({"/": b"pdf-bytes"}, name="Договор.pdf", single=True))
+    folder = tmp_path / "dl" / LINKS_DIRNAME
+    folder.mkdir(parents=True)
+    (folder / "Договор.pdf").write_bytes(b"mine")
+    pd.add_link(db, "https://disk.yandex.ru/i/F1", "/", {"name": "Договор.pdf", "type": "file"})
+    assert pd.run(db, str(tmp_path / "dl"), workers=1) == EXIT_OK
+    left = _on_disk(folder)
+    assert left.pop("Договор.pdf") == b"mine" and list(left.values()) == [b"pdf-bytes"]
+
+
+def test_new_version_does_not_replace_a_copy_the_person_edited(db, net, tmp_path):
+    fake = net(FakeYandex({"/План.docx": b"v1", "/Фото.jpg": b"p1"}))
+    _add(db)
+    dl, folder = str(tmp_path / "dl"), _folder(tmp_path)
+    assert pd.run(db, dl, workers=1) == EXIT_OK
+    (folder / "План.docx").write_bytes(b"v1 and my notes")
+    later = time.time() + 3600  # правка через час после скачивания
+    os.utime(folder / "План.docx", (later, later))
+    fake.files.update({"/План.docx": b"v2 from the owner", "/Фото.jpg": b"p2"})
+    db.execute("UPDATE links SET listed_at=NULL")
+    assert pd.run(db, dl, workers=1) == EXIT_OK
+    left = _on_disk(folder)
+    # Нетронутая копия просто обновилась, правленая осталась, новая версия легла рядом
+    assert left.pop("План.docx") == b"v1 and my notes" and left.pop("Фото.jpg") == b"p2"
+    assert list(left.values()) == [b"v2 from the owner"]
+
+
+def test_place_taken_while_the_file_was_downloading_is_not_overwritten(db, net, tmp_path):
+    fake = net(FakeYandex({"/a.txt": b"from the link"}))
+    mine, real_get = _folder(tmp_path) / "a.txt", fake.get
+
+    def get(url, params=None, **kw):
+        if urlsplit(url).hostname == ALIVE:
+            mine.write_bytes(b"mine")  # человек сохранил сюда свой файл, пока шло скачивание
+        return real_get(url, params=params, **kw)
+
+    fake.get = get
+    _add(db)
+    assert pd.run(db, str(tmp_path / "dl"), workers=1) == EXIT_OK
+    assert mine.read_bytes() == b"mine"
+    assert Path(_files(db)["/a.txt"]["local_path"]).read_bytes() == b"from the link"
+
+
+def test_folder_is_not_read_again_for_every_file_already_there(db, net, tmp_path, monkeypatch):
+    """База новая, файлы на месте: на Windows и macOS папка целиком читалась заново на каждый файл."""
+    import utils
+
+    monkeypatch.setattr(utils, "CASE_INSENSITIVE_PATHS", True)
+    fake = net(FakeYandex({f"/{i}.jpg": b"%d" % i for i in range(20)}))
+    folder = _folder(tmp_path)
+    folder.mkdir(parents=True)
+    for path, blob in fake.files.items():
+        (folder / path[1:]).write_bytes(blob)
+    _add(db)
+    read, real = [], os.listdir
+    monkeypatch.setattr(os, "listdir", lambda *a: (read.append(a), real(*a))[1])
+    assert pd.run(db, str(tmp_path / "dl"), workers=1) == EXIT_OK
+    assert _downloads(fake) == [] and len(read) < 5
+
+
+# ── Список, который Яндекс отдал не целиком ─────────────────────────────────
+
+
+def _edit_listing(fake, change):
+    """change(offset, _embedded) правит каждую страницу списка перед ответом."""
+    real_get = fake.get
+
+    def get(url, params=None, **kw):
+        resp = real_get(url, params=params, **kw)
+        if url == pd.API and "_embedded" in (resp._data or {}):
+            change((params or {}).get("offset", 0), resp._data["_embedded"])
+        return resp
+
+    fake.get = get
+
+
+@pytest.mark.parametrize("glitch", [
+    lambda emb, first: emb.update(items=[]),
+    lambda emb, first: emb.update(items=first),
+], ids=["empty", "repeated"])
+def test_bad_page_in_the_middle_is_asked_again(db, net, monkeypatch, glitch):
+    monkeypatch.setattr(pd, "LIST_LIMIT", 2)
+    fake = net(FakeYandex({f"/{i}.jpg": b"x" for i in range(6)}))
+    first, spoiled = fake._children("/")[:2], []
+
+    def once(offset, emb):
+        if offset == 2 and not spoiled:
+            spoiled.append(1)
+            glitch(emb, first)
+
+    _edit_listing(fake, once)
+    _add(db)
+    assert pd.list_link(pd._thread_api(), db, _link(db)) == 6
+    assert spoiled and _link(db)["error"] is None
+
+
+def test_list_cut_short_forgets_nothing_and_is_not_reported_as_done(db, net, tmp_path, monkeypatch, capsys):
+    """Обещано 6 файлов, приходят 2: остальные не удалены, а раунд — не «Готово»."""
+    monkeypatch.setattr(pd, "LIST_LIMIT", 2)
+    fake = net(FakeYandex({f"/{i}.jpg": b"x" for i in range(6)}))
+    _add(db)
+    pd.list_link(pd._thread_api(), db, _link(db))
+    _edit_listing(fake, lambda offset, emb: emb.update(items=[]) if offset else None)
+    db.execute("UPDATE links SET listed_at=NULL")
+    capsys.readouterr()
+    dl = str(tmp_path / "dl")
+    assert pd.run(db, dl, workers=1, wait_mode=True) == EXIT_PARTIAL
+    assert [r["status"] for r in _files(db).values()] == ["downloaded"] * 6
+    out = capsys.readouterr().out
+    assert f"{pd.SHORT_LIST}: не хватает примерно 4 (#1 «Свадьба»)" in out
+    assert out.splitlines()[-1] == "Раунд закончен (код 1). Список файлов пришёл не целиком у ссылок: 1."
+    # Пометка живёт до нового сбора списка, а целый список её снимает
+    assert pd.run(db, dl, workers=1) == EXIT_PARTIAL
+    del fake.get
+    db.execute("UPDATE links SET listed_at=NULL")
+    assert pd.run(db, dl, workers=1) == EXIT_OK and _link(db)["error"] is None
+
+
+def test_total_that_is_always_too_high_costs_a_few_requests_per_link(db, net):
+    """Яндекс всегда обещает на файл больше: лишние запросы — на всю ссылку, а не на каждую папку."""
+    fake = net(FakeYandex({f"/Папка {i}/a.jpg": b"x" for i in range(10)}))
+    _edit_listing(fake, lambda offset, emb: emb.update(total=emb["total"] + 1))
+    _add(db)
+    assert pd.list_link(pd._thread_api(), db, _link(db)) == 10
+    assert len([c for c in fake.calls if c[0] == "meta"]) == 2 * 11 + pd.PAGE_RETRIES
+    assert _link(db)["error"] == f"{pd.SHORT_LIST}: не хватает примерно 11"
+
+
+def test_file_that_failed_in_an_earlier_round_is_still_not_downloaded(db, net, tmp_path, capsys):
+    """Упавший файл сам в очередь не возвращается: раунд без него — не «всё скачано»."""
+    fake = net(FakeYandex({"/a.jpg": b"a", "/b.jpg": b"b"}))
+    fake.md5_override["/b.jpg"] = "0" * 32
+    link_id, dl = _add(db), str(tmp_path / "dl")
+    assert [pd.run(db, dl, workers=1) for _ in range(2)] == [EXIT_PARTIAL, EXIT_PARTIAL]
+    assert capsys.readouterr().out.splitlines()[-1] == "Раунд закончен (код 1). Не скачано: 1 файл."
+    pd.remove_link(db, link_id, purge=True)  # убранная ссылка итог не портит
+    assert pd.run(db, dl, workers=1) == EXIT_OK
 
 
 def test_label_handles_none_row():

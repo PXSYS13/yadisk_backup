@@ -132,7 +132,7 @@ def _render_home(status: dict) -> dict:
     res = subprocess.run(["node", "-e", _HOME_HARNESS], input=json.dumps(status), capture_output=True,
                          text=True, encoding="utf-8", env={**os.environ, "JS_DIR": str(ASSETS / "static" / "js")})
     assert res.returncode == 0, res.stderr
-    return json.loads(res.stdout)
+    return json.loads(res.stdout.replace("\u00a0", " "))
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js не установлен")
@@ -144,7 +144,7 @@ def test_folder_size_says_more_when_not_fully_counted(monkeypatch):
     paused = client.get("/api/status?demo=stopped").json()
     assert paused["rescue"]["sources"]["disk"]["folder"]["size_partial"] is True
     html = _render_home(paused)
-    assert "<small>больше</small> 31,0&nbsp;ГБ" in html["stats"]  # плитка «В папке»
+    assert "<small>больше</small> 31,0 ГБ" in html["stats"]  # плитка «В папке»
     assert "Уже в папке: больше 31,0 ГБ" in html["where"]    # «Где мои файлы»
 
     done = client.get("/api/status?demo=done").json()

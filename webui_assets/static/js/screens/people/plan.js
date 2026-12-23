@@ -255,7 +255,7 @@
     const fillEl = byId('ppl-disk-fill');
     let usedPct = 0;
     if (reqBytes === 0) {
-      usedPct = 4;
+      usedPct = 0; // жёсткие ссылки места не занимают
     } else if (freeBytes && freeBytes > 0) {
       usedPct = Math.min(100, Math.max(4, Math.round((reqBytes / freeBytes) * 100)));
     } else {
@@ -375,7 +375,7 @@
       btn,
       async () => {
         const opts = P.collectSortOptions();
-        const res = await App.api.post('/api/people/settings', opts);
+        const res = await P.saveSettings(opts);
         if (res.ok) {
           s.dirtyFields.clear();
           App.toast('Правила сортировки сохранены', 'ok');
@@ -395,13 +395,19 @@
         if (!opts.source_dir) return { ok: false, error: 'Укажите исходную папку на шаге 1' };
         if (!opts.target_dir) return { ok: false, error: 'Укажите целевую папку для результата' };
 
-        const cfgRes = await App.api.post('/api/people/settings', opts);
+        const edits = s.planEdits;
+        const cfgRes = await P.saveSettings(opts);
         if (!cfgRes.ok) return cfgRes;
         s.dirtyFields.clear();
+        P.refreshPeopleStatus(true);
 
         const res = await App.api.post('/api/people/plan/preview', opts);
         if (!res.ok || !res.data) return res;
 
+        // Большую папку сервер считает долго: правила за это время могли поменять, и план уже не про них
+        if (s.planEdits !== edits) {
+          return { ok: false, error: 'Пока считался план, вы поменяли правила — нажмите «Построить предпросмотр» ещё раз' };
+        }
         s.lastPlan = res.data;
         s.planDirty = false;
         P.renderPlanPreview();

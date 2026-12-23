@@ -16,6 +16,7 @@ import requests
 
 import downloader
 import main
+import unlim_common
 import unlim_worker as uw
 import utils
 import webapp.access
@@ -300,6 +301,37 @@ def test_unlim_worker_wait_runs_rounds_with_a_fresh_worker(monkeypatch, capsys):
     assert cleared  # молчавшим серверам — новый шанс
     assert "Ждут Яндекса: 3 файла. Следующая попытка в" in out
     assert "попытка №2: Из 3 файлов, ждавших Яндекса, скачано 3 (100%)" in out
+
+
+@pytest.mark.parametrize("neighbour", ["finishes", "was closed", "keeps working"])
+def test_unlim_worker_wait_for_files_held_by_another_window(tmp_path, monkeypatch, neighbour):
+    """Остались только файлы другого окна: ждём его, а не Яндекса по полчаса, и не без конца."""
+    con = sqlite3.connect(tmp_path / "unlim_state.db", isolation_level=None)
+    con.executescript(unlim_common.UNLIM_SCHEMA)
+    con.execute("INSERT INTO unlim_files (file_id, name, size, status, worker_id, assigned_at) "
+                "VALUES ('/photounlim/a.jpg', 'a.jpg', 1, 'in_progress', 2, CURRENT_TIMESTAMP)")
+    clock = [0.0]
+
+    def sleep(sec):
+        clock[0] += sec
+        assert clock[0] < 7200, "ждёт без конца"
+        if neighbour == "finishes" and clock[0] > 60:
+            con.execute("UPDATE unlim_files SET status = 'downloaded'")
+        if neighbour == "was closed" and clock[0] > 900:
+            con.execute("UPDATE unlim_files SET assigned_at = datetime('now', '-16 minutes') "
+                        "WHERE status = 'in_progress'")
+
+    monkeypatch.setattr(uw.time, "sleep", sleep)
+    monkeypatch.setattr(uw.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(uw.Worker, "authorize", lambda self: None)
+    monkeypatch.setattr(uw.Worker, "_process", lambda self, batch: uw.mark_done([it["file_id"] for it in batch]))
+    uw.ensure_attempts_column()
+    code = uw._run_rounds(uw.Worker(3))
+    status = con.execute("SELECT status FROM unlim_files").fetchone()[0]
+    con.close()
+    assert (code, status) == ((EXIT_DEFERRED, "in_progress") if neighbour == "keeps working"
+                              else (EXIT_OK, "downloaded"))
+    assert clock[0] < utils.retry_every_sec()
 
 
 def test_unlim_worker_wait_stops_when_a_person_is_needed(monkeypatch):

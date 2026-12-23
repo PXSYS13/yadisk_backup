@@ -51,6 +51,7 @@
       selectedPersonIds: new Set(),
       lastPlan: null,
       planDirty: false,
+      planEdits: 0,
       wasRunning: false,
       lastRunningTask: null,
       statusFetchInFlight: false,
@@ -154,6 +155,7 @@
   P.invalidatePlan = function invalidatePlan() {
     s.lastPlan = null;
     s.planDirty = true;
+    s.planEdits += 1;
     if (P.renderPlanPreview) P.renderPlanPreview();
     P.paintStepBadges();
     if (P.paintStep4Summary) P.paintStep4Summary();
@@ -162,6 +164,13 @@
   P.markStep3Dirty = function markStep3Dirty(key) {
     if (key) s.dirtyFields.add(key);
     P.invalidatePlan();
+  };
+
+  // Сохранённое запоминаем сразу. Раньше до следующего опроса форма брала прежние правила и затирала ими новые
+  P.saveSettings = async function saveSettings(fields) {
+    const res = await App.api.post('/api/people/settings', fields);
+    if (res.ok && res.data && res.data.config && s.statusData) s.statusData.config = res.data.config;
+    return res;
   };
 
   P.collectSortOptions = function collectSortOptions() {
@@ -400,9 +409,11 @@
     if (b2) {
       if (bridgeCount > 0) {
         b2.className = 'ppl-step-badge warn';
+        b2.title = `Возможно, один и тот же человек: ${fmt.num(bridgeCount)} ${fmt.plural(bridgeCount, 'пара', 'пары', 'пар')} на проверку`;
         App.text(b2, `${fmt.num(stats.persons_total || s.persons.length)} · +${fmt.num(bridgeCount)}`);
       } else if ((stats.persons_total || s.persons.length) > 0) {
         b2.className = 'ppl-step-badge';
+        b2.title = '';
         App.text(b2, fmt.num(stats.persons_total || s.persons.length));
       } else {
         b2.className = 'ppl-step-badge';

@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from typing import NamedTuple
 
-from storage_fetch import FetchFailure
+from storage_fetch import FetchFailure, is_md5
 from utils import sanitize_component
 
 
@@ -26,6 +26,8 @@ class ExtractedItem(NamedTuple):
     name: str
     size: int
     dst: str = ""
+    md5: str = ""         # MD5 распакованных байт; пусто — не считали
+    reused: bool = False  # тот же файл лежал там и до этого архива
 
 
 class RejectedItem(NamedTuple):
@@ -57,6 +59,11 @@ def _batch_size(item: dict) -> int:
     return int(item.get("size") or 0)
 
 
+def _batch_md5(item: dict) -> str:
+    md5 = str(item.get("md5") or "").lower()
+    return md5 if is_md5(md5) else ""
+
+
 def split_by_extracted(batch: list[dict], extracted: Iterable[tuple]) -> SplitResult:
     """Делит пачку на реально приехавшие и не приехавшие файлы.
 
@@ -65,9 +72,13 @@ def split_by_extracted(batch: list[dict], extracted: Iterable[tuple]) -> SplitRe
     3. Фоллбэк только для одинакового расширения и размера (не путаем разные форматы).
     4. Строки с неизвестным размером (size=0 / NULL из старого фотосреза) — по имени/стэму.
 
-    extracted принимает кортежи (имя, размер) или (имя, размер, путь).
+    На любом шаге: MD5 известны и разные — это другое фото, хотя имя и размер совпали.
+
+    extracted принимает кортежи (имя, размер), (имя, размер, путь) или ExtractedItem целиком.
     """
     unused: list[ExtractedItem] = [ExtractedItem(*it) for it in extracted]
+    # Строка без MD5 взяла бы по имени и чужой файл — пусть выбирает после тех, кто свой узнает
+    batch = sorted(batch, key=lambda b: not _batch_md5(b))
     done: list[str] = []
     paths: dict[str, str] = {}
 
@@ -85,11 +96,13 @@ def split_by_extracted(batch: list[dict], extracted: Iterable[tuple]) -> SplitRe
         taken: set[int] = set()
         rest: list[dict] = []
         for item in pending:
-            idxs = buckets.get(key_batch(item))
-            if not idxs:
+            idxs = buckets.get(key_batch(item), [])
+            want = _batch_md5(item)
+            idx = next((i for i in idxs if not want or unused[i].md5 in ("", want)), None)
+            if idx is None:
                 rest.append(item)
                 continue
-            idx = idxs.pop(0)
+            idxs.remove(idx)
             taken.add(idx)
             fid = str(item["file_id"])
             done.append(fid)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import stat
@@ -20,6 +21,7 @@ from sorter.utils import (
     is_fatal_storage_error,
     is_path_inside,
     is_symlink_or_junction,
+    path_key,
     to_long_path,
 )
 from sorter.vision import video as _video_mod
@@ -30,6 +32,11 @@ from sorter.vision.models import ModelPackPaths, ensure_model_pack, select_ort_p
 from sorter.vision.video import extract_video_keyframes
 
 log = logging.getLogger("photo_sorter.vision.pipeline")
+
+# Pillow отказывает выше двойного лимита (179 Мп), а камера на 200 Мп — обычный телефон
+Image.MAX_IMAGE_PIXELS = 200_000_000
+# Столько файлов подряд с ошибкой чтения или нейросети — дело уже не в файле
+MAX_FAILURES_IN_A_ROW = 3
 
 try:
     import pillow_heif
@@ -100,6 +107,8 @@ def _select_video_face_candidates(
 
 class VisionEngine:
     """Обёртка над детектором и эмбеддером для обработки фото/видео и записи лиц в БД."""
+
+    _failures_in_a_row = 0
 
     def __init__(
         self,
@@ -223,6 +232,7 @@ class VisionEngine:
         stop_event: threading.Event | None,
     ) -> int:
         with Image.open(to_long_path(local_path)) as raw_img:
+            raw_img.draft("RGB", (2560, 2560))  # большие JPEG сразу читаем уменьшенными: 200 Мп — 600 МБ
             rgb = ImageOps.exif_transpose(raw_img).convert("RGB")
 
         width, height = rgb.size
@@ -362,17 +372,29 @@ class VisionEngine:
                 raise ValueError(
                     f"Медиафайл не является обычным файлом (симлинк/junction запрещены): {local_path}"
                 )
-            if media_kind == "photo":
-                return self._process_photo(media_id, local_path, state, stop_event)
-            if media_kind == "video":
-                return self._process_video(media_id, local_path, state, stop_event)
+            if media_kind in ("photo", "video"):
+                process = self._process_photo if media_kind == "photo" else self._process_video
+                found = process(media_id, local_path, state, stop_event)
+                self._failures_in_a_row = 0
+                return found
             raise ValueError(f"Неподдерживаемый тип медиа: {media_kind}")
         except CancelledError:
             raise
         except _FatalInferenceError as fatal:
-            raise fatal.original from None
+            self._failures_in_a_row += 1
+            if self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
+                raise fatal.original from None
+            exc = fatal.original
+            log.warning("Нейросеть не справилась с медиа #%d (%s): %s", media_id, local_path, exc)
+            state.mark_media_error(media_id, f"{type(exc).__name__}: {exc}")
+            return 0
         except Exception as exc:  # noqa: BLE001
-            if is_fatal_storage_error(exc) or _is_ort_exception(exc):
+            # Битый сектор (macOS, Linux) и сбой нейросети бывают у одного файла; полный диск — сразу у всех
+            if _is_ort_exception(exc) or (isinstance(exc, OSError) and exc.errno == errno.EIO):
+                self._failures_in_a_row += 1
+                if self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
+                    raise
+            elif is_fatal_storage_error(exc):
                 raise
             log.warning("Ошибка обработки медиа #%d (%s): %s", media_id, local_path, exc)
             state.mark_media_error(media_id, f"{type(exc).__name__}: {exc}")
@@ -400,9 +422,12 @@ def process_pending_media(
     *,
     stop_event: threading.Event | None = None,
     progress_cb: Callable[[dict[str, int], dict[str, Any]], None] | None = None,
+    source_root: str | None = None,
 ) -> dict[str, int]:
-    """Последовательно прогоняет все медиа со статусом 'pending' через VisionEngine."""
+    """Последовательно прогоняет все медиа со статусом 'pending' (одной папки, если она задана) через VisionEngine."""
     pending = state.list_media(scan_status="pending")
+    if source_root is not None:
+        pending = [m for m in pending if path_key(str(m["source_root"])) == path_key(source_root)]
     stats: dict[str, int] = {
         "total": len(pending),
         "processed": 0,

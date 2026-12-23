@@ -96,6 +96,7 @@
     picker.errors.delete(path);
     const res = await App.api.get(`/api/disk/folders?path=${encodeURIComponent(path)}${App.demo ? '&demo=1' : ''}`);
     picker.loading.delete(path);
+    if (res.ok) picker.loadedAt = Date.now();
     if (res.ok) picker.loaded.set(path, { folders: res.data.folders || [], truncated: !!res.data.truncated });
     else picker.errors.set(path, { msg: res.error, action: res.data && res.data.action });
     paintFolders();
@@ -240,6 +241,7 @@
       const input = byId('set-root').querySelector(`[data-field="opt-${field}"]`);
       if (input && !input.disabled && document.activeElement !== input) input.checked = !!value;
     }
+    paintAutocheck(s);
     const running = !!(s.pipeline && s.pipeline.running);
     for (const btn of byId('set-root').querySelectorAll('[data-danger]')) btn.disabled = running;
     const scBtn = byId('set-shortcut-btn');
@@ -248,6 +250,84 @@
     if (updBtn) updBtn.disabled = !!App.state.offline || !!(s.update_meta && s.update_meta.busy);
     App.text(byId('set-update-status'), formatUpdateMeta(s));
     App.text(byId('set-danger-note'), running ? 'Сначала остановите скачивание.' : '');
+  }
+
+  function paintAutocheck(s) {
+    const hours = (s.settings || {}).autocheck_hours || 0;
+    for (const btn of byId('set-root').querySelectorAll('[data-action="autocheck-set"]')) {
+      const on = Number(btn.dataset.hours) === hours;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    const a = s.autocheck || {};
+    App.text(byId('set-autocheck-note'), !hours ? ''
+      : a.note ? `${a.note}.`
+        : a.next_at ? `Следующая проверка — ${fmt.day(a.next_at)} в ${fmt.hhmm(a.next_at)}.`
+          : 'Сейчас идёт скачивание — список обновится сам.');
+  }
+
+  // «Следить с телефона»: ссылку и QR-код спрашиваем отдельно — в /api/status секретной ссылки нет
+  let phone = null;
+  let phoneHost = '';
+  let phoneAsked = '';
+  async function loadPhone() {
+    const res = await App.api.get('/api/phone');
+    if (!res.ok) return;
+    phone = res.data;
+    paintPhone();
+  }
+
+  function phoneLink() {
+    const links = (phone && phone.links) || [];
+    return links.find((x) => x.host === phoneHost) || links[0] || null;
+  }
+
+  function paintPhone() {
+    const box = byId('set-phone');
+    if (!box || !phone) return;
+    const input = byId('set-root').querySelector('[data-field="opt-phone"]');
+    if (input && !input.disabled) input.checked = !!phone.on;
+    const link = phoneLink();
+    const others = (phone.links || []).filter((x) => x !== link);
+    box.classList.toggle('hidden', !phone.on && !phone.error);
+    App.html(box, phone.error ? `<p class="small err-text">${esc(phone.error)}</p>`
+      : !phone.on ? ''
+        : !link ? '<p class="small">Компьютер сейчас не подключён к домашней сети. Подключите его к роутеру — здесь появится код.</p>'
+          : `<div class="qr"><svg viewBox="0 0 ${link.size} ${link.size}" role="img" aria-label="QR-код со ссылкой на страницу" shape-rendering="crispEdges">
+              <path fill="#fff" d="M0 0h${link.size}v${link.size}h-${link.size}z"/><path fill="#000" d="${esc(link.path)}"/></svg></div>
+            <div class="phone-text"><p><b>Наведите камеру телефона на код</b> и откройте ссылку. Телефон и компьютер должны быть
+                в одной домашней сети, не в гостевой.</p>
+              <p class="small muted">${/Windows/.test(navigator.userAgent || '')
+    ? 'Windows может спросить, разрешить ли Python доступ к сети, — нажмите «Разрешить». ' : ''
+}Ссылка работает, пока программа открыта. Выключите переключатель — и она перестанет открываться навсегда.</p>
+              <div class="row"><button type="button" class="small" data-action="phone-copy">${App.icon('link')}Скопировать ссылку</button>
+                <span class="small muted">${phone.seen_at ? `Телефон открывал страницу ${fmt.day(phone.seen_at)} в ${fmt.hhmm(phone.seen_at)}`
+    : 'С телефона страницу ещё не открывали'}</span></div>
+              ${others.length ? `<p class="small muted">Не открывается? Попробуйте код с другим адресом компьютера: ${others.map((x) =>
+    `<button type="button" class="link" data-action="phone-host" data-host="${esc(x.host)}">${esc(x.host)}</button>`).join(', ')}</p>` : ''}</div>`);
+  }
+
+  // «Запускать вместе с компьютером»: включено или нет, говорит сам ярлык в автозагрузке
+  function paintAutostart(a) {
+    byId('set-autostart').classList.toggle('hidden', !a.supported);
+    const input = byId('set-root').querySelector('[data-field="opt-autostart"]');
+    if (!input.disabled) input.checked = !!a.enabled;
+    const hint = byId('set-autostart-hint');
+    hint.classList.toggle('hidden', !a.blocked);
+    App.html(hint, a.blocked ? `${App.icon('info')}<span>Windows сейчас не запускает программу: её автозагрузка выключена
+      в Диспетчере задач. Откройте его, найдите раздел «Автозагрузка» и включите там «Бэкап Яндекс.Диска».</span>` : '');
+  }
+  async function loadAutostart() {
+    const res = await App.api.get('/api/autostart');
+    if (res.ok && res.data) paintAutostart(res.data);
+  }
+
+  // Страницу открыли с телефона или она включилась вместе с программой — перечитать подробности
+  function syncPhone(s) {
+    const mark = JSON.stringify(s.phone || {});
+    if (mark === phoneAsked) return;
+    phoneAsked = mark;
+    loadPhone();
   }
 
   let revealAccessTimer = null;
@@ -268,6 +348,17 @@
         App.Access.open(accessEl, focus);
         const row = accessEl.querySelector(`[data-row="${focus}"]`);
         if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 50);
+    }
+    if (App.pendingSetting) {
+      const id = App.pendingSetting;
+      App.pendingSetting = null;
+      setTimeout(() => {
+        const row = App.state.route === 'settings' && byId(id);
+        if (!row) return;
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const control = row.querySelector('.active') || row.querySelector('button,input');
+        if (control) control.focus({ preventScroll: true });
       }, 50);
     }
     if (App.pendingFoldersFocus) {
@@ -455,6 +546,11 @@
                     <p class="switch-hint hidden" id="set-notify-hint"></p></div>
                   <input type="checkbox" data-field="opt-notify" data-action="notify-toggle"
                     aria-label="Сообщать, когда всё скачается или понадобится ваше действие"></div>
+                <div class="switch"><div><b>Следить с телефона</b>
+                    <p>Страница для домашней сети: процент, сколько скачано и сколько осталось. Только посмотреть —
+                    файлов, логина и кнопок на ней нет.</p></div>
+                  <input type="checkbox" data-field="opt-phone" data-action="phone-toggle" aria-label="Следить с телефона" aria-controls="set-phone"></div>
+                <div class="phone-box hidden" id="set-phone"></div>
                 <div class="switch"><div><b>Бережный режим</b>
                     <p>Вдвое меньше одновременных скачиваний: остальным в доме достанется больше интернета, но
                     скачивание пойдёт дольше. Включите, если Яндекс часто отвечает «слишком много запросов» или из-за
@@ -469,7 +565,19 @@
                     <p>Если программу закрыли посреди скачивания или компьютер перезагрузился, при следующем запуске
                     она продолжит сама, без кнопки «Продолжить». После «Остановить» программа ждёт вашей команды.</p></div>
                   <input type="checkbox" data-field="opt-resume" data-action="settings-toggle" data-option="resume" aria-label="Продолжать скачивание после перезапуска"></div>
-                <div class="switch"><div><b>Обновления программы</b>
+                <div class="switch hidden" id="set-autostart"><div><b>Запускать вместе с компьютером</b>
+                    <p>Программа откроется сама, когда вы войдёте в систему, и продолжит скачивание, если оно не закончено.
+                    Браузер она не откроет: чтобы увидеть страницу, запустите программу как обычно.</p>
+                    <p class="switch-hint hidden" id="set-autostart-hint"></p></div>
+                  <input type="checkbox" data-field="opt-autostart" data-action="autostart-toggle" aria-label="Запускать вместе с компьютером"></div>
+                <div class="switch choice" id="set-autocheck"><div><b id="set-autocheck-title">Проверять новые файлы автоматически</b>
+                    <p>Программа сама запросит у Яндекса свежий список и докачает то, чего ещё нет в папке.
+                    Работает, пока программа открыта. <span id="set-autocheck-note"></span></p></div>
+                  <div class="seg-tabs" role="group" aria-labelledby="set-autocheck-title">
+                    ${[[0, 'Нет'], [6, '6 часов'], [12, '12 часов'], [24, 'Раз в день']].map(([h, label]) =>
+    `<button type="button" class="seg-tab" data-action="autocheck-set" data-hours="${h}" aria-pressed="false">${label}</button>`).join('')}
+                  </div></div>
+                <div class="switch act"><div><b>Обновления программы</b>
                     <p id="set-update-status">Программа сама проверяет новые версии на GitHub раз в 6 часов и показывает плашку обновления.</p></div>
                   <button type="button" class="small" data-action="update-check" id="set-update-check-btn">${App.icon('refresh')}Проверить сейчас</button></div>
                 <div class="switch"><div><b>Устанавливать обновления автоматически</b>
@@ -477,7 +585,7 @@
                     сохранит копию прежней версии и перезапустится. Работает при запуске через ярлык или лаунчер.</p></div>
                   <input type="checkbox" data-field="opt-auto-update" data-action="settings-toggle" data-option="auto_update"
                     aria-label="Устанавливать обновления автоматически"></div>
-                <div class="switch"><div><b>Ярлык на рабочем столе</b>
+                <div class="switch act"><div><b>Ярлык на рабочем столе</b>
                     <p>Создаст значок «Бэкап Яндекс.Диска» на рабочем столе — запускать программу можно одним кликом,
                     не открывая папку программы.</p></div>
                   <button type="button" class="small" data-action="create-shortcut" id="set-shortcut-btn">${App.icon('external')}Создать ярлык</button></div>
@@ -505,8 +613,11 @@
       picker.dirty = false;
       picker.synced = false;
       picker.errors.clear();
+      if (Date.now() - (picker.loadedAt || 0) > 5 * 60 * 1000) picker.loaded.clear();  // на Диске могли появиться папки
       paintSavebar();
       paintNotify();
+      loadPhone();
+      loadAutostart();
       loadCounts();
       clearTimeout(watchTimer);
       watchTimer = setTimeout(() => { watchTimer = null; watchSections(); }, 0);
@@ -522,7 +633,16 @@
       paintWhat(s);
       paintExtra(s);
       paintNotify();
+      syncPhone(s);
       const st = s.settings || {};
+      // Ключ сменили на другой аккаунт — папки прежнего показывать нельзя
+      const login = (s.token || {}).login || '';
+      if (login && picker.login && picker.login !== login) {
+        picker.loaded.clear();
+        picker.expanded.clear();
+        picker.synced = false;
+      }
+      if (login) picker.login = login;
       syncFolders(st);
       const running = !!(s.pipeline && s.pipeline.running);
       const locked = running || !!App.state.offline;
@@ -638,6 +758,36 @@
     if (!res || res.ok === false) input.checked = !want;
   });
 
+  App.action('autocheck-set', (btn) => App.run(btn, () =>
+    App.api.post('/api/settings', { autocheck_hours: Number(btn.dataset.hours) })));
+
+  App.action('autostart-toggle', async (input) => {
+    const want = input.checked;
+    const res = await App.run(input, () => App.api.post('/api/autostart', { enabled: want }));
+    if (!res || res.ok === false) { input.checked = !want; return; }
+    paintAutostart(res.data);
+  });
+
+  App.action('phone-toggle', async (input) => {
+    const want = input.checked;
+    const res = await App.run(input, () => App.api.post('/api/phone', { enabled: want }));
+    if (!res || res.ok === false) { input.checked = !want; return; }
+    phone = res.data;
+    phoneHost = '';
+    paintPhone();
+  });
+  App.action('phone-host', (btn) => { phoneHost = btn.dataset.host; paintPhone(); });
+  App.action('phone-copy', async () => {
+    const link = phoneLink();
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link.url);
+      App.toast('Ссылка скопирована. Отправьте её себе на телефон', 'ok');
+    } catch (e) {
+      App.toast(link.url, 'info', 12000);
+    }
+  });
+
   // Флажок уже переключился: checked — то, чего хочет человек. Разрешение спрашиваем сразу,
   // в обработчике нажатия: после паузы Firefox и Safari вопрос не покажут
   App.action('notify-toggle', async (input) => {
@@ -664,7 +814,8 @@
   App.action('forget-list', async (btn) => {
     const src = btn.dataset.source;
     const yes = await App.confirm({ title: `Забыть список файлов ${src === 'disk' ? 'Диска' : 'Безлимита'}?`,
-      text: 'Скачанные файлы останутся в папке. При следующем запуске программа соберёт список заново и не будет качать то, что уже лежит на месте. Файлы, которые вы перенесли из папки в другое место, она скачает снова.',
+      text: 'Если сейчас идёт скачивание, оно остановится целиком — и Диск, и Безлимит; продолжить можно на Главной. ' +
+        'Скачанные файлы останутся в папке. При следующем запуске программа соберёт список заново и не будет качать то, что уже лежит на месте. Файлы, которые вы перенесли из папки в другое место, она скачает снова.',
       ok: 'Забыть список', danger: true });
     if (yes) App.run(btn, () => App.api.post(`/api/${src}/clear`));
   });

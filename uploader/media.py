@@ -73,6 +73,42 @@ RAW_EXCLUDED_EXTS = frozenset(
         ".raf",
         ".x3f",
         ".3fr",
+        ".srf",
+        ".sr2",
+        ".mrw",
+        ".erf",
+        ".kdc",
+        ".dcr",
+        ".mef",
+        ".mos",
+        ".iiq",
+        ".rwl",
+        ".gpr",
+    }
+)
+
+# Тоже снимки и видео, но в Безлимит программа их не загружает. Человеку важно узнать, что такие
+# файлы остались только на компьютере; документы рядом с фото — просто не наше дело
+OTHER_PHOTO_EXTS = frozenset(
+    {".jfif", ".jif", ".jfi", ".pjpeg", ".pjp", ".avif", ".jxl", ".jp2", ".hif", ".insp"}
+)
+OTHER_VIDEO_EXTS = frozenset(
+    {
+        ".vob",
+        ".mod",
+        ".tod",
+        ".ogv",
+        ".asf",
+        ".m2v",
+        ".mpe",
+        ".mxf",
+        ".dv",
+        ".rm",
+        ".rmvb",
+        ".divx",
+        ".f4v",
+        ".insv",
+        ".360",
     }
 )
 
@@ -100,6 +136,27 @@ SKIP_DIR_NAMES = frozenset(
 )
 
 SKIP_SUFFIXES = (".part", ".tmp", ".crdownload", ".download", ".db", ".db-wal", ".db-shm")
+
+# Файлы, которые сами создают Windows, macOS, Android и просмотрщики фото: есть почти в каждой папке
+SERVICE_FILE_NAMES = frozenset(
+    {
+        "thumbs.db",
+        "ehthumbs.db",
+        "ehthumbs_vista.db",
+        "desktop.ini",
+        "folder.ini",
+        "picasa.ini",
+        ".picasa.ini",
+        ".ds_store",
+        ".localized",
+        ".directory",
+        ".nomedia",
+        ".database_uuid",
+        "icon\r",
+    }
+)
+# «._IMG_1.JPG» — служебная пара macOS к снимку на флешке или сетевом диске, самого фото в ней нет
+SERVICE_FILE_PREFIXES = ("._", "~$", ".thumbdata")
 
 MIN_PLAUSIBLE_TS = 315_532_800.0  # 1980-01-01 UTC
 MAX_AHEAD_SEC = 86_400.0
@@ -145,7 +202,7 @@ _FILENAME_DATE_PATTERNS = (
 @dataclass(frozen=True)
 class MediaVerdict:
     accepted: bool
-    media_kind: str | None  # 'photo' | 'video' | None
+    media_kind: str | None  # 'photo' | 'video'; None — это не фото и не видео
     reason: str | None  # причина пропуска или ошибки
     mime: str | None = None
     io_error: bool = False  # True — файл подходит по формату, но не читается (права/отключён диск)
@@ -169,6 +226,16 @@ def plausible_ts(ts: float | int | None, now: float | None = None) -> float | No
 
 def should_skip_dir(name: str) -> bool:
     return name.casefold() in SKIP_DIR_NAMES
+
+
+def is_service_file(name: str) -> bool:
+    """Служебный или временный файл: человеку о нём знать незачем, в счёт и в список он не идёт."""
+    low = name.casefold()
+    return (
+        low in SERVICE_FILE_NAMES
+        or low.startswith(SERVICE_FILE_PREFIXES)
+        or low.endswith(SKIP_SUFFIXES)
+    )
 
 
 def guess_mime(path: str, media_kind: str | None = None) -> str:
@@ -225,14 +292,19 @@ def _has_valid_signature(ext: str, header: bytes) -> bool:
 
 
 def classify_local_file(local_path: str, size: int, *, verify_magic: bool = True) -> MediaVerdict:
-    """Решает, подходит ли файл для загрузки в /photounlim."""
+    """Решает, подходит ли файл для загрузки в /photounlim.
+
+    Отказ с media_kind — это фото или видео, которое Безлимит не примет; без него — посторонний файл.
+    """
     name = os.path.basename(local_path)
-    low_name = name.lower()
-    if low_name.endswith(SKIP_SUFFIXES):
+    if is_service_file(name):
         return MediaVerdict(False, None, "временный или служебный файл")
-    ext = os.path.splitext(low_name)[1]
+    ext = os.path.splitext(name.lower())[1]
     if ext in RAW_EXCLUDED_EXTS:
-        return MediaVerdict(False, None, f"RAW-формат ({ext}) не входит в безлимит Яндекса")
+        return MediaVerdict(False, "photo", f"RAW-формат ({ext}) не входит в безлимит Яндекса")
+    if ext in OTHER_PHOTO_EXTS or ext in OTHER_VIDEO_EXTS:
+        kind = "photo" if ext in OTHER_PHOTO_EXTS else "video"
+        return MediaVerdict(False, kind, f"формат {ext} программа в Безлимит не загружает")
     if ext in UNLIM_PHOTO_EXTS:
         kind = "photo"
     elif ext in UNLIM_VIDEO_EXTS:
@@ -240,7 +312,7 @@ def classify_local_file(local_path: str, size: int, *, verify_magic: bool = True
     else:
         return MediaVerdict(False, None, f"не фото и не видео ({ext or 'без расширения'})")
     if size <= 0:
-        return MediaVerdict(False, None, "пустой файл (0 байт)")
+        return MediaVerdict(False, kind, "пустой файл (0 байт)")
     if verify_magic:
         try:
             with open(to_long_path(local_path), "rb") as f:
@@ -250,7 +322,7 @@ def classify_local_file(local_path: str, size: int, *, verify_magic: bool = True
                 False, kind, f"не удалось прочитать файл: {e.strerror or e}", io_error=True
             )
         if not _has_valid_signature(ext, head):
-            return MediaVerdict(False, None, f"повреждён или не соответствует формату {ext}")
+            return MediaVerdict(False, kind, f"повреждён или не соответствует формату {ext}")
     return MediaVerdict(True, kind, None, guess_mime(local_path, kind))
 
 

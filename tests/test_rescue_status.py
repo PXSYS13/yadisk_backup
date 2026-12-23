@@ -1,9 +1,21 @@
 """Сводка «Режима спасения» для главного экрана: формат и тексты по состояниям."""
 
+import os
+import sqlite3
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+import state
 import utils
 import webapp.access
+import webapp.paths
 import webapp.queue_db
+import webapp.rescue
 import webapp.rescue_view
+import webapp.status
+import webapp.tasks
 import webapp.texts
 import webui
 
@@ -286,7 +298,6 @@ def test_plural_and_bytes_helpers():
 
 
 def test_status_endpoint_carries_rescue(monkeypatch):
-    from fastapi.testclient import TestClient
     monkeypatch.setattr(webapp.access, "check_token", lambda tok: {"ok": False, "msg": "Токен не задан"})
     client = TestClient(webui.app, headers={"Host": "localhost:8000"})
     r = client.get("/api/status").json()["rescue"]
@@ -315,3 +326,215 @@ def test_rescue_view_helpers_exist_and_agree_with_build():
     )
     assert r["state"] == "running" and r["sources"]["disk"]["state"] == "downloading"
     assert r["summary"]["downloaded_files"] == 4 and r["summary"]["selected_files"] == 10
+
+
+# ── Итог запуска говорит правду ──
+
+
+def test_speed_counts_only_the_minutes_of_downloading():
+    """5 МБ/с — это 5 МБ/с и сразу после «Продолжить», и после трёх часов сбора списка."""
+    now, mb = 100_000.0, 10**6
+    def speed(window, first, seconds):
+        disk = db(total=10, pending=5, downloaded=5, bytes_10m=5 * mb * seconds, first_10m_at=first,
+                  bytes_pending=9 * 10**9)
+        st = rescue_st(running=True, started=now - window, disk={"state": "downloading"})
+        return build(st, disk_db=disk, now=now)["sources"]["disk"]["speed_bps"]
+
+    assert speed(900, now - 600, 600) == 5 * mb  # качает давно
+    assert speed(125, now - 600, 600) == 5 * mb  # «Остановить» → «Продолжить» две минуты назад (было 24 МБ/с)
+    assert speed(10_800, now - 150, 150) == 5 * mb  # после долгого сбора списка (было 1,2 МБ/с)
+    assert speed(60, now - 60, 60) is None  # минуты мало для честного прогноза
+
+
+def test_waiting_for_the_rest_of_the_list_is_not_a_yandex_outage():
+    def wait(*kinds):
+        parts = [{"state": "waiting", "wait_kind": k, "next_retry_at": 1800.0} for k in kinds]
+        return build(rescue_st(running=True, next_retry=1800.0, disk=parts[0], unlim=parts[-1]),
+                     disk_db=db(total=1, downloaded=1), unlim_db=db(total=1, downloaded=1))
+
+    assert wait("list")["headline"] == "Список файлов пока собран не весь"
+    assert wait("list", "outage")["headline"] == "Яндекс сейчас не отвечает"
+    assert wait("list", "deferred")["headline"] == "Всё, что Яндекс отдаёт сейчас, уже скачано"
+
+
+def test_empty_disk_still_points_to_the_photos_in_unlim():
+    r = build(rescue_st(state="done", disk={"state": "done"}), cookies=NO)
+    assert r["headline"].startswith("На Диске файлов нет. В Безлимите ещё 64")
+    assert "подключите его" in r["subline"] and r["summary"]["unlim_left_bytes"] == 69 * 10**9
+
+
+def test_forgotten_files_can_be_brought_back():
+    r = build(rescue_st(state="done", disk={"state": "done"}),
+              disk_db=db(total=2, skipped=2, category_skipped=2, user_skipped=2), token={"ok": True})
+    assert r["headline"] == "По вашему выбору скачивать нечего" and "«Не выбраны»" in r["subline"]
+
+
+@pytest.mark.parametrize("damaged,title,buttons", [
+    ({"disk"}, "Список файлов Диска повреждён", ["«Забыть список файлов Диска»"]),
+    ({"disk", "unlim"}, "Списки файлов Диска и Безлимита повреждены",
+     ["«Забыть список файлов Диска»", "«Забыть список файлов Безлимита»"]),
+])
+def test_damaged_database_names_the_button_that_helps(damaged, title, buttons):
+    broken = db(error="file is not a database", damaged=True)
+    dbs = {f"{n}_db": broken if n in damaged else db(total=1, downloaded=1) for n in ("disk", "unlim")}
+    for st in (rescue_st(started=None, state="idle"),
+               rescue_st(state="failed", disk={"state": "needs_action", "action": "send_logs"}),
+               rescue_st(state="done", disk={"state": "done"}, unlim={"state": "done"})):
+        r = build(st, **dbs)
+        assert r["notice"]["kind"] == "db_damaged" and r["notice"]["title"] == title
+        assert all(b in r["notice"]["text"] for b in buttons)
+        assert r["state"] != "done" and not r["summary"]["complete"]  # нули вместо цифр — ещё не «сохранено»
+
+
+# ── /api/status целиком ──
+
+
+@pytest.fixture()
+def home(monkeypatch):
+    """Закончившийся запуск и ответ /api/status: home() — то, что видно на Главной."""
+    token = {"ok": True, "login": "x"}
+    monkeypatch.setattr(webapp.access, "check_token", lambda t: token)
+    monkeypatch.setattr(webapp.access, "token_snapshot", lambda t: token)
+    r = webapp.rescue.Rescue()
+    r.started_at, r.finished_at = 1000.0, 2000.0
+    r.skip_unlim = True
+    monkeypatch.setattr(webapp.rescue, "rescue", r)
+    client = TestClient(webui.app, headers={"Host": "localhost:8000", "X-Yadisk-UI": "1"})
+
+    def status():
+        return client.get("/api/status").json()["rescue"]
+
+    def finished(state):
+        r.state = r.branches["disk"].state = state
+
+    status.client, status.rescue, status.token, status.finished = client, r, token, finished
+    return status
+
+
+def disk_files(*rows):
+    """(имя, статус, ошибка) → строки state.db."""
+    with state.State(str(webapp.paths.DB_FILE)) as st:
+        st._conn().executemany("INSERT INTO files (remote_path, size, status, error) VALUES (?, 1000, ?, ?)",
+                               [(f"disk:/{name}", status, error) for name, status, error in rows])
+        st._conn().commit()
+
+
+def test_choosing_more_after_done_offers_to_continue(home):
+    """Скачали только «Фото», потом отметили все типы: «Все файлы сохранены» — уже неправда."""
+    disk_files(("a.jpg", "downloaded", None), ("b.docx", "skipped", state.CATEGORY_SKIP_MARKER))
+    photos = {"sources": ["disk"], "categories": ["photos"]}
+    home.client.post("/api/settings", json=photos)
+    home.rescue.disk_categories = ["photos"]
+    home.finished("done")
+    home.client.post("/api/settings", json=photos)  # сохранили то же самое
+    assert home()["state"] == "done" and home()["summary"]["complete"]
+    home.client.post("/api/settings", json={"sources": ["disk"], "all_categories": True})
+    assert home()["state"] == "stopped" and home()["sources"]["disk"]["state"] == "stopped"
+
+
+def test_files_returned_by_the_check_offer_to_continue(home):
+    """Проверка нашла пропавший файл и вернула его в очередь — «Готово» превращается в «Продолжить»."""
+    disk_files(("a.jpg", "downloaded", None), ("b.jpg", "downloaded", None))
+    with state.State(str(webapp.paths.DB_FILE)) as st:
+        st._conn().execute("INSERT INTO verify_problems (remote_path, kind) VALUES ('disk:/b.jpg', 'missing')")
+        st._conn().commit()
+    home.finished("done")
+    assert home()["state"] == "done"
+    assert home.client.post("/api/verify/requeue", json={"source": "disk", "what": "missing"}).json()["count"] == 1
+    r = home()
+    assert r["state"] == "stopped" and r["summary"]["left_files"] == 1 and not r["summary"]["complete"]
+
+
+def test_done_without_unlim_says_what_is_left_there(home):
+    home.token["account"] = {"photo_unlim": 69 * 1024**3}
+    disk_files(("a.jpg", "downloaded", None))
+    home.finished("done")
+    r = home()
+    assert r["headline"] == "Диск сохранён. В Безлимите ещё 69,0 ГБ"
+    assert r["summary"]["unlim_left_bytes"] == 69 * 1024**3
+
+
+def test_new_folder_after_done_does_not_pretend_the_files_are_there(home, tmp_path):
+    old, new = str(tmp_path / "старая"), str(tmp_path / "новая")
+    os.mkdir(new)
+    disk_files(("a.jpg", "downloaded", None))
+    home.rescue.download_dir = old
+    home.finished("done")
+    assert home.client.post("/api/config/download_dir", json={"download_dir": new}).status_code == 200
+    assert f"в папке {old}. Теперь выбрана папка {new}" in home()["subline"]
+
+
+def test_paused_download_does_not_promise_to_retry_by_itself(home):
+    disk_files(("a.jpg", "downloaded", None), ("b.jpg", "pending", "storage_down | молчит"))
+    home.finished("stopped")
+    notice = home()["notice"]
+    assert notice["kind"] == "storage_down" and notice["text"] == webapp.rescue_view.STORAGE_DOWN_PAUSED
+
+
+def test_busy_database_keeps_the_last_numbers(home, monkeypatch):
+    """Базу держит другая программа: раньше опрос ждал её полминуты и показывал «0 файлов»."""
+    monkeypatch.setattr(webapp.queue_db, "STATUS_DB_TIMEOUT", 0.05)
+    disk_files(("a.jpg", "downloaded", None), ("b.jpg", "pending", None))
+    con = sqlite3.connect(webapp.paths.DB_FILE, isolation_level=None)
+    con.execute("PRAGMA journal_mode=DELETE")
+    home.finished("stopped")
+    assert home()["summary"]["selected_files"] == 2
+    con.execute("BEGIN EXCLUSIVE")
+    os.utime(webapp.paths.DB_FILE, (1, 1))  # база изменилась после прошлого опроса
+    asked = time.monotonic()
+    busy = home.client.get("/api/status").json()
+    assert time.monotonic() - asked < 5
+    assert busy["disk"]["db"]["busy"] and "error" not in busy["disk"]["db"]
+    assert busy["rescue"]["summary"]["selected_files"] == 2 and busy["rescue"]["notice"] is None
+    con.execute("DELETE FROM files WHERE status='pending'")
+    con.execute("COMMIT")
+    con.close()
+    fresh = home.client.get("/api/status").json()
+    assert fresh["rescue"]["summary"]["selected_files"] == 1 and not fresh["disk"]["db"]["busy"]
+
+
+def test_damaged_database_is_explained_on_home(home):
+    webapp.paths.DB_FILE.write_bytes(b"not a sqlite database")
+    home.finished("done")
+    r = home()
+    assert r["state"] == "stopped" and r["notice"]["kind"] == "db_damaged"
+    assert home.client.post("/api/disk/clear").json()["ok"] is True  # кнопка из пояснения помогает
+    assert home()["notice"] is None
+
+
+def test_done_is_never_shown_with_numbers_from_before_the_end(home, monkeypatch):
+    """Скачивание закончилось, пока /api/status считал файлы: «готово» покажет следующий опрос."""
+    disk_files(("a.jpg", "pending", None))
+    home.rescue.state = "running"
+    home.rescue.branches["disk"].state = "downloading"
+    running = [True]
+    monkeypatch.setattr(home.rescue, "is_running", lambda: running[0])
+    count = webapp.status.status_db_stats
+
+    def finishes_meanwhile(source, working=False):
+        numbers = count(source, working)
+        running[0] = False
+        home.finished("done")
+        return numbers
+
+    monkeypatch.setattr(webapp.status, "status_db_stats", finishes_meanwhile)
+    r = home()
+    assert r["running"] and r["state"] == "running" and r["summary"]["left_files"] == 1
+
+
+def test_folders_are_not_recounted_on_every_poll_of_a_big_disk(home, monkeypatch):
+    """При скачивании файл базы растёт, и сводка папок большого Диска — секунда работы — считалась заново
+    почти на каждый опрос, хотя должна раз в минуту."""
+    disk_files(("Фото/a.jpg", "downloaded", None))
+    monkeypatch.setattr(webapp.status, "SLOW_COUNT_SEC", -1.0)  # любая база считается большой
+    counted = []
+    summary = {"total": 1, "complete": 1, "names": ["Фото"]}
+    monkeypatch.setattr(webapp.status, "disk_folders_summary", lambda db_file: counted.append(1) or summary)
+    downloading = {"disk": {"running": True, "log_tail": [], "kind": "disk_download"}}
+    monkeypatch.setattr(webapp.tasks.tm, "status", lambda: downloading)
+    home.finished("stopped")
+    assert [home()["sources"]["disk"]["folders"] for _ in range(3)] == [{"total": 1, "complete": 1}] * 3
+    assert len(counted) == 1
+    downloading["disk"]["running"] = False  # закончили — цифры снова точные
+    home()
+    assert len(counted) == 2

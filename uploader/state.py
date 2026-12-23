@@ -18,20 +18,39 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from uploader import paths
-from uploader.utils import name_with_tag, path_key, sanitize_remote_name, sqlite_tx
-from utils import path_key as root_path_key, sqlite_ro_uri
+from uploader.utils import (
+    contains_text,
+    name_with_tag,
+    path_key,
+    sanitize_remote_name,
+    search_key,
+    sqlite_tx,
+    to_long_path,
+)
+from utils import path_key as root_path_key, replace_with_retry, sqlite_ro_uri
 
 log = logging.getLogger("unlim_uploader")
 
 MAX_ATTEMPTS = 5
+# Свежезагруженный файл Яндекс показывает в списке не сразу: такие строки со списком не сверяем
+RECONCILE_GRACE_SEC = 1800.0
+# Удалённое из Безлимита сами обратно не загружаем: человек мог убрать фото нарочно. Решает он — кнопкой
+GONE_ERROR = "Файла больше нет в Безлимите. Нажмите «Повторить ошибки», чтобы загрузить его снова"
+IN_CLOUD_NOTE = "уже есть в Безлимите"
+# Ключи upload_meta
+QUOTA_STOP_KEY = "quota_stop"  # загрузка остановлена, потому что занимала обычный Диск
+ACCOUNT_KEY = "account_uid"  # чьи это отметки «загружено»
+UNLIM_BYTES_KEY = "unlim_bytes"  # сколько занимал Безлимит, когда читали его список
+_IN_CLOUD_STATUSES = "('uploaded', 'skipped_remote', 'skipped_dup_local')"
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: dict[str, tuple[int, int]] = {}  # abs_path -> (st_dev, st_ino)
@@ -62,6 +81,8 @@ CREATE INDEX IF NOT EXISTS idx_upload_status ON upload_files(status);
 CREATE INDEX IF NOT EXISTS idx_upload_queue ON upload_files(status, attempts, COALESCE(shot_time, 0), id);
 CREATE INDEX IF NOT EXISTS idx_upload_md5_size ON upload_files(md5, size);
 CREATE INDEX IF NOT EXISTS idx_upload_remote_name ON upload_files(remote_name);
+CREATE INDEX IF NOT EXISTS idx_upload_folder_stats ON upload_files(path_key, status, media_kind, size);
+CREATE INDEX IF NOT EXISTS idx_upload_updated ON upload_files(updated_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS remote_unlim_index (
     file_id       TEXT PRIMARY KEY,
@@ -100,6 +121,17 @@ class UploadRow:
     attempts: int
 
 
+class KnownFile(NamedTuple):
+    """Что база уже знает о файле папки: по этому сканирование решает, изменился ли он."""
+
+    size: int
+    mtime_ns: int
+    status: str
+    media_kind: str | None
+    id: int
+    remote_name: str | None
+
+
 def connect_db(
     db_path: str | os.PathLike | None = None, timeout: float = 60.0
 ) -> sqlite3.Connection:
@@ -116,6 +148,50 @@ def connect_db(
         c.close()
         raise
     return c
+
+
+def last_cleanup_at() -> float:
+    """Когда «Чистка Безлимита» в последний раз убрала файлы в Корзину Яндекса; 0 — ещё не убирала."""
+    p = paths.UNLIM_DB_FILE
+    if not p.exists():
+        return 0.0
+    c: sqlite3.Connection | None = None
+    try:
+        c = sqlite3.connect(sqlite_ro_uri(p), uri=True, timeout=5.0)
+        return float(c.execute("SELECT MAX(trashed_at) FROM unlim_files").fetchone()[0] or 0.0)
+    except sqlite3.Error as e:  # база старой версии: столбца ещё нет, значит, и чистки не было
+        log.debug("last_cleanup_at: %s", e)
+        return 0.0
+    finally:
+        if c is not None:
+            c.close()
+
+
+def set_aside_damaged_db(db_path: str | os.PathLike | None = None) -> str:
+    """Переименовывает испорченную базу очереди (ничего не удаляя), чтобы начать новую. Возвращает имя копии."""
+    p = Path(os.fspath(db_path or paths.DB_FILE))
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    kept, n = p.with_name(f"{p.stem}.damaged-{stamp}{p.suffix}"), 1
+    while kept.exists():
+        n += 1
+        kept = p.with_name(f"{p.stem}.damaged-{stamp}-{n}{p.suffix}")
+    # Сначала сама база: не вышло (файл занят) — её журналы остаются на месте, при ней
+    for tail in ("", "-wal", "-shm"):
+        src = f"{p}{tail}"
+        if os.path.exists(src):
+            replace_with_retry(src, f"{kept}{tail}")
+    with _INIT_LOCK:
+        _INITIALIZED_DBS.pop(root_path_key(str(p)), None)
+    log.warning("База очереди загрузки повреждена, сохранил её как %s", kept.name)
+    return kept.name
+
+
+def _inside(root: str | None) -> tuple[str, list[str]]:
+    """Условие «файл из этой папки»: в базе лежат и строки папок, которые загружали раньше."""
+    if not root:
+        return "1=1", []
+    base = path_key(root).rstrip(os.sep)
+    return "path_key > ? AND path_key < ?", [base + os.sep, base + chr(ord(os.sep) + 1)]
 
 
 class UploadState:
@@ -175,6 +251,16 @@ class UploadState:
             if last_err is not None:
                 raise last_err
 
+    def check_health(self) -> None:
+        """Бросает sqlite3.DatabaseError, если файл базы испорчен: иначе это всплыло бы посреди загрузки."""
+        c = self._conn()
+        try:
+            verdict = c.execute("PRAGMA quick_check(1)").fetchone()
+        finally:
+            c.close()
+        if verdict is None or verdict[0] != "ok":
+            raise sqlite3.DatabaseError(f"database disk image is malformed: {verdict and verdict[0]}")
+
     # ── Метаданные ──────────────────────────────────────────────────────────
 
     def get_meta(self, key: str, default: Any = None) -> Any:
@@ -210,8 +296,12 @@ class UploadState:
         items: Iterable[tuple[str, str, int, str | None, float | None]],
         *,
         complete: bool = True,
+        read_at: float | None = None,
     ) -> int:
-        """Сохраняет снимок /photounlim в remote_unlim_index. При complete=False не перезатирает больший кеш."""
+        """Сохраняет снимок /photounlim в remote_unlim_index. При complete=False не перезатирает больший кеш.
+
+        read_at — когда начали читать список: убранное из Безлимита позже в нём ещё значится.
+        """
         rows = list(items)
         c = self._conn()
         try:
@@ -235,9 +325,117 @@ class UploadState:
                 if complete:
                     c.execute(
                         "INSERT OR REPLACE INTO upload_meta (key, value) VALUES ('remote_indexed_at', ?)",
-                        (json.dumps(time.time()),),
+                        (json.dumps(time.time() if read_at is None else read_at),),
                     )
             return len(rows)
+        finally:
+            c.close()
+
+    def forget_cloud_list(self) -> None:
+        """Сохранённому списку Безлимита больше не верить: следующий запуск прочитает его заново."""
+        c = self._conn()
+        try:
+            with sqlite_tx(c):
+                c.execute("DELETE FROM upload_meta WHERE key='remote_indexed_at'")
+        finally:
+            c.close()
+
+    def missing_in_cloud(self) -> set[int]:
+        """Строки, отмеченные загруженными, которых в прочитанном списке Безлимита нет.
+
+        Файл под тем же именем, но с другим содержимым — уже не наш: Безлимит отдаёт освободившееся
+        имя следующему фото. Загруженное только что в список попадает не сразу — его не трогаем.
+        """
+        c = self._conn()
+        try:
+            return {
+                int(r["id"])
+                for r in c.execute(
+                    f"SELECT u.id FROM upload_files u WHERE u.status IN {_IN_CLOUD_STATUSES} "
+                    "AND COALESCE(u.updated_at, 0) < ? AND (u.remote_id IS NOT NULL OR u.md5 IS NOT NULL) "
+                    "AND NOT EXISTS (SELECT 1 FROM remote_unlim_index r WHERE r.file_id = u.remote_id "
+                    "AND (r.md5 IS NULL OR u.md5 IS NULL OR r.md5 = u.md5)) "
+                    "AND NOT EXISTS (SELECT 1 FROM remote_unlim_index r WHERE r.md5 = u.md5 AND r.size = u.size)",
+                    (time.time() - RECONCILE_GRACE_SEC,),
+                )
+            }
+        finally:
+            c.close()
+
+    def mark_gone(self, row_ids: Iterable[int]) -> None:
+        """Этих файлов в Безлимите больше нет: показать ошибкой, а решение — загружать ли — оставить человеку."""
+        now = time.time()
+        c = self._conn()
+        try:
+            with sqlite_tx(c):
+                c.executemany(
+                    "UPDATE upload_files SET status='failed', error=?, updated_at=? "
+                    f"WHERE id=? AND status IN {_IN_CLOUD_STATUSES}",
+                    [(GONE_ERROR, now, i) for i in row_ids],
+                )
+        finally:
+            c.close()
+
+    def forgive_returned(self) -> int:
+        """Файл снова в Безлимите (его достали из Корзины): снять с него отметку «больше нет»."""
+        c = self._conn()
+        try:
+            with sqlite_tx(c):
+                return c.execute(
+                    "UPDATE upload_files SET status='skipped_remote', error=?, attempts=0, updated_at=?, "
+                    "remote_id=(SELECT MIN(r.file_id) FROM remote_unlim_index r "
+                    "WHERE r.md5 = upload_files.md5 AND r.size = upload_files.size) "
+                    "WHERE status='failed' AND error=? AND EXISTS (SELECT 1 FROM remote_unlim_index r "
+                    "WHERE r.md5 = upload_files.md5 AND r.size = upload_files.size)",
+                    (IN_CLOUD_NOTE, time.time(), GONE_ERROR),
+                ).rowcount
+        finally:
+            c.close()
+
+    def gone_count(self, root: str | None = None) -> int:
+        """Сколько файлов папки было в Безлимите, а теперь их там нет."""
+        cond, args = _inside(root)
+        c = self._conn()
+        try:
+            return int(
+                c.execute(
+                    f"SELECT COUNT(*) FROM upload_files WHERE status='failed' AND error=? AND {cond}",
+                    [GONE_ERROR, *args],
+                ).fetchone()[0]
+            )
+        finally:
+            c.close()
+
+    def switch_account(self, uid: str, *, reset_statuses: bool) -> None:
+        """Вход сменился: список Безлимита и (если аккаунт точно другой) отметки «загружено» к нему не относятся."""
+        c = self._conn()
+        try:
+            with sqlite_tx(c):
+                c.execute("DELETE FROM remote_unlim_index")
+                c.execute("DELETE FROM upload_meta WHERE key IN ('remote_indexed_at', ?)", (UNLIM_BYTES_KEY,))
+                c.execute(
+                    "INSERT OR REPLACE INTO upload_meta (key, value) VALUES (?, ?)",
+                    (ACCOUNT_KEY, json.dumps(uid)),
+                )
+                if reset_statuses:
+                    c.execute(
+                        "UPDATE upload_files SET status='pending', remote_id=NULL, attempts=0, error=NULL, updated_at=? "
+                        f"WHERE status IN {_IN_CLOUD_STATUSES} OR (status='failed' AND error=?)",
+                        (time.time(), GONE_ERROR),
+                    )
+        finally:
+            c.close()
+
+    def release_limit(self, filesize_limit: int) -> int:
+        """Тариф стал больше: файлы, которые теперь проходят по размеру, возвращаются в очередь."""
+        c = self._conn()
+        try:
+            with sqlite_tx(c):
+                return c.execute(
+                    "UPDATE upload_files SET status='pending', error=NULL, updated_at=? "
+                    "WHERE status='skipped_limit' AND size <= ?",
+                    (time.time(), int(filesize_limit)),
+                ).rowcount
         finally:
             c.close()
 
@@ -280,18 +478,25 @@ class UploadState:
 
     # ── Локальное сканирование и дедупликация ───────────────────────────────
 
-    def existing_scan_index(self) -> dict[str, tuple[int, int, str, str | None]]:
-        """Снимок (size, mtime_ns, status, media_kind) по path_key для пропуска неизменённых файлов."""
+    def existing_scan_index(self) -> dict[str, KnownFile]:
+        """Что база уже знает о файлах, по path_key: так сканирование пропускает неизменённые."""
         c = self._conn()
         try:
-            return {
-                r["path_key"]: (int(r["size"]), int(r["mtime_ns"]), str(r["status"]), r["media_kind"])
-                for r in c.execute(
-                    "SELECT path_key, size, mtime_ns, status, media_kind FROM upload_files"
-                )
-            }
+            return self._known_files(c)
         finally:
             c.close()
+
+    @staticmethod
+    def _known_files(c: sqlite3.Connection) -> dict[str, KnownFile]:
+        cur = c.cursor()
+        cur.row_factory = None  # на 250 тысячах файлов обычные кортежи вдвое быстрее sqlite3.Row
+        intern = sys.intern  # статусов и видов несколько, строк — сотни тысяч: одна копия на всех
+        return {
+            key: KnownFile(size, mtime_ns, intern(status), kind and intern(kind), row_id, remote_name)
+            for key, size, mtime_ns, status, kind, row_id, remote_name in cur.execute(
+                "SELECT path_key, size, mtime_ns, status, media_kind, id, remote_name FROM upload_files"
+            )
+        }
 
     def upsert_scanned_files(
         self,
@@ -299,37 +504,40 @@ class UploadState:
         source_dir: str,
         *,
         prune_missing: bool = True,
+        known: dict[str, KnownFile] | None = None,
+        present: Collection[str] = (),
     ) -> dict[str, int]:
         """Обновляет очередь по результатам сканирования папки.
 
         - Уже обработанные файлы с тем же (size, mtime_ns) не перехешируются и не перезагружаются.
         - Изменившиеся локально файлы (другой size или mtime_ns) возвращаются в pending.
-        - При prune_missing=True (полный скан без нечитаемых подпапок) устаревшие pending-строки
-          от старой папки или удалённых файлов убираются из очереди.
+        - Ждущие загрузки файлы прошлой папки из очереди убираются: загружаем только выбранную.
+        - При prune_missing=True (прочитаны все подпапки) убираются и строки файлов, которых в папке
+          больше нет. Отметки о загруженном остаются: фото часто удаляют с компьютера после загрузки.
+
+        known — что вернул existing_scan_index() перед этим сканированием (чтобы не читать базу дважды);
+        present — ключи файлов, которые в папке есть, но обновлять их строки не нужно.
         """
         now = time.time()
         added = updated = unchanged = unsupported = pruned = 0
-        seen_keys: set[str] = set()
+        seen_keys: set[str] = set(present)
         c = self._conn()
         try:
             with sqlite_tx(c):
-                existing = {
-                    r["path_key"]: dict(r)
-                    for r in c.execute(
-                        "SELECT id, path_key, size, mtime_ns, status, md5, sha256, remote_name "
-                        "FROM upload_files"
-                    )
-                }
-                used_remote_names = {
-                    (r["remote_name"] or "").casefold()
-                    for r in existing.values()
-                    if r["remote_name"]
-                }
+                existing = self._known_files(c) if known is None else known
+                used_remote_names = (
+                    {r.remote_name.casefold() for r in existing.values() if r.remote_name}
+                    if records
+                    else set()
+                )
 
                 update_rows: list[tuple] = []
                 insert_rows: list[tuple] = []
                 for rec in records:
-                    pk = path_key(rec["local_path"])
+                    pk = rec.get("path_key") or path_key(rec["local_path"])
+                    if pk in seen_keys:
+                        # Два разных имени дали один ключ (ß и ss, папка с учётом регистра) — это два файла
+                        pk = f"{pk}|{rec['name']}"
                     seen_keys.add(pk)
                     prev = existing.get(pk)
                     accepted = bool(rec["accepted"])
@@ -345,16 +553,19 @@ class UploadState:
                         desired_status = "skipped_unsupported"
 
                     if prev is not None:
-                        same_file = prev["size"] == size and prev["mtime_ns"] == mtime_ns
+                        same_file = prev.size == size and prev.mtime_ns == mtime_ns
                         if same_file:
-                            prev_st = prev["status"]
+                            prev_st = prev.status
                             # Не сбрасываем skipped_limit (файл > filesize_limit) обратно в pending на каждом скане
                             if accepted and prev_st == "skipped_limit":
                                 unchanged += 1
                                 continue
                             if accepted and prev_st == "skipped_unsupported":
                                 pass
-                            elif not accepted and not io_error and prev_st != "skipped_unsupported":
+                            elif not accepted and not io_error and (
+                                prev_st != "skipped_unsupported"
+                                or prev.media_kind != rec.get("media_kind")
+                            ):
                                 pass
                             elif io_error and prev_st != "failed":
                                 pass
@@ -362,7 +573,7 @@ class UploadState:
                                 unchanged += 1
                                 continue
 
-                        rname = prev["remote_name"] or (
+                        rname = prev.remote_name or (
                             self._pick_unique_name(rec["name"], pk, used_remote_names)
                             if accepted
                             else None
@@ -380,7 +591,7 @@ class UploadState:
                             desired_status,
                             rec.get("reason"),
                             now,
-                            prev["id"],
+                            prev.id,
                         ))
                         if accepted:
                             updated += 1
@@ -430,17 +641,17 @@ class UploadState:
                         insert_rows,
                     )
 
-                if prune_missing:
-                    stale_ids = [
-                        (row["id"],)
-                        for pk, row in existing.items()
-                        if row["status"] == "pending" and pk not in seen_keys
-                    ]
-                    if stale_ids:
-                        c.executemany(
-                            "DELETE FROM upload_files WHERE id=? AND status='pending'", stale_ids
-                        )
-                        pruned = len(stale_ids)
+                inside = path_key(source_dir).rstrip(os.sep) + os.sep
+                stale_ids = [
+                    (row.id,)
+                    for pk, row in existing.items()
+                    if row.status not in ("uploaded", "skipped_remote")
+                    and pk not in seen_keys
+                    and (prune_missing if pk.startswith(inside) else row.status == "pending")
+                ]
+                if stale_ids:
+                    c.executemany("DELETE FROM upload_files WHERE id=?", stale_ids)
+                    pruned = len(stale_ids)
 
                 c.execute(
                     "INSERT OR REPLACE INTO upload_meta (key, value) VALUES ('source_dir', ?)",
@@ -502,9 +713,9 @@ class UploadState:
                 if not rows:
                     return 0
                 c.executemany(
-                    "UPDATE upload_files SET status='skipped_remote', remote_id=?, "
-                    "error='уже есть в Безлимите', updated_at=? WHERE id=? AND status='pending'",
-                    [(r["file_id"], now, r["id"]) for r in rows],
+                    "UPDATE upload_files SET status='skipped_remote', remote_id=?, error=?, updated_at=? "
+                    "WHERE id=? AND status='pending'",
+                    [(r["file_id"], IN_CLOUD_NOTE, now, r["id"]) for r in rows],
                 )
                 return len(rows)
         finally:
@@ -523,25 +734,50 @@ class UploadState:
           ('ok', None)                       — можно загружать
           ('skipped_dup_local', other_rel)   — такой же файл из этой папки уже загружен / найден в облаке
           ('skipped_remote', remote_file_id) — такой же файл уже в /photounlim
+          ('gone', None)                     — такой же файл был в Безлимите, но его оттуда удалили
         """
         md5_low = md5.lower()
         sha_low = sha256.lower()
         now = time.time()
+        same = (row_id, md5_low, int(size))
+        find_done = (
+            "SELECT id, local_path, rel_path, remote_id, status, error, uploaded_at FROM upload_files "
+            "WHERE id != ? AND md5 = ? AND size = ? "
+            "AND status IN ('uploaded', 'skipped_remote') ORDER BY id ASC LIMIT 1"
+        )
         c = self._conn()
         try:
+            twin = c.execute(find_done, same).fetchone()
+            # Диск спрашиваем до транзакции: он может спать, а база в это время нужна другим потокам
+            moved_from = (
+                twin["id"]
+                if twin is not None and not os.path.lexists(to_long_path(twin["local_path"]))
+                else None
+            )
             with sqlite_tx(c):
                 c.execute(
                     "UPDATE upload_files SET md5=?, sha256=?, size=?, updated_at=? WHERE id=?",
                     (md5_low, sha_low, int(size), now, row_id),
                 )
                 # 1. Уже успешно обработанный локальный дубль
-                done_dup = c.execute(
-                    "SELECT rel_path, remote_id FROM upload_files "
-                    "WHERE id != ? AND md5 = ? AND size = ? "
-                    "AND status IN ('uploaded', 'skipped_remote') "
-                    "ORDER BY id ASC LIMIT 1",
-                    (row_id, md5_low, int(size)),
-                ).fetchone()
+                done_dup = c.execute(find_done, same).fetchone()
+                if done_dup is not None and done_dup["id"] == moved_from:
+                    # Не второй экземпляр, а тот же файл: его перенесли или переименовали вместе с папкой.
+                    # Отметка о загрузке переходит на новое место, иначе он считался бы дважды
+                    c.execute("DELETE FROM upload_files WHERE id=?", (moved_from,))
+                    c.execute(
+                        "UPDATE upload_files SET status=?, remote_id=?, error=?, uploaded_at=?, updated_at=? "
+                        "WHERE id=?",
+                        (
+                            done_dup["status"],
+                            done_dup["remote_id"],
+                            done_dup["error"],
+                            done_dup["uploaded_at"],
+                            now,
+                            row_id,
+                        ),
+                    )
+                    return "skipped_remote", done_dup["remote_id"]
                 if done_dup is not None:
                     c.execute(
                         "UPDATE upload_files SET status='skipped_dup_local', remote_id=?, "
@@ -562,11 +798,24 @@ class UploadState:
                 ).fetchone()
                 if rem is not None:
                     c.execute(
-                        "UPDATE upload_files SET status='skipped_remote', remote_id=?, "
-                        "error='уже есть в Безлимите', updated_at=? WHERE id=?",
-                        (rem["file_id"], now, row_id),
+                        "UPDATE upload_files SET status='skipped_remote', remote_id=?, error=?, updated_at=? "
+                        "WHERE id=?",
+                        (rem["file_id"], IN_CLOUD_NOTE, now, row_id),
                     )
                     return "skipped_remote", rem["file_id"]
+
+                # 3. Это же фото было в Безлимите и удалено оттуда: копия или новое имя — не повод вернуть его молча
+                gone = c.execute(
+                    "SELECT 1 FROM upload_files WHERE id != ? AND md5 = ? AND size = ? "
+                    "AND status = 'failed' AND error = ? LIMIT 1",
+                    (*same, GONE_ERROR),
+                ).fetchone()
+                if gone is not None:
+                    c.execute(
+                        "UPDATE upload_files SET status='failed', error=?, updated_at=? WHERE id=?",
+                        (GONE_ERROR, now, row_id),
+                    )
+                    return "gone", None
                 return "ok", None
         finally:
             c.close()
@@ -584,14 +833,16 @@ class UploadState:
         finally:
             c.close()
 
-    def retry_failed(self) -> int:
+    def retry_failed(self, root: str | None = None) -> int:
+        """Ошибки папки root — снова в очередь. Чужие не трогаем: на экране человек видел только эти."""
+        cond, args = _inside(root)
         c = self._conn()
         try:
             with sqlite_tx(c):
                 return c.execute(
                     "UPDATE upload_files SET status='pending', attempts=0, error=NULL, updated_at=? "
-                    "WHERE status='failed'",
-                    (time.time(),),
+                    f"WHERE status='failed' AND {cond}",
+                    (time.time(), *args),
                 ).rowcount
         finally:
             c.close()
@@ -602,7 +853,8 @@ class UploadState:
             with sqlite_tx(c):
                 c.execute("DELETE FROM upload_files")
                 c.execute("DELETE FROM remote_unlim_index")
-                c.execute("DELETE FROM upload_meta")
+                # Сброс очереди не освобождает место на обычном Диске: об остановке защиты помним дальше
+                c.execute("DELETE FROM upload_meta WHERE key != ?", (QUOTA_STOP_KEY,))
         finally:
             c.close()
 
@@ -610,23 +862,17 @@ class UploadState:
         c = self._conn()
         try:
             with sqlite_tx(c):
-                excl = sorted(int(x) for x in exclude_ids) if exclude_ids else []
-                if excl:
-                    marks = ",".join("?" * len(excl))
-                    sql = (
-                        "SELECT id, local_path, rel_path, name, media_kind, mime, size, mtime_ns, "
-                        "md5, sha256, shot_time, remote_name, remote_id, status, error, attempts "
-                        f"FROM upload_files WHERE status = 'pending' AND id NOT IN ({marks}) "
-                        "ORDER BY attempts ASC, COALESCE(shot_time, 0) ASC, id ASC LIMIT 1"
-                    )
-                    row = c.execute(sql, excl).fetchone()
-                else:
-                    row = c.execute(
-                        "SELECT id, local_path, rel_path, name, media_kind, mime, size, mtime_ns, "
-                        "md5, sha256, shot_time, remote_name, remote_id, status, error, attempts "
-                        "FROM upload_files WHERE status = 'pending' "
-                        "ORDER BY attempts ASC, COALESCE(shot_time, 0) ASC, id ASC LIMIT 1"
-                    ).fetchone()
+                # Отложенных файлов бывают тысячи: перебираем по порядку очереди, а не списком в запросе —
+                # у SQLite есть предел на число значений в нём
+                skip = exclude_ids or ()
+                queue = c.execute(
+                    "SELECT id, local_path, rel_path, name, media_kind, mime, size, mtime_ns, "
+                    "md5, sha256, shot_time, remote_name, remote_id, status, error, attempts "
+                    "FROM upload_files WHERE status = 'pending' "
+                    "ORDER BY attempts ASC, COALESCE(shot_time, 0) ASC, id ASC"
+                )
+                row = next((r for r in queue if r["id"] not in skip), None)
+                queue.close()
                 if row is None:
                     return None
                 c.execute(
@@ -688,7 +934,7 @@ class UploadState:
         self,
         row_id: int,
         remote_id: str | None,
-        note: str = "уже есть в Безлимите",
+        note: str = IN_CLOUD_NOTE,
         *,
         index_name: str | None = None,
         index_size: int | None = None,
@@ -805,27 +1051,37 @@ class UploadState:
             "skipped_limit_bytes": 0,
             "skipped_unsupported": 0,
             "skipped_unsupported_bytes": 0,
+            "refused_media": 0,
+            "refused_media_bytes": 0,
+            "other_files": 0,
             "failed": 0,
             "failed_bytes": 0,
             "remote_index_count": 0,
         }
 
     @staticmethod
-    def _stats_from_conn(c: sqlite3.Connection) -> dict[str, Any]:
+    def _stats_from_conn(c: sqlite3.Connection, root: str | None = None) -> dict[str, Any]:
+        """Счётчики очереди; root — только файлы этой папки (в базе лежат и строки прошлых папок)."""
+        cond, args = _inside(root)
         by_status: dict[str, tuple[int, int]] = {}
-        for r in c.execute(
-            "SELECT status, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes "
-            "FROM upload_files GROUP BY status"
-        ):
-            by_status[r["status"]] = (int(r["cnt"]), int(r["total_bytes"]))
-
         by_kind: dict[str, tuple[int, int]] = {}
+        refused_n = refused_b = 0
+        # Один проход по покрывающему индексу idx_upload_folder_stats: интерфейс зовёт это каждые 1,5 секунды
         for r in c.execute(
-            "SELECT media_kind, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes "
-            "FROM upload_files WHERE media_kind IS NOT NULL AND status != 'skipped_unsupported' "
-            "GROUP BY media_kind"
+            "SELECT status, media_kind, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes "
+            f"FROM upload_files WHERE {cond} GROUP BY status, media_kind",
+            args,
         ):
-            by_kind[r["media_kind"]] = (int(r["cnt"]), int(r["total_bytes"]))
+            count, size = int(r["cnt"]), int(r["total_bytes"])
+            prev_n, prev_b = by_status.get(r["status"], (0, 0))
+            by_status[r["status"]] = (prev_n + count, prev_b + size)
+            if r["media_kind"] is None:
+                continue
+            if r["status"] == "skipped_unsupported":  # RAW, пустые и повреждённые: снимки, а не документы
+                refused_n, refused_b = refused_n + count, refused_b + size
+            else:
+                prev_n, prev_b = by_kind.get(r["media_kind"], (0, 0))
+                by_kind[r["media_kind"]] = (prev_n + count, prev_b + size)
 
         remote_cnt = int(c.execute("SELECT COUNT(*) FROM remote_unlim_index").fetchone()[0])
 
@@ -865,6 +1121,9 @@ class UploadState:
             "skipped_limit_bytes": lim_b,
             "skipped_unsupported": uns_n + lim_n,
             "skipped_unsupported_bytes": uns_b + lim_b,
+            "refused_media": refused_n,
+            "refused_media_bytes": refused_b,
+            "other_files": uns_n - refused_n,
             "failed": fail_n,
             "failed_bytes": fail_b,
             "remote_index_count": remote_cnt,
@@ -884,7 +1143,6 @@ class UploadState:
             c.row_factory = sqlite3.Row
             c.execute("PRAGMA cache_size=-16384")
             c.execute("PRAGMA temp_store=MEMORY")
-            stats = cls._stats_from_conn(c)
             meta: dict[str, Any] = {}
             for row in c.execute(
                 "SELECT key, value FROM upload_meta "
@@ -899,7 +1157,7 @@ class UploadState:
                     except ValueError:
                         meta[row["key"]] = raw_val
             return (
-                stats,
+                cls._stats_from_conn(c, meta.get("source_dir")),
                 meta.get("source_dir"),
                 meta.get("last_scan_at"),
                 meta.get("remote_indexed_at"),
@@ -910,17 +1168,22 @@ class UploadState:
             if c is not None:
                 c.close()
 
-    def stats(self) -> dict[str, Any]:
+    def stats(self, root: str | None = None) -> dict[str, Any]:
         c = self._conn()
         try:
-            return self._stats_from_conn(c)
+            return self._stats_from_conn(c, root)
         finally:
             c.close()
 
     @staticmethod
-    def _build_filter(status: str | None, search: str | None) -> tuple[str, list[Any]]:
+    def _build_filter(
+        status: str | None, search: str | None, root: str | None = None
+    ) -> tuple[str, list[Any]]:
         where: list[str] = []
         args: list[Any] = []
+        if root:
+            cond, args = _inside(root)
+            where.append(cond)
         if status and status != "all":
             if status == "skipped":
                 where.append(
@@ -930,9 +1193,8 @@ class UploadState:
                 where.append("status = ?")
                 args.append(status)
         if search:
-            where.append("(rel_path LIKE ? OR name LIKE ? OR COALESCE(error, '') LIKE ?)")
-            pat = f"%{search}%"
-            args.extend([pat, pat, pat])
+            where.append("(contains_text(rel_path, ?) OR contains_text(error, ?))")
+            args.extend([search_key(search)] * 2)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         return clause, args
 
@@ -943,10 +1205,12 @@ class UploadState:
         search: str | None = None,
         offset: int = 0,
         limit: int = 100,
+        root: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        clause, args = self._build_filter(status, search)
+        clause, args = self._build_filter(status, search, root)
         c = self._conn()
         try:
+            c.create_function("contains_text", 2, contains_text, deterministic=True)
             total = int(c.execute(f"SELECT COUNT(*) FROM upload_files{clause}", args).fetchone()[0])
             rows = c.execute(
                 f"SELECT id, rel_path, name, media_kind, size, shot_time, remote_name, remote_id, "
@@ -963,9 +1227,10 @@ class UploadState:
         *,
         status: str | None = None,
         batch_size: int = 1000,
+        root: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Потоковая выборка строк порциями без загрузки всей таблицы в память."""
-        clause, args = self._build_filter(status, None)
+        clause, args = self._build_filter(status, None, root)
         last_id = 0
         while True:
             c = self._conn()

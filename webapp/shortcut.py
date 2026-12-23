@@ -14,6 +14,7 @@ import shlex
 import stat
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -36,6 +37,7 @@ _FOLDERID_DESKTOP_STR = "B4BFCC3A-DB2C-424C-B029-7FE99A87C641"
 _CLSCTX_INPROC_SERVER = 0x1
 _COINIT_APARTMENTTHREADED = 0x2
 _RPC_E_CHANGED_MODE = -2147417850  # 0x80010106 в знаковом int32
+_SW_SHOWMINNOACTIVE = 7  # свёрнутое окно, которое не перехватывает ввод
 
 
 class _GUID(ctypes.Structure):
@@ -68,8 +70,8 @@ def _win_check_hr(hr: int, op: str) -> None:
         raise OSError(f"{op}: HRESULT 0x{hr & 0xFFFFFFFF:08X}")
 
 
-def _windows_desktop_dir() -> Path | None:
-    """Путь к рабочему столу Windows через SHGetKnownFolderPath (работает и с OneDrive)."""
+def windows_known_folder(folder_id: str) -> Path | None:
+    """Системная папка Windows по её FOLDERID (рабочий стол, автозагрузка); None — Windows её не назвала."""
     try:
         shell32 = ctypes.windll.shell32
         ole32 = ctypes.windll.ole32
@@ -80,7 +82,7 @@ def _windows_desktop_dir() -> Path | None:
         ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
         ole32.CoTaskMemFree.restype = None
 
-        fid = _guid(_FOLDERID_DESKTOP_STR)
+        fid = _guid(folder_id)
         pwsz = ctypes.c_void_p()
         hr = shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(pwsz))
         try:
@@ -91,20 +93,22 @@ def _windows_desktop_dir() -> Path | None:
         finally:
             if pwsz.value:
                 ole32.CoTaskMemFree(pwsz)
-    except Exception as e:  # noqa: BLE001 — запасной путь ниже
-        log.debug("SHGetKnownFolderPath fallback: %s", e)
+    except Exception as e:  # noqa: BLE001 — не вышло: решает тот, кто спрашивал
+        log.debug("SHGetKnownFolderPath: %s", e)
+    return None
+
+
+def _windows_desktop_dir() -> Path | None:
+    """Рабочий стол Windows: система знает, где он, даже если его увёз к себе OneDrive."""
+    if known := windows_known_folder(_FOLDERID_DESKTOP_STR):
+        return known
     fallback = Path.home() / "Desktop"
     return fallback if fallback.is_dir() else None
 
 
-def _create_windows_lnk(
-    lnk_path: Path,
-    target: Path,
-    working_dir: Path,
-    description: str,
-    icon_path: Path | None = None,
-) -> None:
-    """Создаёт или обновляет .lnk через нативный Win32 COM IShellLinkW + IPersistFile."""
+@contextmanager
+def _shell_link():
+    """Один ярлык .lnk в памяти: (IShellLinkW, IPersistFile). COM освобождается сам."""
     ole32 = ctypes.windll.ole32
     ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     ole32.CoInitializeEx.restype = ctypes.c_long
@@ -134,6 +138,57 @@ def _create_windows_lnk(
             ),
             "CoCreateInstance(ShellLink)",
         )
+        # IUnknown::QueryInterface([0]) -> IPersistFile
+        _win_check_hr(
+            _vtable_fn(shell_link, 0, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
+                shell_link, ctypes.byref(iid_persist), ctypes.byref(persist_file),
+            ),
+            "QueryInterface(IPersistFile)",
+        )
+        yield shell_link, persist_file
+    finally:
+        _com_release(persist_file)
+        _com_release(shell_link)
+        if need_uninit:
+            ole32.CoUninitialize()
+
+
+def windows_lnk_target(lnk_path: Path) -> Path | None:
+    """Файл, который открывает ярлык Windows (.lnk); None — ярлык не прочитался или ведёт не к файлу."""
+    buf = ctypes.create_unicode_buffer(1024)
+    try:
+        with _shell_link() as (shell_link, persist_file):
+            # IPersistFile::Load([5]), IShellLinkW::GetPath([3])
+            _win_check_hr(
+                _vtable_fn(persist_file, 5, ctypes.c_long, ctypes.c_wchar_p, ctypes.c_uint32)(
+                    persist_file, str(lnk_path), 0,
+                ),
+                "IPersistFile.Load",
+            )
+            _win_check_hr(
+                _vtable_fn(
+                    shell_link, 3, ctypes.c_long, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+                )(shell_link, buf, len(buf), None, 0),
+                "GetPath",
+            )
+    except (OSError, AttributeError) as e:  # AttributeError — не Windows
+        log.debug("ярлык %s не прочитался: %s", lnk_path, e)
+        return None
+    return Path(buf.value) if buf.value else None
+
+
+def create_windows_lnk(
+    lnk_path: Path,
+    target: Path,
+    working_dir: Path,
+    description: str,
+    icon_path: Path | None = None,
+    *,
+    arguments: str = "",
+    minimized: bool = False,
+) -> None:
+    """Создаёт или обновляет .lnk через нативный Win32 COM IShellLinkW + IPersistFile."""
+    with _shell_link() as (shell_link, persist_file):
         # IShellLinkW: [20] SetPath, [9] SetWorkingDirectory, [7] SetDescription, [17] SetIconLocation
         _win_check_hr(_vtable_fn(shell_link, 20, ctypes.c_long, ctypes.c_wchar_p)(shell_link, str(target)), "SetPath")
         _win_check_hr(
@@ -151,13 +206,14 @@ def _create_windows_lnk(
                 ),
                 "SetIconLocation",
             )
-        # IUnknown::QueryInterface([0]) -> IPersistFile
-        _win_check_hr(
-            _vtable_fn(shell_link, 0, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
-                shell_link, ctypes.byref(iid_persist), ctypes.byref(persist_file),
-            ),
-            "QueryInterface(IPersistFile)",
-        )
+        if arguments:  # [11] SetArguments
+            _win_check_hr(
+                _vtable_fn(shell_link, 11, ctypes.c_long, ctypes.c_wchar_p)(shell_link, arguments), "SetArguments",
+            )
+        if minimized:  # [15] SetShowCmd
+            _win_check_hr(
+                _vtable_fn(shell_link, 15, ctypes.c_long, ctypes.c_int)(shell_link, _SW_SHOWMINNOACTIVE), "SetShowCmd",
+            )
         # IPersistFile::Save([6])
         _win_check_hr(
             _vtable_fn(persist_file, 6, ctypes.c_long, ctypes.c_wchar_p, ctypes.c_int)(
@@ -165,11 +221,6 @@ def _create_windows_lnk(
             ),
             "IPersistFile.Save",
         )
-    finally:
-        _com_release(persist_file)
-        _com_release(shell_link)
-        if need_uninit:
-            ole32.CoUninitialize()
 
 
 # ── Linux / macOS ──
@@ -242,19 +293,22 @@ def _create_macos_shortcut(shortcut_path: Path, project_dir: Path) -> None:
 def _desktop_exec_quote(arg: str) -> str:
     """Экранирование аргумента для Exec= в файле .desktop (FreeDesktop Desktop Entry Spec)."""
     escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-    return f'"{escaped}"'
+    return f'"{escaped.replace("%", "%%")}"'
 
 
-def _create_linux_desktop(shortcut_path: Path, project_dir: Path, icon_path: Path | None = None) -> None:
+def create_linux_desktop(
+    shortcut_path: Path, project_dir: Path, icon_path: Path | None = None, args: str = "--keep-open",
+) -> None:
     launcher = project_dir / "webui.sh"
     lines = [
         "[Desktop Entry]",
         "Type=Application",
         "Version=1.0",
-        f"Name={SHORTCUT_TITLE}",
+        f"Name={shortcut_path.stem}",
         f"Comment={SHORTCUT_DESC}",
         f"Path={project_dir}",
-        f"Exec=/bin/bash {_desktop_exec_quote(str(launcher))}",
+        # --keep-open: при ошибке окно не закрывается, пока человек её не прочитает
+        f"Exec=/bin/bash {_desktop_exec_quote(str(launcher))} {args}",
         "Terminal=true",
         "Categories=Utility;Archiving;",
     ]
@@ -262,6 +316,54 @@ def _create_linux_desktop(shortcut_path: Path, project_dir: Path, icon_path: Pat
         lines.append(f"Icon={icon_path}")
     shortcut_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     _chmod_exec(shortcut_path)
+
+
+# ── Два аккаунта — две папки с программой: у каждой копии свой ярлык ──
+
+
+def shortcut_folder(shortcut: Path) -> Path | None:
+    """Папка программы, которую запускает ярлык, или None, если его не прочитать."""
+    if shortcut.suffix == ".lnk":
+        target = windows_lnk_target(shortcut)
+        return target.parent if target else None
+    try:
+        for line in shortcut.read_text(encoding="utf-8").splitlines():
+            if shortcut.suffix == ".command" and line.startswith("cd "):
+                return Path(shlex.split(line)[1])
+            if shortcut.suffix == ".desktop" and line.startswith("Path="):
+                return Path(line[len("Path="):])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def same_folder(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(a) == os.path.normcase(b)
+
+
+def own_shortcut(desk: Path, suffix: str, proj: Path) -> Path:
+    """Свой прежний ярлык обновляем, а ярлык другой копии программы не трогаем: этой копии — ярлык
+    с именем её папки."""
+    folder = "".join(c for c in proj.name or proj.drive if c.isprintable() and c not in "\\/:")[:60].strip()
+    names = [SHORTCUT_TITLE, f"{SHORTCUT_TITLE} ({folder})",
+             *(f"{SHORTCUT_TITLE} ({folder} {n})" for n in range(2, 20))]
+    shortcuts = [desk / f"{name}{suffix}" for name in names]
+    folders = {s: shortcut_folder(s) for s in shortcuts if s.exists()}
+    for s, where in folders.items():
+        if where is not None and same_folder(where, proj):
+            return s
+    launcher = "webui.bat" if suffix == ".lnk" else "webui.sh"
+    for s in shortcuts:
+        where = folders.get(s)
+        if where is None:
+            return s
+        # Программу перенесли, и ярлык ведёт в никуда — заменяем. Нет самого диска — он просто не подключён
+        if os.path.exists(where.anchor) and not (where / launcher).is_file():
+            return s
+    return shortcuts[-1]
 
 
 # ── Публичный API ──
@@ -285,11 +387,11 @@ def create_desktop_shortcut(
         launcher = proj / "webui.bat"
         if not launcher.is_file():
             return {"ok": False, "msg": f"Не найден файл запуска {launcher.name} в папке программы"}
-        shortcut_path = desk / f"{SHORTCUT_TITLE}.lnk"
+        shortcut_path = own_shortcut(desk, ".lnk", proj)
         existed = shortcut_path.exists()
         icon = static_dir / "app.ico"
         try:
-            _create_windows_lnk(shortcut_path, launcher, proj, SHORTCUT_DESC, icon if icon.is_file() else None)
+            create_windows_lnk(shortcut_path, launcher, proj, SHORTCUT_DESC, icon)
         except OSError as e:
             log.warning("ярлык на рабочем столе: %s", e)
             return {"ok": False, "msg": f"Не получилось создать ярлык на рабочем столе: {e}"}
@@ -297,7 +399,7 @@ def create_desktop_shortcut(
         launcher = proj / "webui.sh"
         if not launcher.is_file():
             return {"ok": False, "msg": f"Не найден файл запуска {launcher.name} в папке программы"}
-        shortcut_path = desk / f"{SHORTCUT_TITLE}.command"
+        shortcut_path = own_shortcut(desk, ".command", proj)
         existed = shortcut_path.exists()
         try:
             _create_macos_shortcut(shortcut_path, proj)
@@ -308,20 +410,20 @@ def create_desktop_shortcut(
         launcher = proj / "webui.sh"
         if not launcher.is_file():
             return {"ok": False, "msg": f"Не найден файл запуска {launcher.name} в папке программы"}
-        shortcut_path = desk / f"{SHORTCUT_TITLE}.desktop"
+        shortcut_path = own_shortcut(desk, ".desktop", proj)
         existed = shortcut_path.exists()
         icon = static_dir / "app.svg"
         try:
-            _create_linux_desktop(shortcut_path, proj, icon if icon.is_file() else None)
+            create_linux_desktop(shortcut_path, proj, icon)
         except OSError as e:
             log.warning("ярлык на рабочем столе: %s", e)
             return {"ok": False, "msg": f"Не получилось создать ярлык на рабочем столе: {e}"}
 
     log.info("ярлык на рабочем столе %s: %s", "обновлён" if existed else "создан", shortcut_path)
     msg = (
-        f"Ярлык «{SHORTCUT_TITLE}» на рабочем столе обновлён"
+        f"Ярлык «{shortcut_path.stem}» на рабочем столе обновлён"
         if existed
-        else f"Ярлык «{SHORTCUT_TITLE}» создан на рабочем столе"
+        else f"Ярлык «{shortcut_path.stem}» создан на рабочем столе"
     )
     return {"ok": True, "path": str(shortcut_path), "name": shortcut_path.name, "updated": existed, "msg": msg}
 

@@ -2,6 +2,31 @@
 # Yandex.Disk Backup — Linux/macOS launcher. uv manages Python and dependencies.
 
 set -e
+
+# Ярлык на рабочем столе Linux запускает этот файл с --keep-open: такое окно закрывается сразу
+# после программы, и прочитать ошибку человек не успел бы. Автозагрузка — ещё и с --no-browser:
+# вместе с компьютером программа открывается тихо, без страницы в браузере
+KEEP_OPEN=""
+for arg in "$@"; do
+    case "$arg" in
+        --keep-open) KEEP_OPEN=1 ;;
+        --no-browser) export YADISK_NO_BROWSER=1 ;;
+    esac
+done
+# shellcheck disable=SC2317,SC2329  # вызывает trap ниже
+on_exit() {
+    local code=$?
+    if [ -n "${installer:-}" ]; then rm -f "$installer"; fi
+    # 130 — человек сам остановил программу (Ctrl+C)
+    if [ -n "$KEEP_OPEN" ] && [ "$code" -ne 0 ] && [ "$code" -ne 130 ]; then
+        echo
+        echo "[!] Программа остановилась с ошибкой (код $code) — что случилось, написано выше."
+        echo "    Чтобы закрыть это окно, нажмите Enter."
+        read -r _ || true
+    fi
+}
+trap on_exit EXIT
+
 cd "$(dirname "$0")"
 
 export PYTHONIOENCODING=utf-8
@@ -36,7 +61,6 @@ if ! command -v uv >/dev/null 2>&1; then
     echo
     url="https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-installer.sh"
     installer="$(mktemp "${TMPDIR:-/tmp}/uv-installer.XXXXXX")"
-    trap 'rm -f "${installer:-}"' EXIT
     if command -v curl >/dev/null 2>&1; then
         curl -LsSf "$url" -o "$installer" || { echo "[!] Could not download the uv installer."; exit 1; }
     elif command -v wget >/dev/null 2>&1; then
@@ -54,7 +78,6 @@ if ! command -v uv >/dev/null 2>&1; then
     fi
     INSTALLER_NO_MODIFY_PATH=1 sh "$installer" || { echo "[!] The uv installer failed."; exit 1; }
     rm -f "$installer"
-    trap - EXIT
     if ! command -v uv >/dev/null 2>&1; then
         echo "[!] Could not install uv automatically. Install it manually:"
         echo "    https://docs.astral.sh/uv/getting-started/installation/"
@@ -66,6 +89,21 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 export YADISK_RESTART_CODE=75
+
+# uv чинит не всякую повреждённую .venv. Если её Python не запускается, собираем .venv заново —
+# один раз за запуск, поэтому по кругу программа не ходит. Ваших данных в .venv нет
+venv_rebuilt=0
+rebuild_broken_venv() {
+    if [ "$venv_rebuilt" -eq 1 ] || [ ! -e .venv ]; then return 1; fi
+    if .venv/bin/python -I -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' >/dev/null 2>&1; then
+        return 1
+    fi
+    venv_rebuilt=1
+    echo
+    echo "[!] Папка .venv повреждена — собираю её заново. Ваши файлы и настройки не трогаю..."
+    echo
+    rm -rf .venv
+}
 
 echo "[*] Starting via uv (first run downloads Python and dependencies, 1-2 min)..."
 echo
@@ -80,17 +118,22 @@ while :; do
     fi
 
     RUN_PY="$PY_VER"
-    if ! uv sync --locked --no-dev --extra people --python "$PY_VER"; then
+    if ! uv sync --frozen --no-dev --extra people --python "$PY_VER"; then
         echo
         echo "[!] Пробую совместимый набор сортировки по людям (для macOS 11-13 / старых систем)..."
         echo
-        if uv sync --locked --no-dev --extra people-legacy --python 3.12; then
+        if uv sync --frozen --no-dev --extra people-legacy --python 3.12; then
             RUN_PY="3.12"
         else
             echo
             echo "[!] Модуль сортировки по людям недоступен на этой системе — запускаю бэкап без него..."
             echo
-            uv sync --locked --no-dev --python "$PY_VER"
+            code=0
+            uv sync --frozen --no-dev --python "$PY_VER" || code=$?
+            if [ "$code" -ne 0 ]; then
+                if rebuild_broken_venv; then continue; fi
+                exit "$code"
+            fi
         fi
     fi
 
@@ -102,5 +145,6 @@ while :; do
         echo
         continue
     fi
+    if [ "$code" -ne 0 ] && rebuild_broken_venv; then continue; fi
     exit "$code"
 done

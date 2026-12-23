@@ -270,7 +270,7 @@ def test_api_check_token_uses_probe_without_polluting_global_cache(client, monke
     webapp.access.invalidate_token_cache()
     with webapp.access._token_cache_lock:
         webapp.access._token_check_cache["token"] = "y0_saved"
-        webapp.access._token_check_cache["ts"] = 9999999999.0
+        webapp.access._token_check_cache["at"] = 9999999999.0
         webapp.access._token_check_cache["data"] = {"ok": True, "login": "owner"}
 
     monkeypatch.setattr(webapp.access, "_probe_token", lambda tok: {"ok": True, "login": "other", "probed": tok})

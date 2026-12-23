@@ -547,7 +547,7 @@
 
     ctx.fillStyle = '#89a8a0';
     ctx.font = `400 19px ${fontBody}`;
-    ctx.fillText('Все файлы сохранены локально · Без личных путей и имён', W / 2, H - 40);
+    ctx.fillText('Копия на своём компьютере · Без личных путей и имён', W / 2, H - 40);
   }
 
   function buildShareText(data) {
@@ -561,7 +561,7 @@
       `• Спасено: ${fmt.files(data.total_files || 0)} (${data.total_bytes_text || '0 Б'})`,
     ];
     if (med.total) lines.push(`• Фото и видео: ${fmt.num(med.photos)} фото, ${fmt.num(med.videos)} видео`);
-    if (p.named > 0) lines.push(`• Распознано людей: ${fmt.num(p.named)} (${fmt.num(p.faces || 0)} лиц)`);
+    if (p.named > 0) lines.push(`• Распознано людей: ${fmt.num(p.named)} (${fmt.num(p.faces || 0)} ${fmt.plural(p.faces || 0, 'лицо', 'лица', 'лиц')})`);
     if (hl.busiest_month_label) lines.push(`• Самый активный месяц: ${hl.busiest_month_label}`);
     if (hl.oldest_photo_year) lines.push(`• Самые ранние снимки: с ${hl.oldest_photo_year} года`);
     lines.push(holidaySignoff(data, false));

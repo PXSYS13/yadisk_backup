@@ -3,6 +3,7 @@
 import os
 import stat
 import threading
+import time
 import zipfile
 
 import pytest
@@ -125,7 +126,8 @@ def test_settings_saved_at_once_do_not_overwrite_each_other():
 
 
 @pytest.mark.skipif(utils.IS_WINDOWS, reason="права доступа POSIX")
-def test_token_and_cookies_are_readable_only_by_the_owner(client):
+def test_token_and_cookies_are_readable_only_by_the_owner(client, monkeypatch):
+    monkeypatch.setattr(webapp.access, "check_token", lambda tok: {"ok": True, "login": "t", "used": 1})
     client.post("/api/config/token", json={"token": "y0_secret"})
     assert stat.S_IMODE(os.stat(webapp.paths.ENV_FILE).st_mode) == 0o600
     cookies = [{"name": n, "value": "v", "domain": ".yandex.ru"} for n in ("Session_id", "yandexuid", "sessionid2")]
@@ -224,13 +226,10 @@ def test_support_scrub_and_info_hide_secrets_home_and_create_no_dbs(monkeypatch)
     from pathlib import Path
 
     home = str(Path.home())
-    with webapp.access._token_cache_lock:
-        webapp.access._token_check_cache["token"] = "y0_1234567890"
-        webapp.access._token_check_cache["ts"] = 9999999999.0
-        webapp.access._token_check_cache["data"] = {
-            "ok": True,
-            "account": {"login": "alice_secret_login", "used": 10, "total": 100},
-        }
+    checked = {"token": "y0_1234567890", "at": time.time(),
+               "data": {"ok": True, "account": {"login": "alice_secret_login", "used": 10, "total": 100}}}
+    for key, value in checked.items():  # проверено только что: иначе программа перепроверила бы ключ у Яндекса
+        monkeypatch.setitem(webapp.access._token_check_cache, key, value)
     sample = (
         f"token=AQAA1234567890 sessguard=SG_VAL yandex_login=bob_user L=L_COOKIE_VAL\n"
         f"Cookie: Session_id=abc; foo=bar\n"

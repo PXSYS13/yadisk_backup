@@ -1,11 +1,12 @@
 """Тесты SQLite-трекера прогресса."""
 
 import os
+import time
 
 import pytest
 
-from state import State
-from utils import _short_hash, legacy_local_path
+from state import FOLDER_SKIP_MARKER, State
+from utils import CASE_INSENSITIVE_PATHS, _short_hash, legacy_local_path
 
 
 @pytest.fixture()
@@ -58,6 +59,18 @@ def test_downloaded_and_skipped_count_as_done(st):
     stats = st.get_stats()
     assert stats["bytes_downloaded"] == 150
     assert len(list(st.get_all_downloaded())) == 2
+
+
+def test_saved_bytes_do_not_include_what_was_never_downloaded(st):
+    """«Объём скачано» прибавлял снятое выбором и дубли: невыбранный архив на 7 ТБ числился скачанным."""
+    st.mark_pending_batch([("disk:/a.jpg", 100, None), ("disk:/found.jpg", 50, None),
+                           ("disk:/off.mkv", 7000, None), ("disk:/twin.jpg", 100, None)])
+    st.mark_downloaded("disk:/a.jpg", "C:/out/a.jpg")
+    st.mark_skipped("disk:/found.jpg", "C:/out/found.jpg")
+    for name, mark in (("off.mkv", FOLDER_SKIP_MARKER), ("twin.jpg", "duplicate (md5 match)")):
+        st._conn().execute("UPDATE files SET status='skipped', error=? WHERE remote_path=?", (mark, f"disk:/{name}"))
+    stats = st.get_stats()
+    assert (stats["bytes_downloaded"], stats["bytes_total"], stats["skipped"]) == (150, 7250, 3)
 
 
 def test_error_is_truncated(st):
@@ -139,6 +152,49 @@ def test_pending_reader_survives_a_write_from_another_process(st, tmp_path):
     assert first["remote_path"] not in rest
 
 
+def _rows(st):
+    return {r["remote_path"]: dict(r) for r in st._conn().execute("SELECT * FROM files")}
+
+
+def test_listed_again_file_forgets_a_stale_error(tmp_path):
+    """Файл вернули из Корзины или заменили на Диске, а в базе оставалась прежняя ошибка: он не
+    скачивался, пока человек не нажмёт «Повторить». Теперь строка после сбора списка — ровно
+    такая же, как после этой кнопки."""
+    listed = [("disk:/gone.jpg", 5, "a" * 32), ("disk:/fixed.jpg", 5, "b" * 32), ("disk:/same.jpg", 5, "c" * 32)]
+
+    def failed(name):
+        st = State(str(tmp_path / name))
+        st.mark_pending_batch(listed)
+        for remote, *_ in listed:
+            st.mark_deferred(remote, "s1klg.storage.yandex.net", "сервер хранения молчал")
+        st.mark_failed("disk:/gone.jpg", "PathNotFound: 404")
+        st.mark_failed("disk:/fixed.jpg", "bad_file | размер не сошёлся")
+        st.mark_failed("disk:/same.jpg", "bad_file | размер не сошёлся")
+        return st
+
+    with failed("relisted.db") as st, failed("retried.db") as by_button:
+        st.mark_pending_batch([listed[0], ("disk:/fixed.jpg", 7, "b" * 32), listed[2]])
+        by_button.reset_failed_to_pending()
+        got, want = _rows(st), _rows(by_button)
+        assert got["disk:/gone.jpg"] == want["disk:/gone.jpg"]
+        assert got["disk:/fixed.jpg"] == {**want["disk:/fixed.jpg"], "size": 7}
+        assert (got["disk:/same.jpg"]["status"], st.get_deferred_stats()["files"]) == ("failed", 0)
+
+
+def test_new_content_does_not_wait_for_the_old_server(st):
+    """Отложенный файл заменили на Диске: новая версия лежит на другом сервере, а база помнила
+    прежний, молчащий, и файл откладывался без единой попытки."""
+    host = "s1klg.storage.yandex.net"
+    st.mark_pending("disk:/a.jpg", 5, "old")
+    st.mark_deferred("disk:/a.jpg", host, "сервер хранения не отвечает")
+    st.mark_pending("disk:/a.jpg", 5, "old")
+    row = _rows(st)["disk:/a.jpg"]
+    assert (row["storage_host"], row["error"][:12]) == (host, "storage_down")
+    st.mark_pending("disk:/a.jpg", 6, "new")
+    row = _rows(st)["disk:/a.jpg"]
+    assert (row["status"], row["error"], row["storage_host"]) == ("pending", None, None)
+
+
 def test_category_skipped_is_not_resurrected_by_rescan(st):
     st.mark_pending("disk:/doc.pdf", 10, "m1")
     st._conn().execute("UPDATE files SET status='skipped', error='not in selected categories'")
@@ -205,6 +261,97 @@ def test_assign_downloaded_twin_forces_hash(st, tmp_path):
     st.assign_local_paths(out)
     assert _local_paths(st)["disk:/a:b/x.txt"] == \
         os.path.join(out, "a_b", f"x_{_short_hash('disk:/a:b/x.txt')}.txt")
+
+
+@pytest.mark.parametrize("file,in_folder", [
+    ("disk:/a_b", "disk:/a:b/x.jpg"),  # папку «a:b» пришлось чистить, и она тоже стала a_b
+    pytest.param("disk:/проект", "disk:/Проект/x.jpg", marks=pytest.mark.skipif(
+        not CASE_INSENSITIVE_PATHS, reason="имена различаются регистром: на Linux это разные файлы")),
+])
+@pytest.mark.parametrize("assigned_before", [False, True])
+def test_file_never_takes_the_place_of_a_folder(st, tmp_path, file, in_folder, assigned_before):
+    """Файл ложился на место папки, и все файлы этой папки потом падали. Назначение, которое
+    успела сделать прежняя версия, пересчитывается."""
+    out = str(tmp_path / "out")
+    folder = os.path.join(out, in_folder.split("/")[1].replace(":", "_"))
+    st.mark_pending_batch([(file, 1, None), (in_folder, 1, None)])
+    if assigned_before:
+        st._conn().executemany("UPDATE files SET local_path=? WHERE remote_path=?", [
+            (os.path.join(out, file.split("/")[1]), file), (os.path.join(folder, "x.jpg"), in_folder)])
+    st.assign_local_paths(out)
+    rows = _local_paths(st)
+    assert rows[in_folder] == os.path.join(folder, "x.jpg")
+    assert rows[file] == os.path.join(out, f"{file.split('/')[1]}_{_short_hash(file)}")
+
+
+def test_place_taken_by_another_copy_is_not_reused(st, tmp_path):
+    """«Сортировка» переложила «Работа/Договор.pdf» в «Документы», на место, назначенное другому
+    файлу очереди: тот скачался бы поверх."""
+    out = str(tmp_path / "out")
+    place = os.path.join(out, "Документы", "Договор.pdf")
+    st.mark_pending_batch([("disk:/Работа/Договор.pdf", 1, None), ("disk:/Документы/Договор.pdf", 1, None)])
+    st.assign_local_paths(out)
+    assert _local_paths(st)["disk:/Документы/Договор.pdf"] == place
+    st.mark_downloaded("disk:/Работа/Договор.pdf", place)
+    st.assign_local_paths(out)
+    assert _local_paths(st)["disk:/Документы/Договор.pdf"] == os.path.join(
+        out, "Документы", f"Договор_{_short_hash('disk:/Документы/Договор.pdf')}.pdf")
+
+
+def _saved_in_place_of_folder(st, out, *, status="downloaded", dated=None):
+    """База прежней версии: файл a_b скачан на место папки, в которой ещё ждут фото."""
+    place = os.path.join(out, "a_b")
+    os.makedirs(out)
+    with open(place, "wb") as f:
+        f.write(b"notes")
+    st.mark_pending_batch([("disk:/a_b", 5, "a" * 32), ("disk:/a:b/x.jpg", 1, None)])
+    st.mark_downloaded("disk:/a_b", place, dated=dated)
+    st._conn().execute("UPDATE files SET local_path=? WHERE remote_path='disk:/a:b/x.jpg'",
+                       (os.path.join(place, "x.jpg"),))
+    if status == "pending":  # на Диске вышла новая версия, старая копия лежит на прежнем месте
+        st.mark_pending("disk:/a_b", 70, "b" * 32)
+    return place, f"{place}_{_short_hash('disk:/a_b')}"
+
+
+@pytest.mark.parametrize("status", ["downloaded", "pending"])
+def test_our_file_gives_way_to_a_folder(st, tmp_path, status):
+    """База от прежней версии: наш файл лежит на месте папки, и её фото не скачать. Программа сама
+    даёт ему имя с хешем и запоминает новое место."""
+    out = str(tmp_path / "out")
+    now = time.time()
+    place, moved = _saved_in_place_of_folder(st, out, status=status, dated=now)
+    st.assign_local_paths(out)
+    assert os.listdir(out) == [os.path.basename(moved)]
+    with open(moved, "rb") as f:
+        assert f.read() == b"notes"
+    rows = _rows(st)
+    assert (rows["disk:/a_b"]["local_path"], rows["disk:/a_b"]["status"]) == (moved, status)
+    assert rows["disk:/a:b/x.jpg"]["local_path"] == os.path.join(place, "x.jpg")
+
+
+def test_give_way_survives_a_stop_between_the_rename_and_the_database(st, tmp_path):
+    """Файл уже переименован, а записать это не успели (выключили компьютер): следующий запуск
+    узнаёт его по имени с хешем и размеру."""
+    out = str(tmp_path / "out")
+    place, moved = _saved_in_place_of_folder(st, out)
+    os.rename(place, moved)
+    st.assign_local_paths(out)
+    assert _rows(st)["disk:/a_b"]["local_path"] == moved
+    assert os.listdir(out) == [os.path.basename(moved)]
+
+
+@pytest.mark.parametrize("change", ["размер", "дата"])
+def test_edited_file_in_place_of_a_folder_is_left_to_the_person(st, tmp_path, change):
+    out = str(tmp_path / "out")
+    place, _moved = _saved_in_place_of_folder(st, out, dated=time.time())
+    if change == "размер":
+        with open(place, "ab") as f:
+            f.write(b" and my edits")
+    else:
+        os.utime(place, (1_500_000_000, 1_500_000_000))
+    st.assign_local_paths(out)
+    assert os.listdir(out) == ["a_b"]
+    assert _rows(st)["disk:/a_b"]["local_path"] == place
 
 
 def test_assign_reuses_file_saved_under_old_name(st, tmp_path):

@@ -1,9 +1,14 @@
 @echo off
 chcp 65001 >nul 2>&1
 title Yandex.Disk Backup
-cd /d "%~dp0"
+REM cmd cannot work in a network folder (\\server\share): pushd gives it a temporary drive letter
+cd /d "%~dp0" 2>nul || pushd "%~dp0"
+if not exist "webui.py" goto :nofiles
 set PYTHONIOENCODING=utf-8
 set PYTHONUTF8=1
+set "VENV_REBUILT="
+REM Started together with Windows: work quietly, without opening the page in the browser
+if /i "%~1"=="--no-browser" set "YADISK_NO_BROWSER=1"
 
 REM uv version and SHA-256 of its official Windows archives (github.com/astral-sh/uv/releases).
 REM uv.exe is unpacked into the .uv folder next to this file, only if the archive matches.
@@ -66,20 +71,20 @@ set "PY_VER=%PY_VER: =%"
 set "RUN_PY=%PY_VER%"
 echo [*] Starting via uv (first run downloads Python and dependencies, 1-2 min)...
 echo.
-"%UV%" sync --locked --no-dev --extra people --python "%PY_VER%"
+"%UV%" sync --frozen --no-dev --extra people --python "%PY_VER%"
 if errorlevel 1 (
     echo.
     echo [!] Trying compatible People Sorter set for older systems...
     echo.
-    "%UV%" sync --locked --no-dev --extra people-legacy --python 3.12
+    "%UV%" sync --frozen --no-dev --extra people-legacy --python 3.12
     if not errorlevel 1 (
         set "RUN_PY=3.12"
     ) else (
         echo.
         echo [!] People Sorter dependencies are unavailable on this system - starting backup without it...
         echo.
-        "%UV%" sync --locked --no-dev --python "%PY_VER%"
-        if errorlevel 1 goto :yadisk_stopped
+        "%UV%" sync --frozen --no-dev --python "%PY_VER%"
+        if errorlevel 1 goto :yadisk_failed
     )
 )
 (
@@ -90,8 +95,36 @@ if errorlevel 1 (
         echo.
         goto :yadisk_run
     )
+    if errorlevel 1 goto :yadisk_failed
     goto :yadisk_stopped
 )
+
+:yadisk_failed
+REM uv does not repair every damaged .venv. If its Python does not start, build .venv again and
+REM retry - once per launch, so this never loops. There is nothing of yours in .venv.
+if defined VENV_REBUILT goto :yadisk_stopped
+if not exist ".venv" goto :yadisk_stopped
+REM An empty python.exe (power went off during the installation) must not be started:
+REM Windows would cover the whole screen with an error window
+for %%F in (".venv\Scripts\python.exe") do if "%%~zF"=="0" goto :venv_rebuild
+".venv\Scripts\python.exe" -I -c "import sys; sys.exit(sys.prefix == sys.base_prefix)" >nul 2>&1
+if %errorlevel% equ 0 goto :yadisk_stopped
+:venv_rebuild
+set "VENV_REBUILT=1"
+echo.
+echo [!] The .venv folder is damaged - rebuilding it. Your files and settings are not touched...
+echo.
+rd /s /q ".venv" >nul 2>&1
+goto :yadisk_run
+
+:nofiles
+REM Started right inside the ZIP window: Windows unpacks only this one file
+echo.
+echo [!] The program files are not here. Unpack the whole archive into a folder
+echo     and run webui.bat from that folder.
+echo.
+pause
+exit /b 1
 
 :uvbad
 del "%UV_ZIP%" >nul 2>&1
@@ -129,4 +162,6 @@ echo.
 echo ============================================================
 echo   Server stopped.
 echo ============================================================
+REM Give back the temporary drive letter, if there was one
+popd
 pause

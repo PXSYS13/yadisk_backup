@@ -23,18 +23,21 @@
   3 — Яндекс больше часа не отдаёт файлы (bulk_unavailable и др.), повторить позже
   4 — на локальном диске нет места
   5 — всё доступное скачано, остальные файлы ждут, когда оживут серверы Яндекса
+      (в консоли — и когда последние файлы ещё держит другое окно воркера)
 """
 
 from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import logging
 import math
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -77,6 +80,7 @@ from unlim_common import (  # noqa: E402
     connect_unlim_db,
     count_deferred,
     count_failed,
+    count_in_progress,
     ensure_unlim_schema,
     get_sk_uid,
     is_captcha_response,
@@ -142,6 +146,10 @@ LOG_FILE = os.path.join(LOG_DIR, "unlim_worker.log")
 EXTRACT_DIR = os.path.join(DOWNLOAD_DIR, "_unlim")
 # Временные файлы: ZIP пачек и недокачанные .part режима direct
 ZIP_TMP_DIR = os.path.join(DOWNLOAD_DIR, "_unlim_tmp_zips")
+# Их имена: w1_4321_file.part, w1_4321_b7.zip(.part); у прежних версий — без номера процесса
+_TMP_NAME_RE = re.compile(r"w\d+_(?:\d+_)?(?:file\.part|b\d+\.zip(?:\.part)?)")
+# Временный файл старше считаем брошенным: столько один файл не качается
+TMP_ABANDONED_SEC = 24 * 3600
 MODES = ("direct", "zip")
 DEFAULT_MODE = "direct"
 BATCH_SIZE = DEFAULT_UNLIM_BATCH
@@ -319,7 +327,9 @@ def take_batch(worker_id: int, size: int = BATCH_SIZE, max_bytes: int = MAX_BATC
             )
         order_parts = []
         if has_attempts:
-            order_parts.append("attempts ASC")
+            # С именем таблицы: просто attempts — это COALESCE из SELECT, а для него индекса нет,
+            # и каждая пачка сортировала бы всю очередь, пока остальные воркеры ждут базу
+            order_parts.append("unlim_files.attempts ASC")
         if has_assigned:
             order_parts.append("assigned_at ASC NULLS FIRST")
         order_parts.append("rowid ASC")
@@ -516,6 +526,30 @@ def sweep_previews() -> int:
     return drop_previews(rows)
 
 
+def sweep_tmp_files() -> int:
+    """Удаляет временные файлы, брошенные прошлыми запусками. Сколько удалено; никогда не бросает.
+
+    Остановленный посреди файла процесс за собой не убирает, а перезаписать его файл уже некому:
+    в имени номер процесса. Младше суток не трогаем — его может качать другое окно. Файл только
+    удаляем, не открывая: после прерванного переноса это бывает вторая ссылка на готовое фото.
+    """
+    try:
+        names = [n for n in os.listdir(to_long_path(ZIP_TMP_DIR)) if _TMP_NAME_RE.fullmatch(n)]
+    except OSError:  # папки ещё нет или диск отключён
+        return 0
+    removed = 0
+    for name in names:
+        path = to_long_path(os.path.join(ZIP_TMP_DIR, name))
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and time.time() - st.st_mtime > TMP_ABANDONED_SEC:
+                os.remove(path)
+                removed += 1
+        except OSError as e:
+            log.warning("не удалён временный файл %s: %s", name, e)
+    return removed
+
+
 def drop_previews(previews: list[tuple[str, str]]) -> int:
     """Удаляет превью файлов, чьи оригиналы скачаны, и забывает их. Сколько удалено.
 
@@ -619,7 +653,8 @@ def heartbeat(file_ids: list[str], worker_id: int) -> None:
 def recover_stuck(worker_id: int | None = None, timeout_sec: int = STUCK_TIMEOUT_SEC) -> int:
     """Возвращает в pending файлы которые в in_progress.
     Если указан worker_id — сразу сбрасывает файлы этого воркера (от прошлого запуска).
-    Также сбрасывает любые зависшие в in_progress без heartbeat дольше timeout_sec.
+    Также сбрасывает любые зависшие в in_progress без heartbeat дольше timeout_sec. Отметка
+    «из будущего» (часы компьютера перевели назад) — тоже зависшая: иначе файл ждал бы того времени.
     """
     with _tx() as c:
         recovered = 0
@@ -633,7 +668,7 @@ def recover_stuck(worker_id: int | None = None, timeout_sec: int = STUCK_TIMEOUT
             "UPDATE unlim_files SET status='pending', worker_id=NULL "
             "WHERE status='in_progress' AND ("
             "assigned_at IS NULL OR "
-            "(julianday(CURRENT_TIMESTAMP) - julianday(assigned_at)) * 86400 > ?)",
+            "ABS(julianday(CURRENT_TIMESTAMP) - julianday(assigned_at)) * 86400 > ?)",
             (timeout_sec,),
         ).rowcount
         return recovered
@@ -1352,22 +1387,24 @@ def _extract_part_path(dst: str, worker_id: int) -> str:
     return os.path.join(os.path.dirname(dst), f".yadisk-w{worker_id}-{os.getpid()}.part")
 
 
-def _same_as_member(path: str, m: zipfile.ZipInfo) -> bool:
-    """На месте уже лежит эта же запись архива: тот же размер и CRC32 (его хранит сам ZIP).
+def _same_as_member(path: str, m: zipfile.ZipInfo) -> str:
+    """MD5 файла на этом месте, если это та же запись архива: тот же размер и CRC32 (его хранит
+    сам ZIP). Иначе пусто.
 
     Только по имени и размеру нельзя: «IMG_0001.JPG» того же размера бывает и другим фото.
     """
-    crc = 0
+    crc, md5 = 0, hashlib.md5(usedforsecurity=False)
     try:
         local = to_long_path(path)
         if not os.path.isfile(local) or os.path.getsize(local) != m.file_size:
-            return False
+            return ""
         with open(local, "rb") as f:
             for block in iter(lambda: f.read(1024 * 1024), b""):
                 crc = zlib.crc32(block, crc)
+                md5.update(block)
     except OSError:
-        return False
-    return crc == m.CRC
+        return ""
+    return md5.hexdigest() if crc == m.CRC else ""
 
 
 class _ZipLimitExceeded(Exception):
@@ -1375,12 +1412,13 @@ class _ZipLimitExceeded(Exception):
 
 
 class _LimitedReader:
-    """Обёртка над потоком ZIP: контролирует фактический объём распакованных байт."""
+    """Обёртка над потоком ZIP: следит за объёмом распакованных байт и считает их MD5."""
 
     def __init__(self, stream, remaining: int):
         self._stream = stream
         self._remaining = remaining
         self.read_bytes = 0
+        self.md5 = hashlib.md5(usedforsecurity=False)
 
     def read(self, size: int = -1) -> bytes:
         chunk = self._stream.read(size)
@@ -1389,6 +1427,7 @@ class _LimitedReader:
         self.read_bytes += len(chunk)
         if self.read_bytes > self._remaining:
             raise _ZipLimitExceeded(f"превышен лимит распаковки архива ({human_bytes(MAX_ZIP_BYTES)})")
+        self.md5.update(chunk)
         return chunk
 
 
@@ -1419,8 +1458,8 @@ def _extract_zip(zip_path: str, worker_id: int, batch_idx: int) -> FetchResult:
                     continue
                 tmp = _extract_part_path(dst, worker_id)
                 try:
-                    if _same_as_member(dst, m):
-                        extracted.append(ExtractedItem(os.path.basename(m.filename), m.file_size, dst))
+                    if md5 := _same_as_member(dst, m):
+                        extracted.append(ExtractedItem(os.path.basename(m.filename), m.file_size, dst, md5, True))
                         total_bytes += m.file_size
                         uncompressed_total += m.file_size
                         reused += 1
@@ -1436,7 +1475,8 @@ def _extract_zip(zip_path: str, worker_id: int, batch_idx: int) -> FetchResult:
                         shutil.copyfileobj(reader, f, 1024 * 1024)
                     uncompressed_total += reader.read_bytes
                     dst = _place_file(tmp, dst)
-                    extracted.append(ExtractedItem(os.path.basename(m.filename), m.file_size, dst))
+                    extracted.append(ExtractedItem(os.path.basename(m.filename), m.file_size, dst,
+                                                   reader.md5.hexdigest()))
                     total_bytes += m.file_size
                 except _ZipLimitExceeded as e:
                     remove_quiet(to_long_path(tmp))
@@ -1491,7 +1531,8 @@ def download_and_extract(
         os.makedirs(to_long_path(EXTRACT_DIR), exist_ok=True)
     except OSError as e:  # диск отключили посреди скачивания
         return FetchResult([], 0, FetchFailure("local_disk", f"не создать папку для файлов: {e}"))
-    zip_path = os.path.join(ZIP_TMP_DIR, f"w{worker_id}_b{batch_idx}.zip")
+    # Номер процесса — чтобы два окна с одним номером воркера не писали в один файл
+    zip_path = os.path.join(ZIP_TMP_DIR, f"w{worker_id}_{os.getpid()}_b{batch_idx}.zip")
     failure = _download_zip(s, url, zip_path, worker_id, batch_idx, on_progress)
     if failure is not None:
         return FetchResult([], 0, failure)
@@ -1518,7 +1559,8 @@ def download_file(
         failure = FetchFailure("refused", f"ссылка ведёт не на HTTPS-хост Яндекса: {scrub_urls(url)}")
         log.error(f"w{worker_id} {name}: {failure}")
         return "", failure
-    tmp = os.path.join(ZIP_TMP_DIR, f"w{worker_id}_file.part")
+    # Номер процесса — чтобы два окна с одним номером воркера не писали в один файл
+    tmp = os.path.join(ZIP_TMP_DIR, f"w{worker_id}_{os.getpid()}_file.part")
     tmp_long = to_long_path(tmp)
     t0 = time.monotonic()
     last_log = time.monotonic()
@@ -1708,6 +1750,13 @@ class Worker:
             # Доступное скачано; остальное лежит на молчащих серверах — повторит Rescue
             self.say(f"storage_down | Всё доступное скачано. Ждут, когда серверы хранения Яндекса "
                      f"оживут: {files_text(deferred)}. Попытки не сожжены.")
+            return EXIT_DEFERRED
+        # Под Web UI файлы остальных воркеров досчитает Rescue, а в консоли здесь было «нет работы»,
+        # хотя соседнее окно могли закрыть посреди файла
+        held = 0 if under_webui() else count_in_progress(DB_FILE)
+        if held:
+            self.say(f"Ещё не скачано: {files_text(held)} — их держит другое окно воркера. Если его уже "
+                     f"закрыли, через {STUCK_TIMEOUT_SEC // 60} минут они вернутся в очередь.")
             return EXIT_DEFERRED
         failed = count_failed(DB_FILE)
         if failed:
@@ -2010,6 +2059,8 @@ class Worker:
             return
 
         res = split_by_extracted(batch, result.extracted)
+        if res.missing:
+            self._drop_lookalikes(batch, res, result.extracted)
         if result.rejected:
             rejected = self._reject_unwritable(batch, res.missing, result.rejected)
             res = res._replace(missing=[fid for fid in res.missing if fid not in rejected])
@@ -2025,6 +2076,20 @@ class Worker:
         self.say(f"batch {self.batch_idx}: ⚠️ Сбой отдачи архива узлом Яндекса ({len(batch)} файлов): {reason}")
         server_issue = failure.is_server_issue if failure else False
         self._on_batch_failed(batch, reason, server_issue, 5, failure.kind if failure else "missing")
+
+    def _drop_lookalikes(self, batch: list[dict], res: SplitResult, extracted: list[ExtractedItem]) -> None:
+        """Убирает распакованное, что подошло бы по имени и размеру, но MD5 другой: это другое фото.
+
+        Останься оно в папке под именем нужного, его приняли бы за скачанное там, где сверяют только
+        размер. Лежавшее там и до архива не трогаем. Строки пачки ещё наши — чужой копией файл не стал.
+        """
+        missing, claimed = set(res.missing), set(res.paths.values())
+        lost = [{**it, "md5": None} for it in batch if str(it["file_id"]) in missing]
+        strays = [it for it in extracted if it.dst and not it.reused and it.dst not in claimed]
+        for path in split_by_extracted(lost, strays).paths.values():
+            log.warning("w%d b%d: в архиве под именем %s другое фото (MD5 не совпал) — убрано",
+                        self.id, self.batch_idx, os.path.basename(path))
+            remove_quiet(to_long_path(path))
 
     def _reject_unwritable(self, batch: list[dict], missing: list[str],
                            rejected: Iterable[RejectedItem]) -> set[str]:
@@ -2281,6 +2346,9 @@ def _main_run(worker: Worker, args: argparse.Namespace) -> int:
     n_prev = sweep_previews()
     if n_prev:
         worker.say(f"убрано {n_prev} превью: оригиналы этих фото уже скачаны")
+    n_tmp = sweep_tmp_files()
+    if n_tmp:
+        worker.say(f"убраны недокачанные файлы прошлых запусков: {n_tmp}")
 
     summary = queue_summary()
     ok_space, free = check_disk_space(DOWNLOAD_DIR, 0)
@@ -2333,12 +2401,25 @@ def _restore_dates(worker: Worker, code: int) -> None:
         worker.say(restored_line(n))
 
 
+def _wait_for_neighbours(worker: Worker) -> None:
+    """Ждёт, пока другое окно воркера докачает свои файлы. Его закрыли — они вернутся в очередь.
+
+    Не дольше, чем брошенный файл числится занятым (STUCK_TIMEOUT_SEC): занятое и после этого
+    качает живое окно, а оно может качать большое видео часами.
+    """
+    worker.say(f"Жду его не дольше {STUCK_TIMEOUT_SEC // 60} минут. Остановить — Ctrl+C, скачанное сохранится.")
+    until = time.monotonic() + STUCK_TIMEOUT_SEC + HEARTBEAT_EVERY_SEC
+    while count_in_progress(DB_FILE) and not recover_stuck() and time.monotonic() < until:
+        time.sleep(5)
+
+
 def _run_rounds(worker: Worker) -> int:
     """--wait: раунды, как у Web UI. После прохода очереди отложенные файлы пробуются
     снова каждые retry_every_sec(), пока не скачаются. Выход — когда ждать нечего,
     нужен человек (код 2 или 4) или Ctrl+C.
     """
     round_no = 1
+    waited_for_neighbours = False
     while True:
         waited = count_deferred(DB_FILE)
         try:
@@ -2354,12 +2435,21 @@ def _run_rounds(worker: Worker) -> int:
         if code not in (EXIT_DEFERRED, EXIT_OUTAGE):
             return code
         left = count_deferred(DB_FILE)
-        next_at = time.time() + retry_every_sec()
-        why = f"Ждут Яндекса: {files_text(left)}" if left else "Яндекс сейчас не отвечает"
-        worker.say(f"{why}. Следующая попытка в {hhmm(next_at)}. Остановить — Ctrl+C, скачанное сохранится.")
+        # Код 5 без отложенных: осталось только то, что держит другое окно воркера, Яндекс ни при чём
+        only_held = code == EXIT_DEFERRED and not left
+        if only_held and waited_for_neighbours:
+            return code  # ждали его и всё ещё занято — соседнее окно живо и докачает само
+        waited_for_neighbours = only_held
         try:
-            while (rest := next_at - time.time()) > 0:
-                time.sleep(min(rest, 5.0))
+            if only_held:
+                _wait_for_neighbours(worker)
+            else:
+                next_at = time.time() + retry_every_sec()
+                why = f"Ждут Яндекса: {files_text(left)}" if left else "Яндекс сейчас не отвечает"
+                worker.say(f"{why}. Следующая попытка в {hhmm(next_at)}. "
+                           f"Остановить — Ctrl+C, скачанное сохранится.")
+                while (rest := next_at - time.time()) > 0:
+                    time.sleep(min(rest, 5.0))
         except KeyboardInterrupt:
             worker.say("Остановлено. Скачанное сохранено, отложенные файлы остались в очереди.")
             return EXIT_INTERRUPTED

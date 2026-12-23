@@ -1,9 +1,12 @@
 """Тесты санитизации путей — главная защита от записи мимо DOWNLOAD_DIR."""
 
 import sqlite3
+import threading
+from contextlib import closing
 
 import pytest
 
+import utils
 from utils import (
     IS_WINDOWS,
     human_bytes,
@@ -605,3 +608,22 @@ def test_to_long_path_returns_str_for_path_objects_on_every_os(monkeypatch):
     got = utils.to_long_path(Path("a") / "b.jpg")
     assert isinstance(got, str) and got == os.path.join("a", "b.jpg")
     assert utils.to_long_path("plain.txt") == "plain.txt"
+
+
+def test_new_database_waits_for_its_neighbour(tmp_path, monkeypatch):
+    """Новую базу открывают сразу двое: сам SQLite отвечает «database is locked», не дожидаясь timeout."""
+    first, second = (sqlite3.connect(tmp_path / "queue.db", timeout=30, isolation_level=None, check_same_thread=False)
+                     for _ in range(2))
+    with closing(first), closing(second):
+        first.execute("CREATE TABLE t (x)")
+        first.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(utils, "WAL_WAIT_SEC", 0)  # ждать не велено — ошибка как есть
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            utils.switch_to_wal(second)
+
+        monkeypatch.setattr(utils, "WAL_WAIT_SEC", 10)
+        neighbour = threading.Timer(0.2, first.execute, ("COMMIT",))
+        neighbour.start()
+        utils.switch_to_wal(second)
+        neighbour.join()
+        assert second.execute("PRAGMA journal_mode").fetchone()[0] == "wal"

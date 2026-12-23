@@ -254,8 +254,17 @@ def _compute_boundary_sim(
 ) -> float:
     embs_e = earlier.q_embs[idx_e]
     embs_l = later.q_embs[idx_l]
-    cent_e = _weighted_unit_centroid(embs_e, earlier.q_weights[idx_e])
-    cent_l = _weighted_unit_centroid(embs_l, later.q_weights[idx_l])
+    # Хвост раннего и начало позднего посчитаны в профиле: окна те же, на тысячах профилей это половина времени
+    cent_e = (
+        earlier.tail_centroid
+        if idx_e == earlier.dated_indices[-len(idx_e) :]
+        else _weighted_unit_centroid(embs_e, earlier.q_weights[idx_e])
+    )
+    cent_l = (
+        later.head_centroid
+        if idx_l == later.dated_indices[: len(idx_l)]
+        else _weighted_unit_centroid(embs_l, later.q_weights[idx_l])
+    )
     cent_cos = float(np.dot(cent_e, cent_l))
 
     pair_sims = (embs_e @ embs_l.T).reshape(-1)
@@ -492,10 +501,13 @@ def find_age_bridge_candidates(
     for i in range(n_prof):
         prof_a = profiles[i]
         co_a_map = co_map[i]
-        for j in range(i + 1, n_prof):
+        later_js = (
+            range(i + 1, n_prof)
+            if prefilter_ok is None
+            else (np.flatnonzero(prefilter_ok[i, i + 1 :]) + i + 1).tolist()
+        )
+        for j in later_js:
             prof_b = profiles[j]
-            if prefilter_ok is not None and not bool(prefilter_ok[i, j]):
-                continue
 
             pair_key = (
                 (prof_a.person_id, prof_b.person_id)

@@ -3,12 +3,16 @@
 Ломалось на практике: .bat с LF в ZIP с GitHub, webui.sh без бита исполнения.
 """
 
+import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+from utils import IS_WINDOWS
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,7 +25,7 @@ def test_bat_files_are_crlf(name):
 
 def test_start_bat_delegates_cleanly_to_webui_bat():
     text = (ROOT / "START.bat").read_text(encoding="ascii")
-    assert 'call "%~dp0webui.bat"' in text
+    assert '\n"%~dp0webui.bat"\n' in text
     assert "powershell" not in text.lower() and "curl" not in text.lower()
 
 
@@ -85,14 +89,17 @@ def test_launchers_never_install_test_tools_for_people():
     people -> people-legacy -> базовое ядро) и запускают программу с --no-sync --no-dev."""
     bat = (ROOT / "webui.bat").read_text(encoding="ascii")
     sh = (ROOT / "webui.sh").read_text(encoding="utf-8")
-    assert '"%UV%" sync --locked --no-dev --extra people --python "%PY_VER%"' in bat
-    assert '"%UV%" sync --locked --no-dev --extra people-legacy --python 3.12' in bat
-    assert '"%UV%" sync --locked --no-dev --python "%PY_VER%"' in bat
+    assert '"%UV%" sync --frozen --no-dev --extra people --python "%PY_VER%"' in bat
+    assert '"%UV%" sync --frozen --no-dev --extra people-legacy --python 3.12' in bat
+    assert '"%UV%" sync --frozen --no-dev --python "%PY_VER%"' in bat
     assert '"%UV%" run --no-sync --no-dev --python "%RUN_PY%" webui.py' in bat
-    assert 'uv sync --locked --no-dev --extra people --python "$PY_VER"' in sh
-    assert "uv sync --locked --no-dev --extra people-legacy --python 3.12" in sh
-    assert 'uv sync --locked --no-dev --python "$PY_VER"' in sh
+    assert 'uv sync --frozen --no-dev --extra people --python "$PY_VER"' in sh
+    assert "uv sync --frozen --no-dev --extra people-legacy --python 3.12" in sh
+    assert 'uv sync --frozen --no-dev --python "$PY_VER"' in sh
     assert 'uv run --no-sync --no-dev --python "$RUN_PY" webui.py' in sh
+    # С --locked забытый при выпуске uv lock не дал бы программе запуститься ни у кого.
+    # Свежесть uv.lock проверяют CI и release.yml — до того, как версия попадёт к людям
+    assert "--locked" not in bat and "--locked" not in sh
 
 
 def test_launchers_loop_on_selfupdate_restart_code():
@@ -106,6 +113,184 @@ def test_launchers_loop_on_selfupdate_restart_code():
     assert "export YADISK_RESTART_CODE=75" in sh
     assert "while :; do" in sh and '"$code" -eq 75' in sh
     assert "exec uv run" not in sh
+
+
+# ── Лаунчер этой системы запускается по-настоящему, с подставным uv ──
+
+LAUNCHER = "webui.bat" if IS_WINDOWS else "webui.sh"
+VENV_PYTHON = Path(".venv", "Scripts", "python.exe") if IS_WINDOWS else Path(".venv", "bin", "python")
+# «uv sync …» и «uv run …» выполняют эти строки из папки программы; дальше дописывается сам случай
+FAKE_UV = """
+import pathlib, shutil, sys
+what = pathlib.Path(sys.argv[0]).name
+with open("calls.txt", "a", encoding="utf-8") as f:
+    f.write(" ".join([what, *sys.argv[1:]]) + "\\n")
+runs = open("calls.txt", encoding="utf-8").read().count("run ")
+venv = pathlib.Path(".venv")
+"""
+SYNC_OK = "venv.mkdir(exist_ok=True)"
+# Как настоящий uv: .venv, в которой пропал Python, он сам не чинит
+SYNC_NEEDS_WHOLE_VENV = """
+if venv.exists() and not (venv / "whole").exists():
+    sys.exit(2)
+venv.mkdir(exist_ok=True)
+(venv / "whole").touch()
+"""
+RUN_OK = "print('WEBUI RUNS', flush=True)"
+
+
+def _program(folder: Path, sync: str = SYNC_OK, run: str = RUN_OK) -> tuple[Path, dict]:
+    """Папка программы с настоящим лаунчером и подставным uv → (папка, переменные окружения)."""
+    folder.mkdir(parents=True)
+    for name in ("START.bat", "webui.bat", "webui.sh"):
+        shutil.copyfile(ROOT / name, folder / name)
+    (folder / "webui.py").write_text("", encoding="utf-8")
+    (folder / "sync").write_text(FAKE_UV + sync, encoding="utf-8")
+    (folder / "run").write_text(FAKE_UV + run, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("UV", "PYTHON", "VIRTUAL_ENV", "YADISK"))}
+    home = folder.parent / "home"
+    env["HOME"] = env["USERPROFILE"] = str(home)
+    if IS_WINDOWS:
+        # python.exe под именем uv.exe: «uv.exe sync …» — это «python sync …»
+        base = Path(sys.base_prefix)
+        (folder / ".uv").mkdir()
+        shutil.copyfile(base / "python.exe", folder / ".uv" / "uv.exe")
+        system = Path(os.environ["SystemRoot"], "System32")
+        env["PATH"] = os.pathsep.join(map(str, (base, system, system.parent)))
+        env["PYTHONHOME"] = str(base)
+    else:
+        uv = home / ".local" / "bin" / "uv"
+        uv.parent.mkdir(parents=True)
+        uv.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        uv.chmod(0o755)
+    return folder, env
+
+
+def _launch(folder: Path | str, env: dict, launcher: str = LAUNCHER, *args: str, enter: str = "") -> tuple[int, str]:
+    """Запустить лаунчер, как двойным кликом → (код выхода, что он напечатал)."""
+    path = os.path.join(str(folder), launcher)
+    cmd = f'cmd.exe /d /c ""{path}" {" ".join(args)}"' if IS_WINDOWS else ["bash", path, *args]
+    r = subprocess.run(cmd, cwd=str(Path(folder).anchor if IS_WINDOWS else "/"), env=env, input=enter.encode(),
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100)
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+def _calls(folder: Path) -> list[str]:
+    return [line.split()[0] for line in (folder / "calls.txt").read_text(encoding="utf-8").splitlines()]
+
+
+def test_launcher_restarts_the_program_after_an_update(tmp_path):
+    folder, env = _program(tmp_path / "Мой бэкап", run="sys.exit(75 if runs == 1 else 0)")
+    _launch(folder, env)
+    assert _calls(folder) == ["sync", "run", "sync", "run"]
+
+
+@pytest.mark.parametrize("args,quiet", [((), None), (("--no-browser",), "1")])
+def test_launcher_can_start_without_opening_the_browser(tmp_path, args, quiet):
+    """Так программу открывает «Запускать вместе с компьютером»."""
+    folder, env = _program(tmp_path / "app",
+                           run="import os; print('NO BROWSER:', os.environ.get('YADISK_NO_BROWSER'), flush=True)")
+    _code, out = _launch(folder, env, LAUNCHER, *args)
+    assert f"NO BROWSER: {quiet}" in out, out
+
+
+def test_launcher_rebuilds_a_damaged_venv(tmp_path):
+    """Антивирус убрал python.exe из .venv, пропал свет во время установки — uv такую папку не чинит,
+    и программа не запускалась, пока человек не догадается удалить .venv сам."""
+    folder, env = _program(tmp_path / "app", sync=SYNC_NEEDS_WHOLE_VENV)
+    (folder / VENV_PYTHON).parent.mkdir(parents=True)
+    if IS_WINDOWS:  # пустой python.exe остаётся, если свет пропал во время установки
+        (folder / VENV_PYTHON).touch()
+    (folder / ".env").write_text("YA_DISK_TOKEN=t", encoding="utf-8")
+    _code, out = _launch(folder, env)
+    assert "WEBUI RUNS" in out, out
+    assert (folder / ".venv" / "whole").is_file()
+    assert (folder / ".env").read_text(encoding="utf-8") == "YA_DISK_TOKEN=t"
+
+
+def test_launcher_rebuilds_the_venv_only_once(tmp_path):
+    """Не помогло (нет интернета, нет места) — останавливаемся с ошибкой, а не ходим по кругу."""
+    folder, env = _program(tmp_path / "app", sync="venv.mkdir(exist_ok=True); sys.exit(2)")
+    (folder / ".venv").mkdir()
+    _launch(folder, env)
+    assert _calls(folder) == ["sync"] * 6  # три набора зависимостей, и ещё раз три после пересборки
+
+
+def test_launcher_keeps_a_working_venv_when_the_program_fails(tmp_path):
+    """Программа остановилась с ошибкой, но Python в .venv запускается — .venv ни при чём."""
+    folder, env = _program(tmp_path / "app", run="sys.exit(1)")
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(folder / ".venv")], check=True, timeout=60)
+    assert (folder / VENV_PYTHON).exists()
+    (folder / ".venv" / "mine").touch()
+    _launch(folder, env)
+    assert (folder / ".venv" / "mine").exists()
+    assert _calls(folder) == ["sync", "run"]
+
+
+def test_windows_launcher_never_starts_an_empty_python():
+    """Из-за пустого exe Windows закрывает весь экран окном «Невозможно запустить это приложение
+    на вашем ПК» — поэтому размер python.exe проверяется до его запуска."""
+    bat = (ROOT / "webui.bat").read_text(encoding="ascii")
+    size_check = r'for %%F in (".venv\Scripts\python.exe") do if "%%~zF"=="0" goto :venv_rebuild'
+    assert 0 < bat.find(size_check) < bat.find(r'".venv\Scripts\python.exe" -I -c')
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="cmd.exe есть только в Windows")
+def test_start_bat_survives_being_replaced_by_an_update(tmp_path):
+    """Обновление меняет START.bat, пока программа работает. С «call» cmd возвращался в него
+    и продолжал с прежнего места — то есть выполнял случайные строки уже нового файла."""
+    folder, env = _program(tmp_path / "app", run="""
+new = open("START.bat", "rb").read() + b"\\r\\necho x> leaked.txt" * 9 + b"\\r\\n"
+open("START.bat", "wb").write(new)
+""")
+    _launch(folder, env, "START.bat")
+    assert _calls(folder) == ["sync", "run"]
+    assert not (folder / "leaked.txt").exists()
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="cmd.exe есть только в Windows")
+def test_windows_launcher_works_from_a_network_folder(tmp_path):
+    r"""Программа лежит на NAS и открыта как \\NAS\папка: cmd в такой папке работать не умеет,
+    оставался в C:\Windows, и uv не находил там ни программы, ни зависимостей."""
+    folder, env = _program(tmp_path / "app")
+    share = Path(rf"\\localhost\{folder.drive[0]}$", *folder.parts[1:])
+    try:
+        if not (share / "webui.bat").is_file():
+            pytest.skip("на этом компьютере нет доступа к своим дискам по сети")
+    except OSError:
+        pytest.skip("на этом компьютере нет доступа к своим дискам по сети")
+    _code, out = _launch(share, env)
+    assert "WEBUI RUNS" in out, out
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="cmd.exe есть только в Windows")
+def test_windows_launcher_touches_nothing_outside_its_folder(tmp_path):
+    """webui.bat запустили прямо из окна ZIP-архива: рядом нет ни программы, ни её .venv."""
+    folder, env = _program(tmp_path / "app", sync=SYNC_NEEDS_WHOLE_VENV)
+    (folder / "webui.py").unlink()
+    (folder / ".venv").mkdir()
+    code, out = _launch(folder, env)
+    assert code == 1 and "Unpack the whole archive" in out
+    assert (folder / ".venv").exists() and not (folder / "calls.txt").exists()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="webui.sh — для Linux и macOS")
+def test_linux_shortcut_window_waits_so_the_error_can_be_read(tmp_path):
+    """Ярлык Linux открывает терминал, который закрывается вместе с программой: ошибку было не прочитать."""
+    folder, env = _program(tmp_path / "app", run="sys.exit(1)")
+    for args in (["--keep-open"], ["--no-browser", "--keep-open"]):
+        code, out = _launch(folder, env, "webui.sh", *args, enter="\n")
+        assert code == 1 and "нажмите Enter" in out, args
+    code, out = _launch(folder, env, "webui.sh")
+    assert code == 1 and "нажмите Enter" not in out
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="webui.sh — для Linux и macOS")
+def test_linux_shortcut_window_closes_after_a_normal_exit(tmp_path):
+    folder, env = _program(tmp_path / "app")
+    code, out = _launch(folder, env, "webui.sh", "--keep-open")
+    assert code == 0 and "нажмите Enter" not in out
 
 
 @pytest.mark.skipif(not shutil.which("git"), reason="нужен git")

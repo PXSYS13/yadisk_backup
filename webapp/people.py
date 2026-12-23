@@ -10,13 +10,16 @@ import os
 import sqlite3
 import stat
 import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
+from utils import replace_with_retry
 from webapp import (
     control as control_mod,
     db_predicates,
@@ -26,7 +29,26 @@ from webapp import (
 from webapp.tasks import check_not_frozen
 
 log = logging.getLogger("webui.people")
-router = APIRouter(prefix="/api/people", tags=["people"])
+
+
+class _PeopleRoute(APIRoute):
+    """Повреждённая база — понятная фраза на любом адресе вместо ошибки 500."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def guarded(request):
+            try:
+                return await handler(request)
+            except sqlite3.DatabaseError as exc:
+                if not is_damaged_db(exc):
+                    raise
+                raise HTTPException(status_code=503, detail=DB_DAMAGED_TEXT) from exc
+
+        return guarded
+
+
+router = APIRouter(prefix="/api/people", tags=["people"], route_class=_PeopleRoute)
 
 PEOPLE_AVAILABLE: bool = True
 PEOPLE_UNAVAILABLE_REASON: str = ""
@@ -36,7 +58,6 @@ try:
     import sorter.webapp.manager as mgr_mod
     from sorter import paths
     from sorter.clustering import (
-        find_age_bridge_candidates,
         ignore_person_action,
         list_person_faces_outlier_first,
         merge_persons_action,
@@ -49,8 +70,11 @@ try:
     )
     from sorter.clustering.studio import _UNSET as _STUDIO_UNSET
     from sorter.organizer import SortOptions, build_sort_plan
+    from sorter.organizer.planner import confirm_hardlinks
     from sorter.state import SorterState
     from sorter.utils import (
+        DB_DAMAGED_TEXT,
+        is_damaged_db,
         is_path_inside,
         is_symlink_or_junction,
         path_key,
@@ -511,15 +535,52 @@ def api_people_task_stop():
     return {"ok": True, "stopping": _mgr().stop()}
 
 
+def _set_broken_db_aside() -> None:
+    """Повреждённую базу не удаляем, а откладываем под свободным именем: в ней журнал сортировок."""
+    db = Path(paths.DB_FILE)
+    parts = ("-wal", "-shm", "")  # чужой -wal рядом с новой базой испортил бы и её, поэтому он первый
+    n = 1
+    while True:
+        aside = db.with_name(f"{db.stem}.broken{n if n > 1 else ''}{db.suffix}")
+        if not any(os.path.lexists(f"{aside}{part}") for part in parts):
+            break
+        n += 1
+    renamed: list[str] = []
+    try:
+        for part in parts:
+            if os.path.lexists(f"{db}{part}"):
+                replace_with_retry(f"{db}{part}", f"{aside}{part}")
+                renamed.append(part)
+    except OSError:
+        for part in renamed:  # базу держит другая программа: возвращаем её журнал на место
+            with suppress(OSError):
+                os.replace(f"{aside}{part}", f"{db}{part}")
+        raise
+    log.warning("Повреждённая база сортировки по людям отложена: %s", aside)
+
+
 @router.post("/reset")
 def api_people_reset():
     with _studio_lock:
         _ensure_not_running_for_studio()
-        with SorterState(paths.DB_FILE) as state:
-            state.clear_all()
+        try:
+            with SorterState(paths.DB_FILE) as state:
+                state.clear_all()
+        except sqlite3.DatabaseError as exc:
+            if not is_damaged_db(exc):
+                raise
+            try:
+                _set_broken_db_aside()
+            except OSError as move_exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Повреждённую базу держит другая программа: закройте её и нажмите ещё раз",
+                ) from move_exc
+            with SorterState(paths.DB_FILE):
+                pass
         _clear_cache_dir_files(paths.CROPS_DIR)
         _clear_cache_dir_files(paths.THUMBS_DIR)
-        _mgr().invalidate_age_bridge_cache()
+        _mgr().forget_result()
         _mgr().add_event("info", "База индекса и кеш кропов очищены (исходные фото не затронуты)")
     return {"ok": True}
 
@@ -724,7 +785,7 @@ def api_people_age_bridges(top_k: Annotated[int, Query(ge=1, le=200)] = 25):
     if not PEOPLE_AVAILABLE or not paths.DB_FILE.exists():
         return {"items": []}
     with SorterState(paths.DB_FILE) as state:
-        candidates = find_age_bridge_candidates(state, top_k=top_k)
+        candidates = _mgr().age_bridges(state)[:top_k]
     return {"items": [c.to_dict() for c in candidates]}
 
 
@@ -822,6 +883,8 @@ def _read_people_rel_path(sql: str, row_id: int) -> str | None:
         row = conn.execute(sql, (row_id,)).fetchone()
         return str(row[0] or "") if row is not None else None
     except sqlite3.Error as exc:
+        if is_damaged_db(exc):
+            raise
         raise HTTPException(status_code=503, detail="База сортировки по людям временно занята") from exc
     finally:
         if conn is not None:
@@ -868,6 +931,7 @@ def api_people_plan_preview(payload: PlanPreviewPayload | None = None):
         options = _build_sort_options_from_payload(req)
         with SorterState(paths.DB_FILE) as state:
             plan = build_sort_plan(state, options)
+        confirm_hardlinks(plan)  # место на диске в предпросмотре — такое, какое понадобится на деле
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     summary = plan.to_summary_dict()
@@ -885,7 +949,11 @@ def api_people_sort_start(payload: SortStartPayload | None = None):
             _check_move_safe()
         try:
             options = _build_sort_options_from_payload(req)
-            _mgr().start_sort(options, allow_move=req.allow_move)
+            _mgr().start_sort(
+                options,
+                allow_move=req.allow_move,
+                before_start=_check_move_safe if req.allow_move else None,
+            )
         except mgr_mod.TaskBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
@@ -912,7 +980,11 @@ def api_people_resume_run(run_id: int, payload: ResumeRunPayload | None = None):
         if req.allow_move:
             _check_move_safe()
         try:
-            _mgr().start_resume(run_id, allow_move=req.allow_move)
+            _mgr().start_resume(
+                run_id,
+                allow_move=req.allow_move,
+                before_start=_check_move_safe if req.allow_move else None,
+            )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except mgr_mod.TaskBusyError as exc:
@@ -929,7 +1001,7 @@ def api_people_rollback_run(run_id: int):
         check_not_frozen()
         _check_move_safe()
         try:
-            _mgr().start_rollback(run_id)
+            _mgr().start_rollback(run_id, before_start=_check_move_safe)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except mgr_mod.TaskBusyError as exc:

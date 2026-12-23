@@ -6,6 +6,7 @@ import logging
 import math
 import struct
 import threading
+from itertools import islice
 from typing import Any
 
 from PIL import Image
@@ -25,6 +26,9 @@ except ImportError as _av_exc:
 
 _FALLBACK_MAX_FRAMES = 4
 _FALLBACK_DECODE_LIMIT = 300
+MAX_FRAME_SIDE = 1920
+_SEEK_PACKET_LIMIT = 600  # дальше ключевой кадр после перемотки не ищем
+_SEEK_MAX_MISSES = 3
 
 
 def _snap_rotation_cw(angle_deg: float) -> int:
@@ -173,6 +177,75 @@ def _stream_fps(stream: Any) -> float:
     return 25.0
 
 
+def _frame_to_image(frame: Any, stream: Any, stream_rot: int) -> Image.Image:
+    """Кадр в RGB: не больше MAX_FRAME_SIDE по длинной стороне и не на боку."""
+    rot_cw = stream_rot if stream_rot else get_stream_rotation_cw(stream, frame)
+    scale = MAX_FRAME_SIDE / max(frame.width, frame.height, 1)
+    if scale < 1.0:  # 60 кадров 4K — полтора гигабайта памяти, 8K — шесть
+        frame = frame.reformat(
+            width=max(2, round(frame.width * scale)), height=max(2, round(frame.height * scale))
+        )
+    img = frame.to_image()
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return apply_rotation_cw(img, rot_cw) if rot_cw else img
+
+
+def _frames_by_seeking(
+    container: Any,
+    stream: Any,
+    *,
+    duration_sec: float,
+    max_frames: int,
+    stop_event: threading.Event | None,
+) -> list[tuple[int, Image.Image]]:
+    """Перематывает к max_frames местам ролика и берёт там по ключевому кадру, не читая остальное.
+
+    Пустой список — перемотка в этом файле не работает, нужно читать подряд.
+    """
+    frames: list[tuple[int, Image.Image]] = []
+    fps = _stream_fps(stream)
+    stream_rot = get_stream_rotation_cw(stream)
+    start = int(getattr(stream, "start_time", None) or 0)
+    last_pts: int | None = None
+    misses = 0
+
+    for i in range(max_frames):
+        if stop_event is not None and stop_event.is_set():
+            raise CancelledError("Извлечение кадров видео остановлено пользователем")
+        target_sec = duration_sec * i / max_frames
+        decoded: list[Any] = []
+        try:
+            container.seek(start + int(target_sec / stream.time_base), stream=stream)
+            packets = islice(container.demux(stream), _SEEK_PACKET_LIMIT)
+            packet = next((p for p in packets if p.is_keyframe), None)
+            if packet is not None:
+                pts = packet.pts if packet.pts is not None else packet.dts
+                if pts is not None and last_pts is not None and pts <= last_pts:
+                    continue  # ключевые кадры в ролике реже: этот уже взят
+                # H.264 и HEVC придерживают кадр в ожидании следующих: decode(None) его отдаёт
+                decoded = packet.decode() or stream.codec_context.decode(None)
+                last_pts = pts
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Перемотка к %.1f с не удалась: %s", target_sec, exc)
+        if not decoded:
+            misses += 1
+            if misses >= _SEEK_MAX_MISSES:
+                return []
+            continue
+        misses = 0
+        ts = _frame_time_sec(decoded[0], stream, int(target_sec * fps), fps)
+        frame_ms = max(0, int(round(ts * 1000.0)))
+        if frames and frame_ms <= frames[-1][0]:
+            frame_ms = frames[-1][0] + 1
+        frames.append((frame_ms, _frame_to_image(decoded[0], stream, stream_rot)))
+
+    spread_ms = frames[-1][0] - frames[0][0] if frames else 0
+    if len(frames) < min(_FALLBACK_MAX_FRAMES, max_frames) or spread_ms < duration_sec * 500.0:
+        return []
+    return frames
+
+
 def _decode_pass(
     video_path: str,
     *,
@@ -181,6 +254,7 @@ def _decode_pass(
     max_frames: int,
     max_decoded_frames: int | None,
     stop_event: threading.Event | None,
+    seek: bool = False,
 ) -> tuple[list[tuple[int, Image.Image]], float | None, bool]:
     frames: list[tuple[int, Image.Image]] = []
     duration_sec: float | None = None
@@ -194,6 +268,27 @@ def _decode_pass(
         duration_sec = _extract_duration_sec(container, stream)
         fps = _stream_fps(stream)
         stream_rot = get_stream_rotation_cw(stream)
+        if duration_sec and max_decoded_frames is None and duration_sec > step_sec * max_frames:
+            step_sec = duration_sec / max_frames  # кадры по всему ролику
+            if seek:  # длинный ролик — это гигабайты: читаем только нужные места
+                frames = _frames_by_seeking(
+                    container,
+                    stream,
+                    duration_sec=duration_sec,
+                    max_frames=max_frames,
+                    stop_event=stop_event,
+                )
+                if frames:
+                    return frames, duration_sec, True
+                log.info("Перемотка не помогла, читаю ролик целиком: %s", video_path)
+                return _decode_pass(
+                    video_path,
+                    nonkey_only=nonkey_only,
+                    step_sec=step_sec,
+                    max_frames=max_frames,
+                    max_decoded_frames=max_decoded_frames,
+                    stop_event=stop_event,
+                )
 
         if nonkey_only:
             try:
@@ -214,12 +309,7 @@ def _decode_pass(
             if last_ts is not None and (ts - last_ts) < (step_sec - 1e-6):
                 continue
 
-            rot_cw = stream_rot if stream_rot else get_stream_rotation_cw(stream, frame)
-            img = frame.to_image()
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-            if rot_cw:
-                img = apply_rotation_cw(img, rot_cw)
+            img = _frame_to_image(frame, stream, stream_rot)
 
             frame_ms = max(0, int(round(ts * 1000.0)))
             if frames and frame_ms <= frames[-1][0]:
@@ -258,6 +348,7 @@ def extract_video_keyframes(
         max_frames=eff_max,
         max_decoded_frames=None,
         stop_event=stop_event,
+        seek=True,
     )
     if not has_video_stream:
         return [], None

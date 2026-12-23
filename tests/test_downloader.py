@@ -10,6 +10,7 @@ import requests
 import requests.adapters
 import yadisk
 
+import webapp.queue_db
 from downloader import (
     DownloadJob,
     _download_one,
@@ -226,7 +227,23 @@ def test_makedirs_failure_becomes_failed_result_not_exception(tmp_path, monkeypa
         str(tmp_path),
     )
     assert res.status == "failed"
-    assert (res.error or "").startswith("local_disk |")
+    assert (res.error or "").startswith("local_file |")  # занято одно место, а не весь диск
+
+
+@pytest.mark.parametrize("folder", ["Фото", "Фото/Лето/Море"])
+def test_file_in_place_of_a_folder_is_named_and_explained(tmp_path, folder):
+    """На месте нужной папки лежит файл человека. Для вложенной папки Windows отвечает «путь не
+    найден», как про отключённый диск: десять таких файлов останавливали всё скачивание."""
+    mine = tmp_path / "Фото"
+    mine.write_bytes(b"my file")
+    res = _download_one(DownloadJob(remote_path=f"disk:/{folder}/a.jpg", size=4, md5=None),
+                        FakeClient(), str(tmp_path))
+    assert (res.status, res.error) == ("failed", f"local_file | на месте папки лежит файл: {mine}")
+    assert mine.read_bytes() == b"my file"
+    # В «Подробностях» — что сделать, а не «слишком длинное имя»
+    text = webapp.queue_db.reason_text(res.error)
+    assert "переименуйте" in text and "«Повторить не скачавшиеся»" in text
+    assert "длинное имя" in webapp.queue_db.reason_text("local_file | OSError: File name too long")
 
 
 def test_wait_policy_sleeps_a_minute_on_429():
@@ -417,6 +434,115 @@ def test_foreign_file_in_place_is_not_overwritten(tmp_path):
     assert target.read_bytes() == b"work contract"
     assert Path(res.local_path).read_bytes() == b"other contract"
     assert Path(res.local_path).parent == target.parent
+
+
+@pytest.mark.parametrize("dated", [1_600_000_000.0, None])
+@pytest.mark.parametrize("mtime", [1_500_000_000.0, 1_790_000_000.0])
+def test_file_that_is_not_our_untouched_copy_is_set_aside(tmp_path, dated, mtime):
+    """Файл скачан раньше, а на Диске вышла новая версия. На его месте — правка человека или, если
+    папку скачивания сменили, его собственный файл: раньше новая версия молча его затирала."""
+    target = tmp_path / "Документы" / "Договор.docx"
+    target.parent.mkdir()
+    target.write_bytes(b"my edits")
+    os.utime(target, (mtime, mtime))
+    job = DownloadJob(remote_path="disk:/Документы/Договор.docx", size=11, md5=None,
+                      downloaded_at="2026-09-01T10:00:00")
+    job.dated = dated
+    res = _download_one(job, FakeClient(payload=b"new version"), str(tmp_path))
+    assert (res.status, res.local_path) == ("downloaded", str(target))
+    assert target.read_bytes() == b"new version"
+    assert (tmp_path / "_заменённые" / "Документы" / "Договор.docx").read_bytes() == b"my edits"
+
+
+@pytest.mark.parametrize("dated,mtime", [(1_600_000_000.0, 1_600_000_000.0), (None, None)])
+def test_our_untouched_copy_is_replaced_without_leftovers(tmp_path, dated, mtime):
+    from utils import utc_ts
+
+    target = tmp_path / "Договор.docx"
+    target.write_bytes(b"old")
+    done = "2026-09-01T10:00:00"
+    when = mtime or utc_ts(done) - 2  # без даты Яндекса у копии — время самого скачивания
+    os.utime(target, (when, when))
+    job = DownloadJob(remote_path="disk:/Договор.docx", size=11, md5=None, downloaded_at=done)
+    job.dated = dated
+    res = _download_one(job, FakeClient(payload=b"new version"), str(tmp_path))
+    assert res.status == "downloaded" and target.read_bytes() == b"new version"
+    assert os.listdir(tmp_path) == ["Договор.docx"]
+
+
+@pytest.mark.parametrize("leftover", [False, True])
+def test_two_files_for_one_name_are_both_kept(tmp_path, monkeypatch, leftover):
+    """«IMG.JPG» и «img.jpg» — разные файлы Диска, но один файл для флешки exFAT, и два потока качают
+    их одновременно. Раньше второй затирал первого, а в базе скачанными значились оба. То же —
+    если на месте лежит пустой файл, оставленный обрывом прежней версии."""
+    import itertools
+    import threading
+
+    import downloader
+
+    place = tmp_path / "img.jpg"
+    if leftover:
+        place.write_bytes(b"")
+    both = threading.Barrier(2, timeout=5)
+    numbers = itertools.count()
+    # У настоящей пары пути разные, а с ними и временные файлы
+    monkeypatch.setattr(downloader, "part_path_for", lambda path: f"{path}.{next(numbers)}.tmp")
+    step = "_is_leftover" if leftover else "_download_with_retry"
+    real = getattr(downloader, step)
+
+    def together(*args):
+        got = real(*args)
+        both.wait()  # дальше оба потока видят одно и то же: место свободно (или на нём пустой файл)
+        return got
+
+    monkeypatch.setattr(downloader, step, together)
+    results = []
+
+    def run(name, payload):
+        results.append(_download_one(
+            DownloadJob(remote_path=name, size=len(payload), md5=None, local_path=str(place)),
+            FakeClient(payload=payload), str(tmp_path)))
+
+    threads = [threading.Thread(target=run, args=pair)
+               for pair in (("disk:/IMG.JPG", b"first"), ("disk:/img.jpg", b"second"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert [r.status for r in results] == ["downloaded", "downloaded"], [r.error for r in results]
+    saved = {r.job.remote_path: Path(r.local_path).read_bytes() for r in results}
+    assert saved == {"disk:/IMG.JPG": b"first", "disk:/img.jpg": b"second"}
+
+
+def test_comparing_a_big_leftover_does_not_hold_up_other_files(tmp_path, monkeypatch):
+    """Оборванный файл на месте сравнивается со скачанным целиком, а это бывают гигабайты: другие
+    потоки в это время кладут свои файлы на место."""
+    import threading
+
+    import downloader
+
+    (tmp_path / "video.mp4").write_bytes(b"vi")  # начало файла, оставленное обрывом
+    comparing, others_done = threading.Event(), threading.Event()
+    real = downloader._is_leftover
+
+    def slow(existing, fresh):
+        comparing.set()
+        assert others_done.wait(5), "остальные потоки ждали конца сравнения"
+        return real(existing, fresh)
+
+    monkeypatch.setattr(downloader, "_is_leftover", slow)
+    big = []
+    thread = threading.Thread(target=lambda: big.append(_download_one(
+        DownloadJob(remote_path="disk:/video.mp4", size=5, md5=None), FakeClient(payload=b"video"), str(tmp_path))))
+    thread.start()
+    assert comparing.wait(5)
+    small = _download_one(DownloadJob(remote_path="disk:/a.jpg", size=5, md5=None),
+                          FakeClient(payload=b"photo"), str(tmp_path))
+    others_done.set()
+    thread.join(20)
+    assert (small.status, big[0].status, big[0].error) == ("downloaded", "downloaded", None)
+    assert (tmp_path / "video.mp4").read_bytes() == b"video"
+    assert sorted(os.listdir(tmp_path)) == ["a.jpg", "video.mp4"]
 
 
 def test_downloaded_file_keeps_the_disk_modification_time(tmp_path):

@@ -118,9 +118,14 @@ def _token_data(cli) -> dict:
             "photo_unlim": acc["photo_unlim"], "login": acc["login"], "account": acc}
 
 
+def token_given(token: str) -> bool:
+    """Ключ вписан: строка не пустая и это не образец из .env.example."""
+    return bool(token) and not token.startswith("AQAAA_paste")
+
+
 def _probe_token(token: str) -> dict:
     """Проверяет токен у Яндекса напрямую, не читая и не меняя глобальный кэш."""
-    if not token or token.startswith("AQAAA_paste"):
+    if not token_given(token):
         return {"ok": False, "msg": "Токен не задан"}
     try:
         # Человек ждёт ответа (первый экран, «Сохранить мои файлы», отчёт): короткие таймауты.
@@ -143,7 +148,7 @@ def _probe_token(token: str) -> dict:
 
 
 def check_token(token: str) -> dict:
-    if not token or token.startswith("AQAAA_paste"):
+    if not token_given(token):
         return {"ok": False, "msg": "Токен не задан"}
     # Кэш + single-flight — не дёргать Яндекс параллельно и каждые 1.5 сек!
     while True:

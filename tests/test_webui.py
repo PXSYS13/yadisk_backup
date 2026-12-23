@@ -487,6 +487,42 @@ def test_clear_endpoints_work_with_real_task_objects(tmp_path, monkeypatch):
     assert client.post("/api/unlim/clear").json()["ok"] is True
 
 
+@pytest.mark.parametrize("source,whose", [("disk", "Диска"), ("unlim", "Безлимита")])
+def test_forgetting_one_list_says_that_everything_stopped(monkeypatch, source, whose):
+    """Спасение у Диска и Безлимита одно: «Забыть список» одного молча останавливал и скачивание другого."""
+    r = webapp.rescue.Rescue()
+    running = [True]
+    monkeypatch.setattr(r, "is_running", lambda: running[0])
+    monkeypatch.setattr(r, "stop", lambda: (running.__setitem__(0, False), "Остановлено"))
+    monkeypatch.setattr(webapp.rescue, "rescue", r)
+    client = TestClient(webui.app, headers={"Host": "localhost:8000"})
+    res = client.post(f"/api/{source}/clear").json()
+    assert res["ok"] and res["stopped"] is True
+    assert res["msg"].startswith(f"Список файлов {whose} забыт, скачивание остановлено.")
+    assert "«Сохранить мои файлы»" in res["msg"]
+    again = client.post(f"/api/{source}/clear").json()
+    assert again["ok"] and again["stopped"] is False and "остановлено" not in again["msg"]
+
+
+@pytest.mark.parametrize("what", ["organize_moving", "verify_running", "clean_running"])
+def test_start_is_refused_when_files_got_busy_during_the_key_check(monkeypatch, what):
+    """Яндекс проверяет ключ до полминуты; за это время в соседней вкладке начинали сортировку, проверку
+    файлов или чистку, и скачивание запускалось поверх них."""
+    busy, started = [], []
+    monkeypatch.setattr(webapp.control, what, lambda *a: bool(busy))
+
+    def slow_key_check(do_disk, do_unlim):
+        busy.append(1)
+        return {"error": "", "notes": [], "run_disk": True, "run_unlim": False, "token": {"ok": True}}
+
+    monkeypatch.setattr(webapp.access, "preflight_sources", slow_key_check)
+    monkeypatch.setattr(webapp.rescue.rescue, "start", lambda **kw: started.append(kw) or (True, "ok"))
+    res = TestClient(webui.app, headers={"Host": "localhost:8000"}).post("/api/rescue/start").json()
+    expected = {"organize_moving": webapp.control.ORGANIZE_BUSY, "verify_running": webapp.control.VERIFY_BUSY,
+                "clean_running": webapp.control.CLEAN_BUSY}[what]
+    assert busy and not started and res == {"ok": False, "msg": expected}
+
+
 def test_task_manager_prefix_helpers(monkeypatch):
     class AliveTask:
         def __init__(self):

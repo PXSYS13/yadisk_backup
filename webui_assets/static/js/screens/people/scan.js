@@ -68,7 +68,7 @@
               <b class="num" id="ppl-progress-pct">0%</b>
             </div>
 
-            <progress id="ppl-progress-bar" class="ppl-progress" value="0" max="100"></progress>
+            <progress id="ppl-progress-bar" aria-label="Прогресс поиска лиц" class="ppl-progress" value="0" max="100"></progress>
             <p class="tiny ppl-current-file" id="ppl-current-file"></p>
 
             <div class="ppl-kpis" id="ppl-kpis"></div>
@@ -186,7 +186,7 @@
     App.html(
       byId('ppl-kpis'),
       `<div class="ppl-kpi"><span class="ppl-kpi-label">Фото</span><b class="ppl-kpi-val num">${fmt.num(stats.photos || 0)}</b><span class="ppl-kpi-sub">обработано ${fmt.num(stats.scanned || 0)}</span></div>` +
-        `<div class="ppl-kpi"><span class="ppl-kpi-label">Видео</span><b class="ppl-kpi-val num">${fmt.num(stats.videos || 0)}</b><span class="ppl-kpi-sub">${esc(fmt.bytes(stats.total_bytes || 0))}</span></div>` +
+        `<div class="ppl-kpi"><span class="ppl-kpi-label">Видео</span><b class="ppl-kpi-val num">${fmt.num(stats.videos || 0)}</b><span class="ppl-kpi-sub">вместе с фото ${esc(fmt.bytes(stats.total_bytes || 0))}</span></div>` +
         `<div class="ppl-kpi"><span class="ppl-kpi-label">Лиц</span><b class="ppl-kpi-val num">${fmt.num(stats.faces_active || 0)}</b><span class="ppl-kpi-sub">назначено ${fmt.num(stats.faces_assigned || 0)}</span></div>` +
         `<div class="ppl-kpi ok"><span class="ppl-kpi-label">Людей</span><b class="ppl-kpi-val num">${fmt.num(stats.persons_total || 0)}</b><span class="ppl-kpi-sub">названо ${fmt.num(stats.persons_named || 0)}</span></div>` +
         `<div class="ppl-kpi${stats.errors > 0 ? ' err' : ''}"><span class="ppl-kpi-label">Ошибок</span><b class="ppl-kpi-val num">${fmt.num(stats.errors || 0)}</b><span class="ppl-kpi-sub">чтения медиа</span></div>`
@@ -245,7 +245,7 @@
         const next = packEl.value || 'antelopev2';
         packEl.disabled = true;
         try {
-          const res = await App.api.post('/api/people/settings', { model_pack: next });
+          const res = await P.saveSettings({ model_pack: next });
           s.dirtyFields.delete('model_pack');
           if (!res.ok) {
             packEl.value = prev;
@@ -268,7 +268,7 @@
         const next = !!gpuEl.checked;
         gpuEl.disabled = true;
         try {
-          const res = await App.api.post('/api/people/settings', { prefer_gpu: next });
+          const res = await P.saveSettings({ prefer_gpu: next });
           s.dirtyFields.delete('prefer_gpu');
           if (!res.ok) {
             gpuEl.checked = prev;
@@ -317,7 +317,7 @@
         byId('ppl-src').value = dlDir;
         s.dirtyFields.delete('source_dir');
         P.invalidatePlan();
-        const res = await App.api.post('/api/people/settings', { source_dir: dlDir });
+        const res = await P.saveSettings({ source_dir: dlDir });
         await P.refreshPeopleStatus(true);
         if (res.ok) App.toast('Подставлена папка скачивания', 'ok');
         return res;
@@ -332,7 +332,7 @@
       async () => {
         const s1 = P.collectStep1Settings();
         if (!s1.source_dir) return { ok: false, error: 'Укажите папку с фотографиями и видео' };
-        const cfgRes = await App.api.post('/api/people/settings', s1);
+        const cfgRes = await P.saveSettings(s1);
         if (!cfgRes.ok) return cfgRes;
         const res = await App.api.post('/api/people/scan/start', {
           source_dir: s1.source_dir,

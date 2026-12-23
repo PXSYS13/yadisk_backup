@@ -106,23 +106,26 @@ def test_broken_folder_setting_means_whole_disk(raw):
 def test_rows_removed_by_selection_get_fresh_size_and_md5_but_stay_skipped(tmp_path):
     with State(str(tmp_path / "state.db")) as st:
         st.mark_pending_batch([("disk:/A/x.jpg", 1, "a" * 32), ("disk:/B/y.jpg", 1, "b" * 32),
-                               ("disk:/C/z.jpg", 1, "e" * 32)])
+                               ("disk:/C/z.jpg", 1, "e" * 32), ("disk:/C/same.jpg", 1, "e" * 32)])
         conn = st._conn()
         conn.execute("UPDATE files SET status='skipped', error=? WHERE remote_path='disk:/A/x.jpg'",
                      (FOLDER_SKIP_MARKER,))
         conn.execute("UPDATE files SET status='skipped', error=NULL WHERE remote_path='disk:/B/y.jpg'")
         conn.execute("UPDATE files SET status='skipped', error='duplicate (md5 match)' "
-                     "WHERE remote_path='disk:/C/z.jpg'")
+                     "WHERE remote_path LIKE 'disk:/C/%'")
         st.mark_pending_batch([("disk:/A/x.jpg", 5, "c" * 32), ("disk:/B/y.jpg", 5, "d" * 32),
-                               ("disk:/C/z.jpg", 5, "f" * 32)])
+                               ("disk:/C/z.jpg", 5, "f" * 32), ("disk:/C/same.jpg", 1, "e" * 32)])
         rows = {r["remote_path"]: r for r in conn.execute("SELECT * FROM files")}
     assert (rows["disk:/A/x.jpg"]["status"], rows["disk:/A/x.jpg"]["size"]) == ("skipped", 5)
     assert rows["disk:/A/x.jpg"]["md5"] == "c" * 32
     # Уже лежавший на месте файл изменился на Диске — это та же скачанная копия: качаем новую версию
     assert (rows["disk:/B/y.jpg"]["status"], rows["disk:/B/y.jpg"]["size"]) == ("pending", 5)
     assert rows["disk:/B/y.jpg"]["md5"] == "d" * 32
-    # Дубликат не трогаем
-    assert (rows["disk:/C/z.jpg"]["size"], rows["disk:/C/z.jpg"]["md5"]) == (1, "e" * 32)
+    # Дубль с прежним содержимым не трогаем
+    assert (rows["disk:/C/same.jpg"]["status"], rows["disk:/C/same.jpg"]["error"]) == ("skipped", "duplicate (md5 match)")
+    # Содержимое дубля сменилось — это уже другой файл, и его копии нет нигде: качаем
+    z = rows["disk:/C/z.jpg"]
+    assert (z["status"], z["error"], z["size"], z["md5"]) == ("pending", None, 5, "f" * 32)
 
 
 # ── downloader: обход выбранных папок и общих папок ─────────────────────────
@@ -244,7 +247,7 @@ class EndlessFlat(FakeDisk):
         self.calls += 1
         if self.calls > 100:
             pytest.fail("плоский список крутится бесконечно")  # BaseException: scan_tree её не проглотит
-        k = offset // limit
+        k = round(offset / limit)
         return iter(self.flat[offset:offset + limit] if k < 2 else self.tail(k))
 
 
@@ -311,6 +314,102 @@ def test_flat_list_of_whole_pages_ends_on_the_empty_page_without_walking_folders
     got, st, _counted = _scan_counting(disk)
     assert got == (2 * PAGE, 2 * PAGE)
     assert "disk:/A" not in disk.listed
+
+
+def _drain(disk, page_size):
+    """Пути плоского списка — так, как их отдаёт сбор."""
+    return [f.path for f in downloader._iter_files(disk, page_size=page_size)]
+
+
+@pytest.mark.parametrize("deleted", [1, 3, 37, 230])
+def test_files_deleted_during_the_listing_do_not_hide_others(deleted):
+    """Пока идёт сбор, с Диска удаляют уже присланные файлы, и список сдвигается. Раньше на стыке
+    страниц молча пропадало столько же ещё не присланных файлов."""
+    files = [_file(f"disk:/A/{i:04d}.jpg") for i in range(1000)]
+
+    class Shrinking(FakeDisk):
+        calls = 0
+
+        def get_files(self, offset=0, limit=200, max_items=None, **kw):
+            self.calls += 1
+            if self.calls == 5:
+                del self.flat[:deleted]
+            return iter(self.flat[offset:offset + limit])
+
+    got = _drain(Shrinking({}, flat=list(files)), 100)
+    assert sorted(got) == [f.path for f in files]  # все, и каждый один раз
+
+
+def test_same_names_in_a_new_order_at_a_page_border_are_not_lost():
+    """Порядок одноимённых файлов (cover.jpg в каждой папке) Яндекс не обещает: на стыке страниц
+    часть группы приходила дважды, а часть — ни разу. Сбор при этом не делает лишних запросов."""
+    files = [_file(f"disk:/A/{i:04d}.jpg") for i in range(300)]
+
+    class Reshuffled(FakeDisk):
+        calls = 0
+
+        def get_files(self, offset=0, limit=200, max_items=None, **kw):
+            self.calls += 1
+            order = list(self.flat)
+            if self.calls % 2 == 0:
+                order[98:102] = reversed(order[98:102])
+            return iter(order[offset:offset + limit])
+
+    disk = Reshuffled({}, flat=files)
+    got = _drain(disk, 100)
+    assert sorted(got) == [f.path for f in files]
+    assert disk.calls == 4  # 0, 95, 190 и 285: отступать не пришлось
+
+
+def test_big_disk_with_many_unstable_borders_is_not_sent_to_the_slow_walk():
+    """На большом Диске и сдвигов больше: запас отступлений растёт вместе со списком. С постоянным
+    пределом такой Диск ушёл бы в обход папок, а он в сотни раз медленнее."""
+    files = [_file(f"disk:/A/{i:05d}.jpg") for i in range(6000)]
+
+    class Unstable(FakeDisk):
+        top = shifts = borders = 0
+
+        def get_files(self, offset=0, limit=200, max_items=None, **kw):
+            page = self.flat[offset:offset + limit]
+            if offset > self.top:
+                self.top = offset
+                self.borders += 1
+                if self.borders % 6 == 0 and len(page) == limit:
+                    self.shifts += 1
+                    page = page[::-1]  # первым пришёл ещё не известный файл
+            return iter(page)
+
+    disk = Unstable({}, flat=files)
+    got = _drain(disk, 20)
+    assert sorted(got) == [f.path for f in files]
+    assert disk.shifts > downloader.SCAN_STEPS_BACK
+
+
+@pytest.mark.parametrize("answer", [
+    pytest.param(lambda n, old: [_file(f"disk:/new/{n}-{i}.jpg") for i in range(len(old))], id="всегда незнакомые"),
+    pytest.param(lambda n, old: [], id="пусто"),
+    pytest.param(lambda n, old: [_file(f"disk:/new/{n}-{i}.jpg") for i in range(len(old))] if n % 2 else old,
+                 id="через раз незнакомые"),
+    pytest.param(lambda n, old: [_file(f"disk:/new/{n}.jpg"), *old[1:]] if n % 2
+                 else [*old[:-1], _file(f"disk:/new/{n}.jpg")], id="по одному новому"),
+])
+def test_listing_always_ends(answer):
+    """Что бы Яндекс ни отвечал после первой страницы, сбор кончается, а не кружит сутками."""
+    files = [_file(f"disk:/A/{i}.jpg") for i in range(40)]
+
+    class Stubborn(FakeDisk):
+        calls = 0
+
+        def get_files(self, offset=0, limit=200, max_items=None, **kw):
+            self.calls += 1
+            if self.calls > 1000:
+                pytest.fail("плоский список крутится бесконечно")
+            return iter(self.flat[:limit] if offset == 0 else answer(self.calls, self.flat[:limit]))
+
+    disk = Stubborn({}, flat=files)
+    with pytest.raises(downloader.RepeatedPages):
+        _drain(disk, 40)
+    assert disk.calls <= 4 * downloader.SCAN_STEPS_BACK
 
 
 def test_shared_folder_check_failure_does_not_break_the_scan():

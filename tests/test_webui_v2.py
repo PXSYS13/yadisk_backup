@@ -1,6 +1,7 @@
 """Эндпоинты интерфейса 2.0: настройки, запуск, повтор, списки нескачанного, папки, токен."""
 
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -172,13 +173,16 @@ def test_open_folder_only_opens_the_download_folder(client, tmp_path, monkeypatc
 
 
 def test_token_snapshot_does_not_block_after_first_check(monkeypatch):
-    calls = []
+    calls, answered = [], []
+    yandex = threading.Event()
 
     def slow(token):
         calls.append(token)
-        time.sleep(0.3)
+        if len(calls) > 1:
+            assert yandex.wait(10)  # Яндекс молчит, пока тест его не «отпустит»
         data = {"ok": True, "login": "x"}
         webapp.access._token_check_cache.update({"token": token, "at": time.time(), "data": data})
+        answered.append(token)
         return data
 
     monkeypatch.setattr(webapp.access, "check_token", slow)
@@ -186,14 +190,14 @@ def test_token_snapshot_does_not_block_after_first_check(monkeypatch):
     monkeypatch.setitem(webapp.access._token_check_cache, "data", None)
     assert webapp.access.token_snapshot("t")["ok"] is True  # первый раз — синхронно
     webapp.access._token_check_cache["at"] = 0  # устарело
-    t0 = time.monotonic()
     assert webapp.access.token_snapshot("t")["ok"] is True  # отдаёт прошлое значение сразу
-    assert time.monotonic() - t0 < 0.2
-    for _ in range(50):
-        if len(calls) == 2:
+    assert len(answered) == 1  # ответа Яндекса не ждали
+    yandex.set()
+    for _ in range(250):
+        if len(answered) == 2:
             break
         time.sleep(0.02)
-    assert len(calls) == 2  # а свежую проверку запустил в фоне
+    assert len(calls) == 2  # проверка прошла в фоне
 
 
 def test_reason_text_plain_language():

@@ -10,9 +10,12 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from utils import repair_env_file
+
 PROJECT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT / ".env"
 # .env читаем раньше всего остального: в нём бывает YADISK_PORT, а порт выбирается при импорте
+repair_env_file(ENV_FILE)  # Блокнот мог сохранить его не в UTF-8
 load_dotenv(ENV_FILE)
 
 DB_FILE = PROJECT / "state.db"

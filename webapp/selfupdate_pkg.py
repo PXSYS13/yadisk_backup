@@ -25,7 +25,13 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 import utils
-from utils import CASE_INSENSITIVE_PATHS, IS_WINDOWS, TELEGRAM_CHANNEL, to_long_path
+from utils import (
+    CASE_INSENSITIVE_PATHS,
+    IS_WINDOWS,
+    TELEGRAM_CHANNEL,
+    atomic_write_text,
+    to_long_path,
+)
 from webapp import paths, updates
 
 log = logging.getLogger("webui")
@@ -43,7 +49,11 @@ DOWNLOAD_DEADLINE_SEC = 300  # весь архив
 PREPARE_TIMEOUT_SEC = 900.0  # общий бюджет времени на uv sync (все 3 варианта)
 MAX_REDIRECTS = 5
 REQUIRED_FILES = ("webui.py", "utils.py", "pyproject.toml", "webapp/__init__.py")
+# Меняются последними: прервётся обновление раньше — лаунчер запустит программу с прежними библиотеками,
+# и webapp/update_recovery.py доставит остальное
+DEPS_FILES = (".python-version", "pyproject.toml", "uv.lock")
 _VERSION_LINE = re.compile(r"""^APP_VERSION\s*=\s*["']([^"'\r\n]+)["']""", re.M)
+_LOCK_VERSION = re.compile(r'name = "yadisk-backup"\nversion = "([^"\n]*)"')  # номер самой программы в uv.lock
 
 BACKUP_DIRNAME = "update_backup"
 KEEP_BACKUPS = 3
@@ -291,6 +301,7 @@ def check_archive(zip_path: Path, current: str | None = None, *, top: str = ZIP_
             raise UpdateError(f"В архиве не та программа: нет файла {missing[0]}. {UNCHANGED}")
         try:
             text = zf.read(files["utils.py"]).decode("utf-8")
+            lock = zf.read(files["uv.lock"]).decode("utf-8") if "uv.lock" in files else ""
         except (zipfile.BadZipFile, OSError, UnicodeDecodeError, EOFError):
             raise UpdateError(broken) from None
     m = _VERSION_LINE.search(text)
@@ -302,6 +313,10 @@ def check_archive(zip_path: Path, current: str | None = None, *, top: str = ZIP_
         raise UpdateError(f"На GitHub сейчас версия {version}, а у вас {current} — обновлять нечего.")
     if expect is not None and version != expect:
         raise UpdateError(f"В архиве версия {version}, а обещана {expect}. Попробуйте позже. {UNCHANGED}")
+    own = _LOCK_VERSION.search(lock.replace("\r\n", "\n"))
+    if own and updates.parse_version(own.group(1)) != parsed:
+        raise UpdateError(f"Версия {version} выпущена с ошибкой: список библиотек в ней остался от версии "
+                          f"{own.group(1)[:20]}. Попробуйте обновить программу позже. {UNCHANGED}")
     return Release(version, files)
 
 
@@ -542,7 +557,7 @@ def plan_install(src: Path, release: Release, project: Path,
     root = os.path.normcase(os.path.realpath(project))
     changes: list[Change] = []
     skipped: list[str] = []
-    for rel in sorted(release.files):
+    for rel in sorted(release.files, key=lambda r: (r in DEPS_FILES, r)):
         if is_protected(rel) or (dl_rel is not None and _under(rel, dl_rel)):
             skipped.append(rel)
             continue
@@ -627,7 +642,8 @@ def _missing_dirs(folder: Path, project: Path) -> list[Path]:
 def _write_manifest(backup: Path, state: str, info: dict) -> None:
     info["state"] = state
     try:
-        (backup / "update.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+        # Со сбросом на диск: после внезапного выключения по этому файлу обновление доводится до конца
+        atomic_write_text(backup / "update.json", json.dumps(info, ensure_ascii=False, indent=1))
     except OSError as e:
         log.warning("обновление: не записал update.json: %s", e)
 

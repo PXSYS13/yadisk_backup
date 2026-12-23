@@ -7,21 +7,21 @@ state.db (таблица files, ключ remote_path) — обычный Дис�
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from state import (
     CATEGORY_SKIP_MARKER,
-    EXCLUDED_MARKERS,
     FOLDER_SKIP_MARKER,
     USER_SKIP_MARKER,
 )
 from unlim_common import DEFERRED_MARKER, RELEASE_IN_PROGRESS_SQL, unlim_tx
-from utils import CATEGORY_LABELS, categorize, sqlite_tx, utc_ts
+from utils import CATEGORY_LABELS, categorize, sqlite_tx, switch_to_wal, utc_ts
 from webapp import paths
 from webapp.db_predicates import connect_ro, connect_rw, db_wal_sig, deferred_sql
 from webapp.listing import LISTING_KEY, parse_listing
@@ -51,6 +51,9 @@ REASON_TEXT = (
     ("rate_limit |", "Яндекс просил обращаться реже"),
     ("auth_expired |", "Доступ устарел — обновите ключ или доступ к Безлимиту"),
     ("local_disk |", "Не удалось записать файл на ваш диск"),
+    # Точнее общего «local_file |», поэтому раньше него: ищется первое совпадение
+    ("local_file | на месте папки", "На месте нужной папки лежит файл с таким же именем: переименуйте его "
+                                    "или перенесите, потом нажмите «Повторить не скачавшиеся»"),
     ("local_file |", "Файл не записать в эту папку: слишком длинное имя или файл больше 4 ГБ для диска FAT32"),
     ("gone |", "Файла больше нет на Диске"),
     ("bad_file |", "Файл пришёл повреждённым"),
@@ -81,13 +84,18 @@ def empty_db_stats() -> dict:
         "bytes_done_real": 0, "bytes_pending": 0,
         "bytes_in_progress": 0, "bytes_failed": 0,
         "bytes_selected_total": 0,
-        "done_10m": 0, "bytes_10m": 0,
+        # За последние 10 минут; first_10m_at — когда скачан первый файл из них (скорость считается от него)
+        "done_10m": 0, "bytes_10m": 0, "first_10m_at": None,
         # Когда последний раз собирали список (см. listing.read_listing); None — не собирали
         "listed_at": None,
+        # Папки внутри Безлимита: их файлы сборщик не берёт (из той же записи о сборе списка)
+        "nested_folders": 0,
         # Отложенные (сервер хранения молчит) — часть pending
         "deferred": 0, "bytes_deferred": 0, "deferred_hosts": 0,
         # Страховочные превью у ещё не скачанных оригиналов
         "previews": 0,
+        # busy — базу держит другая программа, цифры с прошлого удачного чтения; damaged — файл базы повреждён
+        "busy": False, "damaged": False,
     }
 
 
@@ -102,9 +110,25 @@ def invalidate_db_stats_cache(db_file: Path | None = None) -> None:
                 _DB_STATS_CACHE.pop(k, None)
 
 
+class _Counted(NamedTuple):
+    """Посчитанное раньше. Подсчёт по всей базе дорогой, поэтому у него свои подпись и время."""
+    sig: tuple[Any, ...]     # каким был файл базы (db_wal_sig)
+    at: float
+    data: dict
+    full_sig: tuple[Any, ...]
+    full_at: float
+    full_sec: float          # сколько занял подсчёт по всей базе
+
+
 _DB_STATS_LOCK = threading.Lock()
-_DB_STATS_CACHE: dict[tuple[str, str, str], tuple[tuple[Any, ...], float, dict]] = {}
+_DB_STATS_CACHE: dict[tuple[str, str, str], _Counted] = {}
 _DB_STATS_RATE_TTL = 5.0
+# Пока файлы скачиваются, база меняется к каждому опросу, а подсчёт по 250 000 строк — это 0,2–0,3 с работы.
+# Если он дольше SLOW_COUNT_SEC, интерфейсу хватает нового раз в FULL_COUNT_SEC; небольшие базы считаем всегда
+SLOW_COUNT_SEC = 0.05
+FULL_COUNT_SEC = 4.0
+# Базу держит другая программа: опрос интерфейса ждёт её не полминуты, а столько секунд
+STATUS_DB_TIMEOUT = 2.0
 
 
 def _copy_stats(data: dict) -> dict:
@@ -113,8 +137,17 @@ def _copy_stats(data: dict) -> dict:
     return out
 
 
-def db_stats(db_file: Path, table: str = "files",
-             id_col: str = "remote_path") -> dict:
+def _is_damaged(e: sqlite3.Error) -> bool:
+    """Файл базы повреждён, а не занят: сам он не исправится."""
+    text = str(e).lower()
+    return "malformed" in text or "not a database" in text
+
+
+def db_stats(db_file: Path, table: str = "files", id_col: str = "remote_path", *,
+             timeout: float = 30, working: bool = False) -> dict:
+    """Счётчики базы. working — задачи источника сейчас пишут в базу, а цифры нужны только для показа:
+    у большой базы они бывают старше на FULL_COUNT_SEC (скорость и последние файлы — всегда свежие).
+    Без working цифры точные: по ним спасение решает, всё ли скачано."""
     table = validate_sql_ident(table, ALLOWED_TABLES, "table")
     id_col = validate_sql_ident(id_col, ALLOWED_COLUMNS, "column")
     cache_key = (str(db_file), table, id_col)
@@ -128,113 +161,120 @@ def db_stats(db_file: Path, table: str = "files",
     now = time.monotonic()
     with _DB_STATS_LOCK:
         hit = _DB_STATS_CACHE.get(cache_key)
-        if hit is not None and hit[0] == sig:
-            cached_at, cached_data = hit[1], hit[2]
-            rate_active = bool(cached_data.get("bytes_10m", 0) > 0 or cached_data.get("done_10m", 0) > 0)
-            if not rate_active or (now - cached_at < _DB_STATS_RATE_TTL):
-                return _copy_stats(cached_data)
-    out = empty_db_stats()
+    if hit is not None:
+        recent_enough = (working and hit.full_sec > SLOW_COUNT_SEC and now - hit.full_at < FULL_COUNT_SEC
+                         and hit.full_sig[:2] == sig[:2])  # тот же файл, а не новый после «Забыть список»
+        if hit.full_sig != sig and not recent_enough:
+            hit = None  # база изменилась — считаем заново
+        elif hit.sig == sig:
+            rate_active = bool(hit.data["bytes_10m"] or hit.data["done_10m"])
+            if not rate_active or now - hit.at < _DB_STATS_RATE_TTL:
+                return _copy_stats(hit.data)
     c = None
     try:
-        c = connect_ro(db_file)
-        def_expr = deferred_sql()
-        for r in c.execute(
-            f"SELECT status, ({def_expr}) AS deferred, "
-            f"(COALESCE(error, '') = ?) AS cat_x, (COALESCE(error, '') = ?) AS fold_x, "
-            f"(COALESCE(error, '') = ?) AS user_x, "
-            f"COUNT(*) AS n, COALESCE(SUM(size),0) AS b "
-            f"FROM {table} GROUP BY status, deferred, cat_x, fold_x, user_x",
-            (DEFERRED_MARKER, CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, USER_SKIP_MARKER),
-        ):
-            st = r["status"]
-            n = r["n"]
-            b = r["b"]
-            out[st] = out.get(st, 0) + n
-            out["total"] += n
-            out["bytes_total"] += b
-            if st == "pending":
-                out["bytes_pending"] += b
-                if r["deferred"]:
-                    out["deferred"] += n
-                    out["bytes_deferred"] += b
-            elif st == "in_progress":
-                out["bytes_in_progress"] += b
-            elif st == "failed":
-                out["bytes_failed"] += b
-            elif st == "downloaded":
-                out["bytes_done_real"] += b
-                out["bytes_done"] += b
-            elif st == "skipped":
-                # У Безлимита все skipped — исключённые выбором или забытые (как в file_list.py);
-                # у Диска skipped без маркера исключения — файлы, найденные на диске при докачке
-                if table == "unlim_files" or r["cat_x"] or r["fold_x"] or r["user_x"]:
-                    out["category_skipped"] += n
-                    out["category_skipped_bytes"] += b
-                    if r["fold_x"]:
-                        out["folder_skipped"] += n
-                        out["folder_skipped_bytes"] += b
-                    if r["user_x"]:
-                        out["user_skipped"] += n
-                        out["user_skipped_bytes"] += b
-                else:
-                    out["bytes_done"] += b
-
-        out["bytes_selected_total"] = max(0, out["bytes_total"] - out["category_skipped_bytes"])
-        if out["deferred"]:
-            try:
-                out["deferred_hosts"] = c.execute(
-                    f"SELECT COUNT(DISTINCT storage_host) FROM {table} "
-                    f"WHERE status='pending' AND {def_expr} AND storage_host IS NOT NULL",
-                    (DEFERRED_MARKER,),
-                ).fetchone()[0]
-            except sqlite3.OperationalError:  # старая БД без колонки storage_host
-                pass
-        try:
-            if table == "files":
-                marks = ",".join("?" * len(EXCLUDED_MARKERS))
-                out["previews"] = c.execute(
-                    f"SELECT COUNT(*) FROM files WHERE preview_path IS NOT NULL "
-                    f"AND NOT (status = 'downloaded' OR (status = 'skipped' AND COALESCE(error, '') NOT IN ({marks})))",
-                    EXCLUDED_MARKERS,
-                ).fetchone()[0]
-            else:
-                out["previews"] = c.execute(
-                    f"SELECT COUNT(*) FROM {table} WHERE preview_path IS NOT NULL AND status <> 'downloaded'"
-                ).fetchone()[0]
-        except sqlite3.OperationalError:  # старая БД без колонки preview_path
-            pass
-        # Скорость за последние 10 минут — для оценки времени в мастере плана.
-        # files пишет downloaded_at как 'YYYY-MM-DDTHH:MM:SS', unlim — 'YYYY-MM-DD HH:MM:SS' (оба UTC)
-        rate = c.execute(
-            f"SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM {table} "
-            f"WHERE status='downloaded' AND downloaded_at IS NOT NULL "
-            f"AND replace(downloaded_at, 'T', ' ') >= datetime('now', '-10 minutes')"
-        ).fetchone()
-        out["done_10m"] = rate["n"]
-        out["bytes_10m"] = rate["b"]
-        recent = list(c.execute(
-            f"SELECT {id_col} AS path, status, size, downloaded_at FROM {table} "
-            f"WHERE downloaded_at IS NOT NULL "
-            f"ORDER BY downloaded_at DESC LIMIT 10"
-        ))
-        out["recent"] = [{"path": r["path"], "status": r["status"],
-                          "size": r["size"], "at": utc_ts(r["downloaded_at"])} for r in recent]
-        meta = {"files": "meta", "unlim_files": "unlim_meta"}.get(table)
-        if meta:
-            try:
-                row = c.execute(f"SELECT value FROM {meta} WHERE key = ?", (LISTING_KEY,)).fetchone()
-                rec = parse_listing(row[0]) if row else None
-                out["listed_at"] = rec["at"] if rec else None
-            except sqlite3.OperationalError:  # старая база без служебной таблицы
-                pass
+        c = connect_ro(db_file, timeout=timeout)
+        if hit is not None:
+            out = _copy_stats(hit.data)
+            full = hit[3:]
+        else:
+            t = time.perf_counter()
+            out = _count_all(c, table)
+            full = (sig, time.monotonic(), time.perf_counter() - t)
+        out.update(_count_recent(c, table, id_col))
         with _DB_STATS_LOCK:
-            _DB_STATS_CACHE[cache_key] = (sig, time.monotonic(), _copy_stats(out))
+            _DB_STATS_CACHE[cache_key] = _Counted(sig, time.monotonic(), _copy_stats(out), *full)
         return out
     except sqlite3.Error as e:
-        return {**empty_db_stats(), "recent": [], "error": str(e)}
+        return {**empty_db_stats(), "recent": [], "error": str(e), "damaged": _is_damaged(e)}
     finally:
         if c is not None:
             c.close()
+
+
+def _count_all(c: sqlite3.Connection, table: str) -> dict:
+    """Файлы и байты по состояниям — одним проходом по всей таблице."""
+    out = empty_db_stats()
+    cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+    # Колонок нет в базах старых версий
+    hosts = "COUNT(DISTINCT storage_host)" if "storage_host" in cols else "0"
+    previews = "COUNT(preview_path)" if "preview_path" in cols else "0"
+    for r in c.execute(
+        f"SELECT status, ({deferred_sql()}) AS deferred, "
+        f"(COALESCE(error, '') = ?) AS cat_x, (COALESCE(error, '') = ?) AS fold_x, "
+        f"(COALESCE(error, '') = ?) AS user_x, "
+        f"COUNT(*) AS n, COALESCE(SUM(size),0) AS b, {hosts} AS hosts, {previews} AS previews "
+        f"FROM {table} NOT INDEXED GROUP BY status, deferred, cat_x, fold_x, user_x",
+        (DEFERRED_MARKER, CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, USER_SKIP_MARKER),
+    ):
+        st = r["status"]
+        n = r["n"]
+        b = r["b"]
+        out[st] = out.get(st, 0) + n
+        out["total"] += n
+        out["bytes_total"] += b
+        done = st == "downloaded"
+        if st == "pending":
+            out["bytes_pending"] += b
+            if r["deferred"]:
+                out["deferred"] += n
+                out["bytes_deferred"] += b
+                out["deferred_hosts"] = r["hosts"]
+        elif st == "in_progress":
+            out["bytes_in_progress"] += b
+        elif st == "failed":
+            out["bytes_failed"] += b
+        elif st == "downloaded":
+            out["bytes_done_real"] += b
+            out["bytes_done"] += b
+        elif st == "skipped":
+            # У Безлимита все skipped — исключённые выбором или забытые (как в file_list.py);
+            # у Диска skipped без маркера исключения — файлы, найденные на диске при докачке
+            if table == "unlim_files" or r["cat_x"] or r["fold_x"] or r["user_x"]:
+                out["category_skipped"] += n
+                out["category_skipped_bytes"] += b
+                if r["fold_x"]:
+                    out["folder_skipped"] += n
+                    out["folder_skipped_bytes"] += b
+                if r["user_x"]:
+                    out["user_skipped"] += n
+                    out["user_skipped_bytes"] += b
+            else:
+                done = True
+                out["bytes_done"] += b
+        if not done:  # превью считаем только у файлов, оригинала которых на компьютере ещё нет
+            out["previews"] += r["previews"]
+    out["bytes_selected_total"] = max(0, out["bytes_total"] - out["category_skipped_bytes"])
+    return out
+
+
+def _count_recent(c: sqlite3.Connection, table: str, id_col: str) -> dict:
+    """То, что считается по индексу за миллисекунды: скорость, последние файлы, запись о списке."""
+    # files пишет downloaded_at как 'YYYY-MM-DDTHH:MM:SS', unlim — 'YYYY-MM-DD HH:MM:SS' (оба UTC).
+    # «+status» — чтобы SQLite искал по индексу даты (idx_*_dl_norm), а не перебирал все скачанные
+    rate = c.execute(
+        f"SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b, "
+        f"CAST(strftime('%s', MIN(replace(downloaded_at, 'T', ' '))) AS INTEGER) AS first FROM {table} "
+        f"WHERE +status='downloaded' AND downloaded_at IS NOT NULL "
+        f"AND replace(downloaded_at, 'T', ' ') >= datetime('now', '-10 minutes')"
+    ).fetchone()
+    recent = list(c.execute(
+        f"SELECT {id_col} AS path, status, size, downloaded_at FROM {table} "
+        f"WHERE downloaded_at IS NOT NULL "
+        f"ORDER BY downloaded_at DESC LIMIT 10"
+    ))
+    listed_at, nested = None, None
+    try:
+        row = c.execute(f"SELECT value FROM {'meta' if table == 'files' else 'unlim_meta'} WHERE key = ?",
+                        (LISTING_KEY,)).fetchone()
+        rec = parse_listing(row[0]) if row else None
+        if rec:
+            listed_at, nested = rec["at"], json.loads(row[0]).get("nested")
+    except sqlite3.OperationalError:  # старая база без служебной таблицы
+        pass
+    return {"done_10m": rate["n"], "bytes_10m": rate["b"], "first_10m_at": rate["first"],
+            "recent": [{"path": r["path"], "status": r["status"],
+                        "size": r["size"], "at": utc_ts(r["downloaded_at"])} for r in recent],
+            "listed_at": listed_at, "nested_folders": nested if isinstance(nested, int) else 0}
 
 
 def disk_db_stats() -> dict:
@@ -243,6 +283,19 @@ def disk_db_stats() -> dict:
 
 def unlim_db_stats() -> dict:
     return db_stats(paths.UNLIM_DB_FILE, "unlim_files", "file_id")
+
+
+def status_db_stats(source: str, working: bool = False) -> dict:
+    """Счётчики источника для /api/status. Базу держит другая программа — не ждём её полминуты на каждом
+    опросе, а отдаём последние удачные цифры с пометкой busy."""
+    key = ((paths.DB_FILE, "files", "remote_path") if source == "disk"
+           else (paths.UNLIM_DB_FILE, "unlim_files", "file_id"))
+    out = db_stats(*key, timeout=STATUS_DB_TIMEOUT, working=working)
+    if "error" not in out or out["damaged"]:
+        return out
+    with _DB_STATS_LOCK:
+        hit = _DB_STATS_CACHE.get((str(key[0]), key[1], key[2]))
+    return dict(_copy_stats(hit.data) if hit is not None else out, busy=True)
 
 
 def db_has_rows(db_file: Path, table: str) -> bool:
@@ -327,6 +380,7 @@ def reset_failed_disk_files() -> int:
             return c.execute("UPDATE files SET status='pending', error=NULL WHERE status='failed'").rowcount
     finally:
         c.close()
+        invalidate_db_stats_cache(paths.DB_FILE)  # человек нажал кнопку — цифры на экране меняются сразу
 
 
 def release_orphaned_unlim() -> int:
@@ -398,7 +452,7 @@ def filter_to_categories(db_file: Path, table: str, id_col: str,
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         with sqlite_tx(c):
             rows = c.execute(
                 f"SELECT {id_col}, {category_key_expr(table, id_col)} FROM {table} WHERE status='pending'"
@@ -424,7 +478,7 @@ def unskip_markers(db_file: Path, table: str, markers: tuple[str, ...]) -> int:
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         with sqlite_tx(c):
             return c.execute(
                 f"UPDATE {table} SET status='pending', error=NULL "
@@ -458,7 +512,7 @@ def filter_to_folders(db_file: Path, folders: list[str]) -> tuple[int, int]:
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         with sqlite_tx(c):
             skipped = c.execute(
                 f"UPDATE files SET status='skipped', error=? "
@@ -512,7 +566,7 @@ def ignore_files(
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         if not cols:
             return (0, 0)
@@ -586,7 +640,7 @@ def unignore_files(
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         if not cols:
             return 0

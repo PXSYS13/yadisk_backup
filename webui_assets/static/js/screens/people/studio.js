@@ -161,16 +161,21 @@
 
   // ── Загрузка людей и Age-Bridge ──
 
+  // Пару узнаём по номерам профилей: после обновления списка её место в очереди может быть другим
+  const pairKey = (c) => (c ? `${Number(c.person_a_id)}:${Number(c.person_b_id)}` : '');
+
   P.refreshStudio = App.coalesce(async () => {
     const [pRes, bRes] = await Promise.all([
       App.api.get('/api/people/persons?include_ignored=true'),
       App.api.get('/api/people/age-bridges?top_k=25'),
     ]);
+    s.personsError = pRes.ok ? '' : pRes.error || 'ошибка';
     if (!pRes.ok) {
       App.toast(pRes.error || 'Не удалось загрузить список людей', 'err');
     } else if (pRes.data) {
       s.persons = Array.isArray(pRes.data.items) ? pRes.data.items : [];
       const validIds = new Set(s.persons.map((p) => Number(p.id)));
+      for (const pid of [...s.cardDrafts.keys()]) if (!validIds.has(pid)) s.cardDrafts.delete(pid);
       for (const sid of Array.from(s.selectedPersonIds)) {
         if (!validIds.has(sid)) s.selectedPersonIds.delete(sid);
       }
@@ -178,8 +183,13 @@
     if (!bRes.ok) {
       App.toast(bRes.error || 'Не удалось загрузить очередь возрастных совпадений', 'err');
     } else if (bRes.data) {
+      const current = pairKey(s.ageBridges[s.bridgeIndex]);
       s.ageBridges = Array.isArray(bRes.data.items) ? bRes.data.items : [];
-      if (s.bridgeIndex >= s.ageBridges.length) s.bridgeIndex = 0;
+      // Список обновился сам — на экране остаётся та же пара, а не та, что встала на её место
+      const keys = s.ageBridges.map(pairKey);
+      if (keys.includes(current)) s.bridgeIndex = keys.indexOf(current);
+      else if (s.bridgeIndex >= keys.length) s.bridgeIndex = 0;
+      for (const key of [...s.bridgeDrafts.keys()]) if (!keys.includes(key)) s.bridgeDrafts.delete(key);
     }
     P.paintStudioCounts();
     P.renderStudioContent();
@@ -230,12 +240,20 @@
     });
   };
 
+  const WALL_PAGE = 200;
+  s.wallLimit = WALL_PAGE;
+  App.action('ppl-wall-more', () => { s.wallLimit += WALL_PAGE; P.renderFaceWall(); });
+
   P.renderFaceWall = function renderFaceWall() {
     const grid = byId('ppl-wall-grid');
     const emptyEl = byId('ppl-wall-empty');
     if (!grid || !emptyEl) return;
 
     const list = P.filteredPersons();
+    // Стена рисуется заново после каждого действия: курсор возвращаем туда, где он был
+    const was = document.activeElement;
+    const wasCard = was && grid.contains(was) ? was.closest('.ppl-card') : null;
+    const focusKey = wasCard ? { pid: wasCard.dataset.personId, cls: was.classList[0], action: was.dataset.action } : null;
     grid.replaceChildren();
     P.updateMergeBar();
 
@@ -244,6 +262,8 @@
       const msg =
         s.studioSubtab === 'ignored'
           ? 'Скрытых профилей (прохожих) пока нет.'
+          : s.persons.length === 0 && s.personsError
+            ? `Не получилось загрузить список людей: ${s.personsError}. Нажмите «Обновить».`
           : s.persons.length === 0
             ? 'Профилей пока нет — запустите поиск лиц на шаге 1.'
             : 'По текущему фильтру никого не найдено.';
@@ -253,7 +273,9 @@
     emptyEl.classList.add('hidden');
 
     const frag = document.createDocumentFragment();
-    for (const p of list) {
+    // Тысячи карточек рисуются секундами при каждом действии — показываем частями
+    const shown = list.slice(0, s.wallLimit);
+    for (const p of shown) {
       const pid = Number(p.id);
       const isSelected = s.selectedPersonIds.has(pid);
 
@@ -316,7 +338,8 @@
       nameInput.type = 'text';
       nameInput.className = 'ppl-name-input';
       nameInput.placeholder = 'Имя, напр. Маша';
-      nameInput.value = p.name || '';
+      const draft = s.cardDrafts.get(pid) || {};
+      nameInput.value = draft.name != null ? draft.name : p.name || '';
       nameInput.setAttribute('aria-label', 'Имя человека');
 
       const birthInput = document.createElement('input');
@@ -325,7 +348,7 @@
       birthInput.placeholder = 'Год р.';
       birthInput.min = '1850';
       birthInput.max = '2100';
-      birthInput.value = p.birth_year != null ? String(p.birth_year) : '';
+      birthInput.value = draft.birth != null ? draft.birth : p.birth_year != null ? String(p.birth_year) : '';
       birthInput.title = 'Год рождения (для папок с возрастом ребёнка)';
       birthInput.setAttribute('aria-label', 'Год рождения');
 
@@ -366,7 +389,20 @@
       frag.appendChild(card);
     }
 
+    if (list.length > shown.length) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'ghost';
+      more.dataset.action = 'ppl-wall-more';
+      more.textContent = `Показать ещё ${fmt.num(Math.min(WALL_PAGE, list.length - shown.length))} из ${fmt.num(list.length - shown.length)}`;
+      frag.appendChild(more);
+    }
     grid.appendChild(frag);
+    if (focusKey) {
+      const card = grid.querySelector(`.ppl-card[data-person-id="${focusKey.pid}"]`);
+      const el = card && card.querySelector(focusKey.action ? `[data-action="${focusKey.action}"]` : `.${focusKey.cls}`);
+      if (el) el.focus();
+    }
   };
 
   // ── Очередь взросления детей (Age-Bridge) ──
@@ -469,8 +505,9 @@
 
     const nameInput = byId('ppl-bridge-name');
     const birthInput = byId('ppl-bridge-birth');
-    if (nameInput) nameInput.value = suggestedName;
-    if (birthInput) birthInput.value = suggestedBirth != null ? String(suggestedBirth) : '';
+    const draft = s.bridgeDrafts.get(pairKey(cand)) || {};
+    if (nameInput) nameInput.value = draft.name != null ? draft.name : suggestedName;
+    if (birthInput) birthInput.value = draft.birth != null ? draft.birth : suggestedBirth != null ? String(suggestedBirth) : '';
 
     const skipBtn = byId('ppl-bridge-skip-btn');
     if (skipBtn) skipBtn.classList.toggle('hidden', s.ageBridges.length <= 1);
@@ -486,11 +523,11 @@
 
   // ── Модальное окно Инспектора кластера (Outlier-First) и Lightbox ──
 
-  P.openInspector = async function openInspector(personId) {
+  P.openInspector = async function openInspector(personId, keep = false) {
     const pid = Number(personId);
     if (!pid) return;
     s.inspectorPersonId = pid;
-    s.inspectorSelectedFaceIds.clear();
+    if (!keep) s.inspectorSelectedFaceIds.clear();
     const reqId = ++s.inspectorReqId;
 
     const modal = byId('ppl-inspector-modal');
@@ -501,7 +538,7 @@
     byId('ppl-insp-protos').replaceChildren();
     byId('ppl-insp-grid').replaceChildren();
     const splitNameInput = byId('ppl-insp-split-name');
-    if (splitNameInput) splitNameInput.value = '';
+    if (splitNameInput && !keep) splitNameInput.value = '';
     P.updateInspectorSelectionUI();
 
     if (wasHidden && !inspectorTrap && App.trapFocus) {
@@ -716,6 +753,8 @@
       } else {
         App.toast('Профиль сохранён', 'ok');
       }
+      const draft = s.cardDrafts.get(Number(pid));
+      if (draft && (draft.name == null || draft.name.trim() === nameVal)) s.cardDrafts.delete(Number(pid));
       P.invalidatePlan();
       await Promise.all([P.refreshStudio(), P.refreshPeopleStatus(true)]);
     } finally {
@@ -846,6 +885,8 @@
     }
   };
 
+  s.cardDrafts = new Map();
+  s.bridgeDrafts = new Map();
   let studioSearchTimer = null;
   P.cancelStudioSearch = function cancelStudioSearch() {
     clearTimeout(studioSearchTimer);
@@ -871,6 +912,28 @@
           P.renderFaceWall();
         }
       });
+    }
+    const wall = byId('ppl-wall-grid');
+    if (wall) {
+      // Набранное, но ещё не сохранённое: живёт, пока имя не сохранили или профиль не исчез
+      wall.addEventListener('input', (ev) => {
+        const card = ev.target.closest('.ppl-card');
+        const field = ev.target.classList.contains('ppl-name-input') ? 'name'
+          : ev.target.classList.contains('ppl-birth-input') ? 'birth' : '';
+        if (!card || !field) return;
+        const pid = Number(card.dataset.personId);
+        s.cardDrafts.set(pid, { ...s.cardDrafts.get(pid), [field]: ev.target.value });
+      });
+    }
+    // То же для пары «один человек?»: набранное живёт, пока пара в очереди
+    for (const [id, field] of [['ppl-bridge-name', 'name'], ['ppl-bridge-birth', 'birth']]) {
+      const input = byId(id);
+      if (input) {
+        input.addEventListener('input', () => {
+          const key = pairKey(s.ageBridges[s.bridgeIndex]);
+          if (key) s.bridgeDrafts.set(key, { ...s.bridgeDrafts.get(key), [field]: input.value });
+        });
+      }
     }
     const filterEl = byId('ppl-filter');
     if (filterEl) {
@@ -926,6 +989,8 @@
 
     if (btn) btn.disabled = true;
     let mergedCount = 0;
+    const failed = [];
+    let reason = '';
     try {
       for (const src of sources) {
         let res = await App.api.post('/api/people/persons/merge', {
@@ -948,20 +1013,24 @@
           });
         }
         if (!res.ok) {
-          App.toast(res.error || 'Не удалось объединить профили', 'err');
+          failed.push(Number(src.id));
+          reason = reason || res.error || 'программа не ответила';
         } else {
           mergedCount += 1;
         }
       }
-      if (mergedCount > 0) {
-        App.toast(
-          `Объединено профилей: ${fmt.num(mergedCount + 1)} в «${P.personDisplayName(target)}»`,
-          'ok'
-        );
+      // Один итог на всё: отдельное сообщение об ошибке тут же закрывалось бы строкой «Объединено»
+      const done = mergedCount > 0
+        ? `Объединено профилей: ${fmt.num(mergedCount + 1)} в «${P.personDisplayName(target)}»` : '';
+      if (failed.length) {
+        App.toast(`${done ? `${done}. ` : ''}Не удалось объединить: ${fmt.num(failed.length)}. ${reason}`, 'err', 9000);
+      } else if (done) {
+        App.toast(done, 'ok');
       }
     } finally {
       if (btn) btn.disabled = false;
-      s.selectedPersonIds.clear();
+      // Неудавшиеся остаются выбранными вместе с главным профилем — можно сразу повторить
+      s.selectedPersonIds = new Set(failed.length ? [Number(target.id), ...failed] : []);
       P.invalidatePlan();
       await Promise.all([P.refreshStudio(), P.refreshPeopleStatus(true)]);
     }
@@ -1075,7 +1144,7 @@
       if (pid != null) {
         const stillExists = s.persons.some((p) => Number(p.id) === Number(pid) && Number(p.face_count || 0) > 0);
         if (stillExists) {
-          await P.openInspector(pid);
+          await P.openInspector(pid, true);
         } else {
           P.closeInspector();
         }

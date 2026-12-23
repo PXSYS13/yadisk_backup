@@ -14,9 +14,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+pytest.importorskip("sorter.webapp.manager")  # нужны библиотеки распознавания лиц (extra people)
+
 import av
 import numpy as np
-import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 from sorter.media_scan import scan_directory

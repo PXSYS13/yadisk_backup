@@ -3,29 +3,36 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import logging
 import math
 import os
 import shutil
+import stat
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Literal, cast
 
 from sorter.state import SorterState
 from sorter.utils import (
     RUSSIAN_MONTHS,
+    compute_partial_hash,
     format_age_ru,
     human_bytes,
     is_path_inside,
     name_with_tag,
     path_key,
+    same_inode,
     sanitize_filename,
     sanitize_segment,
     strip_long_prefix,
     to_long_path,
+    truncate_utf8_name,
     validate_dir_safe,
+    wall_clock_ts,
 )
 
 log = logging.getLogger("photo_sorter.organizer.planner")
@@ -58,6 +65,7 @@ _TOP_LEVEL_ORDER: dict[str, int] = {
 }
 
 DISK_HEADROOM_BYTES = 100 * 1024 * 1024  # 100 МБ страховочный запас
+MAX_FOLDER_NAME_BYTES = 120  # как в sanitize_segment
 SHORT_VIDEO_MAX_SEC = 3.5
 VIDEO_SHARP_QUALITY_MIN = 0.60
 MAX_CHILD_AGE_YEARS = 18
@@ -322,6 +330,30 @@ def check_hardlink_support(source_dir: str, target_dir: str) -> tuple[bool, str 
     return True, None
 
 
+# Эти коды значат «здесь ссылок не бывает». Нехватка прав или занятый файл — случай другой
+_HARDLINK_FALLBACK_ERRNOS: frozenset[int] = frozenset(
+    e
+    for e in (
+        errno.EXDEV,
+        errno.EPERM,
+        errno.EOPNOTSUPP,
+        errno.EMLINK,
+        errno.ENOSYS,
+        getattr(errno, "ENOTSUP", None),
+    )
+    if e is not None
+)
+_HARDLINK_FALLBACK_WINERRORS: frozenset[int] = frozenset({1, 17, 50, 1142})
+
+
+def links_unsupported(exc: OSError) -> bool:
+    """True, если система отказалась создавать именно жёсткую ссылку."""
+    return (
+        getattr(exc, "winerror", None) in _HARDLINK_FALLBACK_WINERRORS
+        or exc.errno in _HARDLINK_FALLBACK_ERRNOS
+    )
+
+
 def _are_same_volume(source_dir: str, target_ancestor: str | None) -> bool:
     if target_ancestor is None:
         return False
@@ -331,6 +363,79 @@ def _are_same_volume(source_dir: str, target_ancestor: str | None) -> bool:
         return src_st.st_dev == dst_st.st_dev
     except OSError:
         return False
+
+
+def _space_for_ops(
+    source_dir: str, target_dir: str, ops: list[PlannedOp]
+) -> tuple[int, int | None, bool]:
+    """(сколько места займут операции, сколько свободно, хватает ли)."""
+    target_ancestor = _nearest_existing_dir(target_dir)
+    same_volume = _are_same_volume(source_dir, target_ancestor)
+    required = sum(
+        op.src_size
+        for op in ops
+        if op.op_type == "copy" or (op.op_type == "move" and not same_volume)
+    )
+    free: int | None = None
+    if target_ancestor is not None:
+        try:
+            free = int(shutil.disk_usage(to_long_path(target_ancestor)).free)
+        except OSError as exc:
+            log.debug("disk_usage(%s) failed: %s", target_ancestor, exc)
+    if required == 0:
+        return required, free, free is None or free > 0
+    return required, free, free is not None and free >= required + DISK_HEADROOM_BYTES
+
+
+def not_enough_space_text(plan: DryRunPlan) -> str:
+    reason = f"{plan.mode_fallback_reason}. " if plan.mode_fallback_reason else ""
+    return (
+        f"{reason}Недостаточно свободного места на диске: требуется {human_bytes(plan.required_bytes)} "
+        f"(+100 МБ запас), доступно {human_bytes(plan.free_bytes)}"
+    )
+
+
+def confirm_hardlinks(plan: DryRunPlan) -> str | None:
+    """Пробует настоящую ссылку в целевой папке; если ссылок там не бывает, переводит план на копирование.
+
+    На macOS и Linux по названию диска этого не узнать (exFAT, сетевые папки). Возвращает причину замены.
+    """
+    link_ops = [op for op in plan.ops if op.op_type == "hardlink"]
+    folder = _nearest_existing_dir(plan.target_dir)
+    if not link_ops or folder is None:
+        return None
+
+    refusal: OSError | None = None
+    # Отказ бывает и у одного файла (чужой, слишком много ссылок), поэтому пробуем до трёх разных
+    for src_path in list(dict.fromkeys(op.src_path for op in link_ops))[:3]:
+        probe = to_long_path(os.path.join(folder, f".sorter.{os.urandom(6).hex()}.part"))
+        try:
+            os.link(to_long_path(src_path), probe)
+        except OSError as exc:
+            if links_unsupported(exc):
+                refusal = exc
+            continue
+        try:
+            os.unlink(probe)
+        except OSError as exc:
+            log.warning("Не удалось убрать пробную ссылку %s: %s", probe, exc)
+        return None
+    if refusal is None:
+        return None  # нет прав, файл пропал: такое разберёт сама операция
+
+    reason = "Жёсткие ссылки на этом диске не работают — включено безопасное копирование"
+    log.warning("%s (%s): %s", reason, folder, refusal)
+    for op in link_ops:
+        op.op_type = "copy"
+    plan.hardlink_supported = False
+    if plan.effective_mode == "hardlink":
+        plan.effective_mode = "copy"
+        plan.mode_fallback_reason = reason
+    plan.warnings.append(reason)
+    plan.required_bytes, plan.free_bytes, plan.enough_space = _space_for_ops(
+        plan.source_dir, plan.target_dir, plan.ops
+    )
+    return reason
 
 
 def _extract_year_month(shot_ts: float | None) -> tuple[int, int] | None:
@@ -423,7 +528,8 @@ def _build_person_folder_names(
         candidate = base
         suffix = 2
         while candidate.casefold() in used_keys:
-            candidate = sanitize_segment(f"{base}_{suffix}", fallback=f"Человек_{pid}")
+            # Укорачиваем само имя: у длинного обрезался бы номер, и подбор шёл бы вечно
+            candidate = truncate_utf8_name(base, f"_{suffix}", MAX_FOLDER_NAME_BYTES)
             suffix += 1
         if candidate != base:
             warnings.append(
@@ -444,6 +550,19 @@ def _dst_exists_on_disk(dst_path: str) -> bool:
 _MAX_DEST_COLLISION_ATTEMPTS = 100_000
 
 
+def _is_same_file(dst_path: str, src_path: str, src_size: int, partial_hash: str) -> bool:
+    """По пути назначения уже лежит этот же файл: его положила туда прошлая сортировка."""
+    try:
+        dst_st = os.lstat(to_long_path(dst_path))
+        if not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size != src_size:
+            return False
+        if same_inode(dst_st, os.lstat(to_long_path(src_path))):
+            return True
+        return bool(partial_hash) and compute_partial_hash(dst_path, size=src_size) == partial_hash
+    except OSError:
+        return False
+
+
 def _allocate_destination(
     target_dir: str,
     rel_dir_parts: list[str],
@@ -451,7 +570,8 @@ def _allocate_destination(
     allocated_keys: set[str],
     media_id: int,
     dir_exists_cache: dict[tuple[str, ...], bool] | None = None,
-) -> tuple[str, str]:
+    is_same_file: Callable[[str], bool] | None = None,
+) -> tuple[str, str] | None:
     """Выбирает уникальный путь назначения с суффиксами _2, _3, ... при коллизиях."""
     dir_key = tuple(rel_dir_parts)
     if dir_exists_cache is not None:
@@ -470,6 +590,9 @@ def _allocate_destination(
             allocated_keys.add(key)
             rel_dst = "/".join([*rel_dir_parts, candidate])
             return dst_path, rel_dst
+        if key not in allocated_keys and is_same_file is not None and is_same_file(dst_path):
+            allocated_keys.add(key)
+            return None
         if counter > 10_000:
             candidate = name_with_tag(base_filename, f"_{media_id}_{counter}")
         else:
@@ -615,6 +738,7 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
     missing_on_disk = 0
     scan_error_skipped = 0
     unscanned_no_faces = 0
+    already_sorted = 0
     source_real = path_key(os.path.realpath(to_long_path(source_dir)))
 
     for media in all_media:
@@ -633,7 +757,10 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
             continue
 
         media_id = int(media["id"])
-        shot_ts = float(media["shot_ts"]) if media.get("shot_ts") is not None else None
+        shot_ts = wall_clock_ts(
+            float(media["shot_ts"]) if media.get("shot_ts") is not None else None,
+            str(media.get("date_source") or ""),
+        )
         src_size = int(media.get("size") or 0)
         if src_size <= 0:
             try:
@@ -744,10 +871,24 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
             else:
                 op_type = effective_mode
 
-            dst_path, rel_dst = _allocate_destination(
+            allocated = _allocate_destination(
                 target_dir, rel_dir_parts, base_filename, allocated_keys, media_id,
                 dir_exists_cache=dir_exists_cache,
+                is_same_file=(
+                    None
+                    if op_type == "move"
+                    else partial(
+                        _is_same_file,
+                        src_path=src_path,
+                        src_size=src_size,
+                        partial_hash=str(media.get("partial_hash") or ""),
+                    )
+                ),
             )
+            if allocated is None:
+                already_sorted += 1
+                continue
+            dst_path, rel_dst = allocated
             ops.append(
                 PlannedOp(
                     media_id=media_id,
@@ -764,6 +905,8 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
             )
             summary_by_category[category] = summary_by_category.get(category, 0) + 1
 
+    if already_sorted > 0:
+        warnings.append(f"Уже разложены прошлой сортировкой, повторять не нужно: {already_sorted}")
     if missing_on_disk > 0:
         warnings.append(f"Пропущено файлов, отсутствующих на диске: {missing_on_disk}")
     if scan_error_skipped > 0:
@@ -774,39 +917,17 @@ def build_sort_plan(state: SorterState, options: SortOptions) -> DryRunPlan:
             "(они распределены по политике «Без_лиц»)"
         )
 
-    target_ancestor = _nearest_existing_dir(target_dir)
-    same_volume = _are_same_volume(source_dir, target_ancestor)
-
-    required_bytes = 0
-    for op in ops:
-        if op.op_type == "copy":
-            required_bytes += op.src_size
-        elif op.op_type == "move" and not same_volume:
-            required_bytes += op.src_size
-
-    free_bytes: int | None = None
-    if target_ancestor is not None:
-        try:
-            free_bytes = int(shutil.disk_usage(to_long_path(target_ancestor)).free)
-        except OSError as exc:
-            log.debug("disk_usage(%s) failed: %s", target_ancestor, exc)
-            free_bytes = None
-
-    if required_bytes == 0:
-        enough_space = free_bytes is None or free_bytes > 0
-    elif free_bytes is None:
-        enough_space = False
+    required_bytes, free_bytes, enough_space = _space_for_ops(source_dir, target_dir, ops)
+    if required_bytes > 0 and free_bytes is None:
         warnings.append(
             f"Не удалось определить свободное место на целевом диске "
             f"(требуется {human_bytes(required_bytes)})"
         )
-    else:
-        enough_space = free_bytes >= (required_bytes + DISK_HEADROOM_BYTES)
-        if not enough_space:
-            warnings.append(
-                f"Недостаточно свободного места на диске: требуется {human_bytes(required_bytes)} "
-                f"(+100 МБ запас), доступно {human_bytes(free_bytes)}"
-            )
+    elif required_bytes > 0 and not enough_space:
+        warnings.append(
+            f"Недостаточно свободного места на диске: требуется {human_bytes(required_bytes)} "
+            f"(+100 МБ запас), доступно {human_bytes(free_bytes)}"
+        )
 
     tree_preview = _build_tree_preview(target_dir, ops)
 

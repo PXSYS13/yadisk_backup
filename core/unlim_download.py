@@ -18,12 +18,14 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from tqdm import tqdm
@@ -65,6 +67,7 @@ from utils import (  # noqa: E402
     is_sqlite_disk_error,
     remove_preview,
     sqlite_tx,
+    switch_to_wal,
 )
 from verify import (  # noqa: E402
     Item as VerifyItem,
@@ -124,7 +127,7 @@ def db() -> sqlite3.Connection:
         c = sqlite3.connect(DB_FILE, timeout=30, isolation_level=None,
                             check_same_thread=False)
         try:
-            c.execute("PRAGMA journal_mode=WAL;")
+            switch_to_wal(c)
             c.execute("PRAGMA synchronous=NORMAL;")
             c.row_factory = sqlite3.Row
         except BaseException:
@@ -215,7 +218,7 @@ def save_listed_files(items: list[dict]) -> int:
                 existing[fid] = md5_val
 
         inserts: list[tuple] = []
-        updates: list[tuple] = []
+        updates: list[dict] = []
         for f, path, alt in valid:
             meta = f.get("meta") or {}
             size = int(meta.get("size") or 0)
@@ -225,7 +228,7 @@ def save_listed_files(items: list[dict]) -> int:
             matched = [fid for fid in (path, alt) if fid in existing]
             if matched:
                 for fid in matched:
-                    updates.append((md5, md5, size, md5, mime, when, fid))
+                    updates.append({"id": fid, "size": size, "md5": md5, "mime": mime, "date": when})
                 continue
             inserts.append((path, f.get("name") or path.rsplit("/", 1)[-1], size, md5, mime, when))
             existing[path] = md5
@@ -240,12 +243,17 @@ def save_listed_files(items: list[dict]) -> int:
         if updates:
             c.executemany(
                 "UPDATE unlim_files SET "
-                "status = CASE WHEN status = 'downloaded' AND ? IS NOT NULL AND md5 IS NOT NULL "
-                "AND md5 <> ? THEN 'pending' ELSE status END, "
-                "size = COALESCE(NULLIF(?, 0), size), md5 = COALESCE(?, md5), "
-                "mime = COALESCE(mime, ?), file_time = COALESCE(?, file_time), "
+                "status = CASE WHEN status = 'downloaded' AND :md5 IS NOT NULL AND md5 IS NOT NULL "
+                "AND md5 <> :md5 THEN 'pending' ELSE status END, "
+                "size = COALESCE(NULLIF(:size, 0), size), md5 = COALESCE(:md5, md5), "
+                "mime = COALESCE(mime, :mime), file_time = COALESCE(:date, file_time), "
                 # Файл снова в Безлимите (вернули из Корзины) — отметка чистки устарела
-                "trashed_at = NULL WHERE file_id = ?",
+                "trashed_at = NULL WHERE file_id = :id "
+                # Строки, где ничего не изменилось, не переписываем: при повторном сборе это почти
+                # все, а на 250 000 файлов — гигабайты записи и воркеры, ждущие базу
+                "AND (size IS NOT COALESCE(NULLIF(:size, 0), size) OR md5 IS NOT COALESCE(:md5, md5) "
+                "OR mime IS NOT COALESCE(mime, :mime) OR file_time IS NOT COALESCE(:date, file_time) "
+                "OR trashed_at IS NOT NULL)",
                 updates,
             )
     return added
@@ -319,16 +327,16 @@ def _list_page_patiently(s, sk, uid, offset: int) -> list[dict]:
     return list_unlim_page(s, sk, uid, offset)
 
 
-def collect_via_list(s, sk, uid) -> int:
+def collect_via_list(s, sk, uid, on_page: Callable[[list[dict]], None] | None = None) -> int:
     """Весь безлимит постранично. Возвращает, сколько файлов увидели.
 
     Первая страница не пришла — её исключение наружу: mpfs/list недоступен. Оборвался дальше —
-    ListBroken: прочитанные страницы уже в базе.
+    ListBroken: прочитанные страницы уже в базе. on_page получает файлы каждой записанной страницы.
     """
     print("\nЧитаю список безлимита (mpfs/list)...", flush=True)
     seen = added = 0
     total_bytes = 0
-    dirs = 0
+    dirs: list[str] = []
     offset = 0
     # Пути, уже присланные в этом сборе. Полная страница без единого нового значит, что Яндекс
     # повторяет страницы: без этой проверки сбор шёл бы бесконечно, а «Найдено» всё росло
@@ -371,7 +379,7 @@ def collect_via_list(s, sk, uid) -> int:
             raise ListBroken(seen, RuntimeError(
                 f"Яндекс повторяет уже присланные страницы списка (с {offset}-го файла)"))
         files = [x for x in fresh if x.get("type") == "file"]
-        dirs += len(fresh) - len(files)
+        dirs += [str(x.get("path") or "") for x in fresh if x.get("type") != "file"]
         try:
             added += save_listed_files(files)
         except Exception as e:  # база не записалась (место?) — прочитанное раньше уже в ней
@@ -379,12 +387,17 @@ def collect_via_list(s, sk, uid) -> int:
         seen += len(files)
         total_bytes += sum(int((x.get("meta") or {}).get("size") or 0) for x in files)
         print(f"  Найдено: {seen} файлов ({human_bytes(total_bytes)}), новых {added}", flush=True)
+        if on_page is not None:
+            on_page(files)
         if not full:
             break
         offset += len(children)
     if dirs:
-        log.warning("mpfs/list: в %s есть вложенные папки (%d) — их содержимое не собрано", UNLIM_ROOT, dirs)
-        print(f"  ⚠️ В безлимите есть вложенные папки ({dirs}): файлы внутри них программа пока не "
+        log.warning("mpfs/list: в %s есть вложенные папки (%d) — их содержимое не собрано", UNLIM_ROOT, len(dirs))
+        # Эту строку читает Rescue: Главная скажет о папках человеку и не напишет «все файлы сохранены»
+        print("nested_folders | " + json.dumps({"count": len(dirs), "examples": dirs[:3]}, ensure_ascii=False),
+              flush=True)
+        print(f"  ⚠️ В безлимите есть вложенные папки ({len(dirs)}): файлы внутри них программа пока не "
               f"скачивает. Если они вам нужны, напишите нам: {TELEGRAM_CHANNEL}", flush=True)
     else:
         pruned = prune_gone_failed_unlim(known)

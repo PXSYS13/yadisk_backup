@@ -200,17 +200,19 @@ def assign_unassigned_faces(
         [year_from_ts(f.get("shot_ts")) for f in unassigned_faces], dtype=np.int32
     )
 
-    raw_sims = face_mat @ proto_mat.T  # (N_unassigned, M_protos)
-
-    # Временной бонус 0.03 * exp(-|face_year - proto_year| / 2.0), если оба года известны (> 0)
-    both_dated = (face_years[:, None] > 0) & (proto_years[None, :] > 0)
-    year_diff = np.abs(face_years[:, None] - proto_years[None, :]).astype(np.float32)
-    bonus = np.where(
-        both_dated,
-        TEMPORAL_BONUS_MAX * np.exp(-year_diff / TEMPORAL_DECAY_YEARS),
-        0.0,
-    ).astype(np.float32)
-    weighted_sims = raw_sims + bonus
+    def _similarity_rows():
+        """Строки сходства (с временным бонусом и без) блоками: полная матрица лиц × прототипов — гигабайты."""
+        for start in range(0, len(unassigned_faces), 256):
+            raw_sims = face_mat[start : start + 256] @ proto_mat.T
+            years = face_years[start : start + 256, None]
+            # Временной бонус 0.03 * exp(-|face_year - proto_year| / 2.0), если оба года известны (> 0)
+            year_diff = np.abs(years - proto_years[None, :]).astype(np.float32)
+            bonus = np.where(
+                (years > 0) & (proto_years[None, :] > 0),
+                TEMPORAL_BONUS_MAX * np.exp(-year_diff / TEMPORAL_DECAY_YEARS),
+                0.0,
+            ).astype(np.float32)
+            yield from zip(raw_sims + bonus, raw_sims, strict=True)
 
     raw_photo_floor = float(photo_threshold) - 0.02
 
@@ -220,9 +222,7 @@ def assign_unassigned_faces(
     # (media_id, person_id) -> list of (weighted_sim, raw_sim, face_idx)
     video_groups: dict[tuple[int, int], list[tuple[float, float, int]]] = {}
 
-    for idx, face in enumerate(unassigned_faces):
-        w_row = weighted_sims[idx]
-        r_row = raw_sims[idx]
+    for idx, (face, (w_row, r_row)) in enumerate(zip(unassigned_faces, _similarity_rows(), strict=True)):
         is_video = face.get("media_kind") == "video"
 
         if not is_video:

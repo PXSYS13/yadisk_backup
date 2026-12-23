@@ -46,7 +46,7 @@
                 </div>
                 <b class="num" id="ppl-sort-pct">0%</b>
               </div>
-              <progress id="ppl-sort-bar" class="ppl-progress" value="0" max="100"></progress>
+              <progress id="ppl-sort-bar" aria-label="Прогресс сортировки" class="ppl-progress" value="0" max="100"></progress>
               <p class="tiny ppl-current-file" id="ppl-sort-file"></p>
               <div class="ppl-sort-counters" id="ppl-sort-counters"></div>
               <div id="ppl-sort-whisper"></div>
@@ -87,8 +87,10 @@
 
   P.loadRuns = App.coalesce(async () => {
     const res = await App.api.get('/api/people/runs');
+    s.runsError = res.ok ? '' : res.error || 'программа не ответила';
     if (!res.ok) {
       App.toast(res.error || 'Не удалось загрузить журнал запусков', 'err');
+      if (!s.runs.length) P.renderRunsTable();
     } else if (res.data) {
       s.runs = Array.isArray(res.data.items) ? res.data.items : [];
       P.renderRunsTable();
@@ -256,7 +258,9 @@
       const td = document.createElement('td');
       td.colSpan = 7;
       td.className = 'muted';
-      td.textContent = 'Запусков сортировки ещё не было.';
+      td.textContent = s.runsError
+        ? `Журнал не загрузился: ${s.runsError}. Нажмите «Обновить», чтобы попробовать ещё раз.`
+        : 'Запусков сортировки ещё не было.';
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;

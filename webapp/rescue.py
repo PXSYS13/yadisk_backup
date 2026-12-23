@@ -65,7 +65,7 @@ from webapp.queue_db import (
     unskip_category_marker,
     unskip_markers,
 )
-from webapp.rescue_view import progress_meter
+from webapp.rescue_view import OTHER_WINDOW, nested_text, progress_meter
 from webapp.tasks import (
     SLOT_DISK,
     SLOT_UNLIM_COLLECT,
@@ -82,6 +82,9 @@ log = logging.getLogger("webui")
 RESCUE_STUCK_ROUNDS = 3
 # Процесс скачивания оборвался, не дойдя до конца очереди, — повтор через минуту, а не через полчаса
 RESCUE_CRASH_RETRY_SEC = 60
+# Список собрался не весь: следующий сбор каждый раз вдвое позже — через полчаса, час, два… до шести часов.
+# Папка, которую Яндекс не отдаёт никогда, не должна заставлять перечислять большой Диск снова и снова
+LIST_PAUSE_MAX_SEC = 6 * 3600
 # Подготовка ветки остановилась и ждёт человека (например, выбранных папок больше нет)
 PREPARE_NEEDS_ACTION = -2
 SOURCE_LABEL = {"disk": "Диск", "unlim": "Безлимит"}
@@ -124,6 +127,7 @@ def launch_unlim_workers(
 # После этих кодов ветка ждёт человека: новый ключ, место на диске или подписку. Повторный сбор
 # списка после них кончится тем же
 HALT_CODES = (EXIT_AUTH, EXIT_DISK_FULL, EXIT_OVERDRAFT)
+KEY_REJECTED = "Яндекс перестал принимать ключ доступа к Диску"
 _UNSET: Any = object()
 
 
@@ -160,11 +164,18 @@ class Branch:
         self.relist = False  # «Обновить список»: перед следующим скачиванием собрать список заново
         # Список устарел, но по нему ещё есть что качать: сначала качаем, после шага собираем заново
         self.list_after = False
+        self.list_partial = False  # последний сбор не дошёл до конца: «все файлы сохранены» сказать нельзя
+        self.list_now()
         self.requeued = False  # «Повторить ошибки» во время шага: после него сразу новый раунд
         # Список в этом запуске уже готов: «checking» дальше — подсчёт перед скачиванием после ожидания
         self.prepared = False
         self.wake.clear()
         self.state = "off"  # off|checking|listing|downloading|waiting|done|needs_action|stopped|error
+
+    def list_now(self) -> None:
+        """Список собран целиком или о нём попросил человек: паузы между сборами снова с самой короткой."""
+        self.list_fails = 0    # сколько сборов подряд не дошли до конца
+        self.list_next = 0.0   # раньше этого времени список заново не собираем
 
     @property
     def label(self) -> str:
@@ -178,7 +189,7 @@ class Branch:
             "state": self.state, "state_since": self.state_since, "action": self.action, "reason": self.reason,
             "activity": self.activity, "round": self.round,
             "next_retry_at": self.next_retry_at, "wait_kind": self.wait_kind, "last_exit": self.last_exit,
-            "running": self.alive(),
+            "running": self.alive(), "list_partial": self.list_partial,
         }
 
 
@@ -209,6 +220,10 @@ class Rescue:
         self.finished_at: float | None = None
         self.workers = 4
         self.batch = DEFAULT_UNLIM_BATCH
+        self.download_dir = ""  # куда качал этот запуск: папку могут сменить после «Готово»
+        self.auto = False       # запустила автоматическая проверка (webapp.autocheck), а не человек
+        self.auto_base = 0      # сколько файлов было скачано до неё
+        self.choice_changed = False  # «на паузе» не из-за «Остановить», а потому что сменили, что качать
         self.skip_disk = False
         self.skip_unlim = False
         self.disk_categories: list[str] | None = None
@@ -275,6 +290,8 @@ class Rescue:
                 self.finished_at = None
                 self.workers = max(1, min(workers, MAX_UNLIM_WORKERS))
                 self.batch = max(1, min(batch, MAX_UNLIM_BATCH))
+                self.download_dir = config.get_config()["download_dir"]
+                self.auto, self.auto_base, self.choice_changed = False, 0, False
                 self.skip_disk = not do_disk
                 self.skip_unlim = not do_unlim
                 self.disk_categories = list(disk_categories) if disk_categories is not None else None
@@ -292,7 +309,7 @@ class Rescue:
         if already_running:
             # Повторный старт во время ожидания = «Попробовать сейчас» (вне self._lock)
             if self._wake_waiting():
-                return True, "Пробую отложенные файлы прямо сейчас"
+                return True, "Пробую снова прямо сейчас"
             return False, "Спасение уже идёт"
         return False, "Спасение уже идёт"
 
@@ -300,7 +317,7 @@ class Rescue:
         if not self.is_running():
             return False, "Спасение не запущено"
         if self._wake_waiting():
-            return True, "Пробую отложенные файлы прямо сейчас"
+            return True, "Пробую снова прямо сейчас"
         return False, "Сейчас нечего повторять — всё и так качается"
 
     def relist(self, source: str) -> tuple[bool | None, str]:
@@ -322,6 +339,7 @@ class Rescue:
             if b.state == "off":
                 return False, f"{b.label} сейчас не скачивается — проверьте доступ в «Настройках»"
             self._relist_asked.add(source)
+            b.list_now()
             if b.state == "listing" or (b.state == "checking" and not b.prepared):
                 return True, "Список и так собирается прямо сейчас"
             # «checking» после ожидания: ветка вот-вот качает, список соберём после этого шага
@@ -337,6 +355,26 @@ class Rescue:
             # Ветка закончила (готово или нужно действие), а соседняя ещё работает — запускаем эту снова
             self._restart_branch(b)
             return True, "Обновляю список файлов"
+
+    def selection_changed(self, st: dict) -> None:
+        """В «Настройках» поменяли, что качать: «Готово» прошлого запуска — уже не про этот выбор.
+
+        Новый выбор попадает в очередь только при запуске, поэтому счётчики о нём ещё не знают.
+        Показываем «на паузе» с кнопкой «Продолжить»: она применит выбор и докачает остальное.
+        """
+        with self._lock:
+            if self.is_running() or self.state != "done":
+                return
+            was = (not self.skip_disk, not self.skip_unlim,
+                   set(self.disk_categories or ()), set(self.disk_folders or ()))
+            now = ("disk" in st["sources"], "unlim" in st["sources"],
+                   set(st["categories"] or ()), set(st["disk_folders"] or ()))
+            if was == now:
+                return
+            self.state, self.choice_changed = "stopped", True
+            for b in self.branches.values():
+                if b.state == "done":
+                    b.state = "stopped"
 
     def requeue_now(self, source: str = "all") -> tuple[bool | None, str]:
         """«Повторить ошибки» во время спасения: файлы уже вернули в очередь — пусть их качают.
@@ -394,8 +432,7 @@ class Rescue:
         есть что качать: сначала качаем, после шага собираем заново. Большой Диск Яндекс
         перечисляет часами, и всё это время скачивание стояло бы."""
         b.list_after = True
-        what = "Список фото и видео" if b.name == "unlim" else "Список файлов"
-        text = (f"{what} собран {when_text(rec['at'])} — сначала качаю по нему, потом обновлю его" if rec
+        text = (f"{self._list_name(b)} собран {when_text(rec['at'])} — сначала качаю по нему, потом обновлю его" if rec
                 else "Сначала качаю по уже собранному списку файлов, потом обновлю его")
         self._log(f"📋 {b.label}: {text}")
         self._event(b.name, "info", text)
@@ -424,9 +461,12 @@ class Rescue:
         if not waiting:
             return False
         clear_dead_hosts(str(paths.UNLIM_DB_FILE))
-        self._log("🔁 Повторяю отложенные файлы по запросу")
-        self._event(None, "run", "Пробую отложенные файлы прямо сейчас — по вашей просьбе")
+        what = ("Собираю список файлов снова" if all(b.wait_kind == "list" for b in waiting)
+                else "Пробую отложенные файлы прямо сейчас")
+        self._log(f"🔁 {what} — по запросу")
+        self._event(None, "run", f"{what} — по вашей просьбе")
         for b in waiting:
+            b.list_now()
             b.wake.set()
         return True
 
@@ -462,16 +502,19 @@ class Rescue:
                 self.state, self.started_at, self.finished_at = "idle", None, None
 
     def stop(self) -> tuple[bool, str]:
-        if not self.is_running():
-            return False, "Спасение не идёт"
-        with self._launch_lock:  # задача, которая запускается прямо сейчас, — до остановки
-            self._stop_evt.set()
+        with self._lock:
+            thread = self._thread  # этот запуск: пока ждём его конца, человек может нажать «Продолжить»
+            if thread is None or not thread.is_alive():
+                return False, "Спасение не идёт"
+            with self._launch_lock:  # задача, которая запускается прямо сейчас, — до остановки
+                self._stop_evt.set()
         for b in self.branches.values():
             b.wake.set()
         # Гасим ВСЕ задачи Диска и Безлимита — в том числе запущенные с вкладок вручную
         stop_and_wait(tm.stop_matching(SLOT_DISK) + tm.stop_matching(UNLIM_SLOT_PREFIX))
-        if self._thread is not None:
-            self._thread.join(timeout=10)
+        thread.join(timeout=10)
+        if self._thread is not thread:
+            return True, "Остановлено"  # уже идёт новый запуск: его файлы «в работе» и ленту не трогаем
         release_orphaned_unlim()
         self._log("⏹ остановлено пользователем")
         self._event(None, "info", "Скачивание остановлено. Всё скачанное сохранено")
@@ -499,8 +542,19 @@ class Rescue:
                 "branches": {name: b.snapshot() for name, b in self.branches.items()},
                 "next_retry_at": min(retry_at) if retry_at else None,
                 "retry_every": self.retry_every,
+                "download_dir": self.download_dir,
+                "auto": self.auto,
+                "auto_base": self.auto_base,
+                "left_out": self._left_out(),
                 "events": list(self.events),
             }
+
+    def _left_out(self) -> list[str]:
+        """Части, которые просили скачать, а запуск закончился без них: доступа к ним тогда не было."""
+        if self.state != "done":
+            return []
+        return [name for name, skip in (("disk", self.skip_disk), ("unlim", self.skip_unlim))
+                if not skip and self.branches[name].state == "off"]
 
     def _step_text(self) -> str:
         parts = []
@@ -512,6 +566,11 @@ class Rescue:
                 text += f" до {hhmm(b.next_retry_at)}"
             parts.append(f"{b.label}: {text}")
         return " · ".join(parts) or "—"
+
+    def mark_auto(self, downloaded: int) -> None:
+        """Этот запуск — автоматическая проверка; downloaded — сколько файлов было скачано до неё."""
+        with self._lock:
+            self.auto, self.auto_base = True, downloaded
 
     def note(self, kind: str, text: str) -> None:
         """Строка в ленту «Что происходит» снаружи спасения — например, о продолжении после перезапуска."""
@@ -605,28 +664,39 @@ class Rescue:
             return []
         return task.log_lines() if hasattr(task, "log_lines") else list(task.log)
 
+    def _findings(self, slot: str, kind: str) -> list[dict]:
+        """Находки сбора: строки `kind | {json}` из журнала задачи."""
+        found = []
+        mark = f"{kind} | "
+        for line in self._task_lines(slot):
+            pos = line.find(mark)
+            if pos == -1:
+                continue
+            try:
+                data = json.loads(line[pos + len(mark):])
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                found.append(data)
+        return found
+
     def _scan_findings(self) -> tuple[list[str], list[str], list[str]]:
         """(пропавшие выбранные папки, найденные общие папки, папки без доступа) — из строк `kind | {json}`."""
-        missing: list[str] = []
-        shared: list[str] = []
-        forbidden: list[str] = []
-        for line in self._task_lines(SLOT_DISK):
-            for kind, target in (("folder_missing | ", missing), ("shared_folders | ", shared),
-                                 ("forbidden_folders | ", forbidden)):
-                pos = line.find(kind)
-                if pos == -1:
-                    continue
-                try:
-                    data = json.loads(line[pos + len(kind):])
-                except ValueError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                if kind.startswith("folder_missing") and isinstance(data.get("path"), str):
-                    target.append(data["path"])
-                elif isinstance(data.get("names"), list):
-                    target.extend(str(n) for n in data["names"])
-        return missing, shared, forbidden
+        def names(kind: str) -> list[str]:
+            return [str(n) for d in self._findings(SLOT_DISK, kind) if isinstance(d.get("names"), list)
+                    for n in d["names"]]
+
+        missing = [d["path"] for d in self._findings(SLOT_DISK, "folder_missing") if isinstance(d.get("path"), str)]
+        return missing, names("shared_folders"), names("forbidden_folders")
+
+    def _nested_folders(self) -> tuple[int, list[str]]:
+        """Папки внутри Безлимита, файлы которых сборщик не берёт: (сколько, примеры) — из строки
+        `nested_folders | {"count": N, "examples": [...]}`."""
+        for d in reversed(self._findings(SLOT_UNLIM_COLLECT, "nested_folders")):
+            count, examples = d.get("count"), d.get("examples")
+            if isinstance(count, int) and count > 0:
+                return count, [str(x) for x in examples] if isinstance(examples, list) else []
+        return 0, []
 
     def _apply_disk_selection(self) -> None:
         """Очередь Диска по выбору человека: сначала папки, потом типы файлов."""
@@ -723,7 +793,12 @@ class Rescue:
                                       bool(cookies.get("ok")))
             for note in src["notes"]:
                 self._log(note)
-            if not self.skip_disk and not src["run_disk"] and not src["error"]:
+            # Ключ есть, но Яндекс его не принял: это не «Диск не подключён», а «нужен новый ключ». Иначе после
+            # Безлимита Главная писала «Все файлы сохранены» при полной очереди Диска
+            rejected = not self.skip_disk and not src["run_disk"] and access.token_given(cfg["token"])
+            if rejected and not src["error"]:
+                self._event("disk", "err", f"{KEY_REJECTED} — эта часть на паузе")
+            elif not self.skip_disk and not src["run_disk"] and not src["error"]:
                 self._event("disk", "warn", "Обычный Диск пропускаю: нет рабочего ключа доступа")
             if not self.skip_unlim and not src["run_unlim"] and not src["error"]:
                 self._event("unlim", "warn", "Безлимит пропускаю: доступ к нему не подключён")
@@ -740,6 +815,9 @@ class Rescue:
             for name, run, target in (("disk", src["run_disk"], self._run_disk),
                                       ("unlim", src["run_unlim"], self._run_unlim)):
                 b = self.branches[name]
+                if not run and name == "disk" and rejected:
+                    self._set_branch(b, state="needs_action", action="token", reason=KEY_REJECTED, activity="")
+                    continue
                 if not run:
                     self._set_branch(b, state="off")
                     continue
@@ -840,27 +918,91 @@ class Rescue:
                 # «Обновить список» нажали во время скачивания — собираем список сразу, без паузы
                 continue
             if b.list_after and code not in HALT_CODES:
-                b.list_after = False
-                untried = self._untried(db)
-                while not self._stopped():
-                    code_list = list_late(b)
-                    if code_list == -1:
-                        return self._branch_stopped(b)
-                    if code_list == PREPARE_NEEDS_ACTION:
-                        return
-                    if code_list == 0:
-                        break
-                    if not self._after_exit(b, code_list, db, step="prepare"):
-                        return
-                else:
-                    return self._branch_stopped(b)
-                if self._untried(db) > untried:
-                    # В обновлённом списке есть новые файлы — их качаем сразу, а не через раунд
-                    self._event(b.name, "run", "В обновлённом списке есть новые файлы — качаю их")
+                more = self._collect_late(b, db, list_late)
+                if more is None:
+                    return
+                if more:
                     continue
             if not self._after_exit(b, code, db, before=before):
                 return
         self._branch_stopped(b)
+
+    def _collect_late(self, b: Branch, db: tuple[Path, str, str],
+                      list_late: Callable[[Branch], int]) -> bool | None:
+        """Сбор списка после шага скачивания (Branch.list_after), а если он не дошёл до конца — ещё раз,
+        всё реже (см. _list_incomplete).
+
+        True — сразу качать дальше: в очереди новые файлы. False — дальше решает код шага скачивания.
+        None — ветка закончила: остановлена или ждёт человека.
+        """
+        waited = False
+        while not self._stopped():
+            if waited and (b.relist or db_has_pending(db[0], db[1])):
+                return True  # пока ждали, нажали «Обновить список» или вернули файлы в очередь
+            if time.time() < b.list_next:
+                if db_has_pending(db[0], db[1]):
+                    return False  # файлы, которые ждут Яндекса, повторяем каждые полчаса и без нового списка
+                if not self._wait_round(b, 0, outage=False, kind="list", delay=b.list_next - time.time(),
+                                        reason=f"{self._list_name(b)} пока собран не весь", resume=""):
+                    return None
+                waited = True
+                continue
+            with self._lock:
+                b.relist = False  # этот сбор и есть «Обновить список», нажатое во время ожидания
+            waited = False
+            untried = self._untried(db)
+            code = list_late(b)
+            if code == -1:
+                break
+            if code == PREPARE_NEEDS_ACTION:
+                return None
+            if code in HALT_CODES:
+                self._after_exit(b, code, db, step="prepare")
+                return None
+            if code == EXIT_OUTAGE or (code and db_has_pending(db[0], db[1])):
+                self._list_incomplete(b, code)
+            elif code:
+                # Сборщик упал, а качать нечего: быстрый повтор, а потом просьба прислать отчёт
+                if not self._after_exit(b, code, db, step="prepare"):
+                    return None
+                waited = True
+                continue
+            else:
+                b.list_after = False
+            if self._untried(db) > untried:
+                # В обновлённом списке есть новые файлы — их качаем сразу, а не через раунд
+                self._event(b.name, "run", "В обновлённом списке есть новые файлы — качаю их")
+                return True
+            if not code:
+                return False
+        self._branch_stopped(b)
+        return None
+
+    @staticmethod
+    def _list_name(b: Branch) -> str:
+        return "Список фото и видео" if b.name == "unlim" else "Список файлов"
+
+    def _list_incomplete(self, b: Branch, code: int, now_what: str = "") -> None:
+        """Яндекс отдал список не весь: говорим об этом и назначаем следующий сбор, каждый раз вдвое позже.
+
+        До полного списка ветка не скажет «готово»: файлов, которых в нём нет, она просто не видела.
+        """
+        with self._lock:
+            b.list_after = b.list_partial = True
+            pause = min(self.retry_every * 2 ** min(b.list_fails, 16), max(self.retry_every, LIST_PAUSE_MAX_SEC))
+            b.list_fails += 1
+            b.list_next = time.time() + pause
+        why = "Яндекс не отдал его до конца" if code == EXIT_OUTAGE else "сбор прервался"
+        text = (f"{self._list_name(b)} пока собран не весь: {why}. {now_what}"
+                f"Соберу его ещё раз после {hhmm(b.list_next)}")
+        self._log(f"⚠️ {b.label}: {text}")
+        self._event(b.name, "warn", text)
+
+    def _list_complete(self, b: Branch) -> None:
+        """Список собран целиком."""
+        with self._lock:
+            b.list_partial = False
+            b.list_now()
 
     @staticmethod
     def _untried(db: tuple[Path, str, str]) -> int:
@@ -903,8 +1045,7 @@ class Rescue:
         """
         if code == EXIT_AUTH:
             action = "token" if b.name == "disk" else "cookies"
-            reason = ("Яндекс перестал принимать ключ доступа к Диску" if b.name == "disk"
-                      else "Нужно обновить доступ к Безлимиту")
+            reason = KEY_REJECTED if b.name == "disk" else "Нужно обновить доступ к Безлимиту"
             self._set_branch(b, state="needs_action", action=action, reason=reason, activity="")
             self._log(f"🔑 {b.label}: {reason}. Остальное продолжает качаться")
             self._event(b.name, "err", f"{reason} — эта часть на паузе")
@@ -947,20 +1088,23 @@ class Rescue:
             # Шаг «закончился», а в очереди остались нетронутые файлы: процесс оборвался
             # (у Python код падения тоже 1). Это не «скачано почти всё»
             return self._step_interrupted(b, code, left, deferred)
+        if code == EXIT_OUTAGE and b.name == "disk" and any(
+                "already_running | " in line for line in self._task_lines(SLOT_DISK)):
+            # Эту же базу качает консоль: Яндекс ни при чём, и «Яндекс не отвечает» было бы неправдой
+            b.odd_rounds = 0
+            self._event(b.name, "wait", f"{OTHER_WINDOW} — жду, пока оно закончит")
+            return self._wait_round(b, deferred, outage=False, kind="crash", reason=OTHER_WINDOW)
         if code in (EXIT_OUTAGE, EXIT_DEFERRED) or (code in (0, EXIT_PARTIAL) and deferred):
             b.odd_rounds = 0
             return self._wait_round(b, deferred, outage=(code == EXIT_OUTAGE))
         if code in (0, EXIT_PARTIAL):
             with self._lock:
-                if b.relist:  # «Обновить список» нажали, пока шаг заканчивался
+                if b.relist or b.list_after:  # «Обновить список» нажали, пока шаг заканчивался
                     return True
-            failed = int(stats.get("failed") or 0)
-            reason = (f"Скачано почти всё: не скачалось {files_text(failed)}" if failed
-                      else "Все файлы сохранены")
+            kind, reason, said = self._done_text(stats)
             self._set_branch(b, state="done", activity="", reason=reason)
             self._log(f"✓ {b.label}: {reason}")
-            self._event(b.name, "ok", f"Готово. Не скачалось: {files_text(failed)}" if failed
-                        else "Готово: все файлы сохранены")
+            self._event(b.name, kind, said)
             return False
         b.odd_rounds += 1
         self._log(f"⚠️ {b.label}: шаг завершился с кодом {code} ({b.odd_rounds}/{RESCUE_STUCK_ROUNDS})")
@@ -973,6 +1117,24 @@ class Rescue:
         # Неизвестный код — процесс упал или его убили, а не «Яндекс не отвечает»
         return self._wait_round(b, deferred, outage=False, kind="crash",
                                 delay=min(self.retry_every, RESCUE_CRASH_RETRY_SEC))
+
+    @staticmethod
+    def _done_text(stats: dict) -> tuple[str, str, str]:
+        """Итог ветки: (вид строки ленты, причина для карточки, строка ленты). «Все файлы сохранены» —
+        только когда это правда."""
+        failed, nested = int(stats.get("failed") or 0), int(stats.get("nested_folders") or 0)
+        if failed:
+            n = files_text(failed)
+            return "ok", f"Скачано почти всё: не скачалось {n}", f"Готово. Не скачалось: {n}"
+        if nested:
+            but = "кроме файлов в папках внутри Безлимита"
+            return "ok", f"Скачано всё, {but}", f"Готово: скачано всё, {but}"
+        total = int(stats.get("total") or 0)
+        if total == int(stats.get("category_skipped") or 0):
+            text = "Скачивать нечего: " + ("ваш выбор не включает ни одного файла" if total
+                                           else "Яндекс вернул пустой список")
+            return "info", text, text
+        return "ok", "Все файлы сохранены", "Готово: все файлы сохранены"
 
     def _halt_for_overdraft(self, b: Branch) -> bool:
         """Диск переполнен: Яндекс закрыл программам доступ. Повторы не помогут — нужна подписка.
@@ -1009,12 +1171,14 @@ class Rescue:
                     delay: float | None = None, reason: str | None = None,
                     resume: str | None = None) -> bool:
         """Ждёт следующий раунд. kind: deferred — файлы на молчащих серверах, outage —
-        Яндекс не отвечает, crash — процесс оборвался (повтор раньше). reason — чем
-        заменить стандартный текст причины, resume — слово в ленту при возобновлении."""
+        Яндекс не отвечает, crash — процесс оборвался (повтор раньше), list — список собран
+        не весь. reason — чем заменить стандартный текст причины, resume — слово в ленту при
+        возобновлении («» — ничего)."""
         kind = kind or ("deferred" if deferred and not outage else "outage")
         next_at = time.time() + (self.retry_every if delay is None else delay)
         at = hhmm(next_at)
         reason_text = reason or {"deferred": f"Ждут Яндекса: {files_text(deferred)}",
+                                 "list": "Список файлов пока собран не весь",
                                  "outage": "Яндекс сейчас не отвечает",
                                  "crash": "Скачивание прервалось — пробую ещё раз"}[kind]
         with self._lock:
@@ -1051,9 +1215,10 @@ class Rescue:
         if self._stopped():
             self._branch_stopped(b)
             return False
-        if not manual:
-            self._event(b.name, "run", resume or ("Запускаю скачивание снова" if kind == "crash"
-                                                  else "Пробую отложенные файлы снова"))
+        if resume is None:
+            resume = "Запускаю скачивание снова" if kind == "crash" else "Пробую отложенные файлы снова"
+        if resume and not manual:
+            self._event(b.name, "run", resume)
         return True
 
     def _step_interrupted(self, b: Branch, code: int, left: int, deferred: int) -> bool:
@@ -1073,7 +1238,11 @@ class Rescue:
     def _halt_for_disk(self) -> None:
         """Нет места или папка недоступна — обе ветки ждут человека: файлы всё равно не лягут."""
         free = (free_space(config.get_config()["download_dir"], fresh=True) or {}).get("free")
-        reason = ("На диске закончилось место" if free is not None and free < LOW_FREE_BYTES
+        # Свободно 3 ГБ, а в очереди видео на 10 — это тоже «нет места», а не «папка недоступна»
+        left = sum(int(s.get(k) or 0) for s in (db_stats(paths.DB_FILE, "files", "remote_path"),
+                                                db_stats(paths.UNLIM_DB_FILE, "unlim_files", "file_id"))
+                   for k in ("bytes_pending", "bytes_in_progress", "bytes_failed"))
+        reason = ("На диске закончилось место" if free is not None and (free < LOW_FREE_BYTES or left > free)
                   else "Не получается записать файлы в папку")
         with self._launch_lock:
             self._stop_evt.set()
@@ -1127,7 +1296,14 @@ class Rescue:
             if code:
                 return code
         self._apply_disk_selection()
+        self._relist_pressed_late(b)
         return 0
+
+    def _relist_pressed_late(self, b: Branch) -> None:
+        """«Обновить список» нажали, пока готовилась очередь: ответили «собирается» — соберём после шага."""
+        with self._lock:
+            if b.name in self._relist_asked:
+                b.list_after = True
 
     def _disk_list_late(self, b: Branch) -> int:
         """Сбор списка, отложенный до конца первого шага скачивания (Branch.list_after)."""
@@ -1136,8 +1312,8 @@ class Rescue:
         if mode == "none":
             return 0
         code = self._disk_list(b, mode, roots, rec, allow_stale=False)
-        if code == 0:
-            self._apply_disk_selection()
+        if code not in (-1, PREPARE_NEEDS_ACTION, *HALT_CODES):
+            self._apply_disk_selection()  # и после неполного сбора: его новые файлы уже в очереди
         return code
 
     def _disk_list(self, b: Branch, mode: str, roots: list[str] | None, rec: dict | None,
@@ -1184,14 +1360,14 @@ class Rescue:
             else:
                 rec = {"at": time.time(), "whole": not roots, "folders": found}
             self._remember_listing("disk", rec)
+            self._list_complete(b)
             self._take_relist("disk")  # «Обновить список», нажатое во время этого сбора, исполнено
             total = int(db_stats(paths.DB_FILE, "files", "remote_path").get("total") or 0)
             self._event("disk", "ok", f"Список получен: {files_text(total)}")
         elif code in HALT_CODES:
             return code  # доступ, место или переполнение: «качаю по уже собранному» не поможет
         elif allow_stale and db_has_rows(paths.DB_FILE, "files"):
-            self._log(f"⚠️ Диск: список не обновился (код {code}) — качаю по уже собранному")
-            self._event("disk", "warn", "Список не обновился — качаю по уже собранному")
+            self._list_incomplete(b, code, "Качаю то, что в нём уже есть. ")
         else:
             return code
         return 0
@@ -1276,6 +1452,7 @@ class Rescue:
                 return code
         self._apply_category_choice(paths.UNLIM_DB_FILE, "unlim_files", "file_id", self.unlim_categories,
                                     "Безлимит")
+        self._relist_pressed_late(b)
         return 0
 
     @staticmethod
@@ -1291,7 +1468,7 @@ class Rescue:
         if not listing_stale(read_listing("unlim"), time.time()):
             return 0
         code = self._unlim_list(b, allow_stale=False)
-        if code == 0:
+        if code not in (-1, *HALT_CODES):
             self._apply_category_choice(paths.UNLIM_DB_FILE, "unlim_files", "file_id", self.unlim_categories,
                                         "Безлимит")
         return code
@@ -1305,21 +1482,33 @@ class Rescue:
         if code == -1:
             return -1
         if code == 0:
-            self._remember_listing("unlim", {"at": time.time(), "whole": True, "folders": []})
+            nested, examples = self._nested_folders()
+            # nested — в той же записи: Главная помнит о папках и после перезапуска программы
+            self._remember_listing("unlim", {"at": time.time(), "whole": True, "folders": [], "nested": nested})
+            self._list_complete(b)
             self._take_relist("unlim")  # «Обновить список», нажатое во время этого сбора, исполнено
             self._note_outside_try(None)
             total = int(db_stats(paths.UNLIM_DB_FILE, "unlim_files", "file_id").get("total") or 0)
             self._event("unlim", "ok", f"Список получен: {files_text(total)}")
+            if nested:
+                self._warn_nested(nested, examples)
         elif code in HALT_CODES:
             return code
         elif allow_stale and db_has_rows(paths.UNLIM_DB_FILE, "unlim_files"):
             if unlim_has_rows_outside(paths.UNLIM_DB_FILE):
                 self._note_outside_try(time.time())
-            self._log(f"⚠️ Безлимит: список не обновился (код {code}) — качаю по уже собранному")
-            self._event("unlim", "warn", "Список не обновился — качаю по уже собранному")
+            self._list_incomplete(b, code, "Качаю то, что в нём уже есть. ")
         else:
             return code
         return 0
+
+    def _warn_nested(self, count: int, examples: list[str]) -> None:
+        """В Безлимите есть папки, а их файлы сборщик не берёт: молчать об этом нельзя."""
+        names = ", ".join(f"«{x.rstrip('/').rsplit('/', 1)[-1]}»" for x in examples[:3])
+        shown = f": {names}" + (" и другие" if count > len(examples[:3]) else "") if names else ""
+        text = f"{nested_text(count, shown)} — если они вам нужны, напишите нам: ссылка во вкладке «Помощь»"
+        self._log(f"⚠️ Безлимит: {text}")
+        self._event("unlim", "warn", text)
 
     def _unlim_download(self, b: Branch) -> int:
         self._set_branch(b, state="downloading", activity="скачиваю файлы")

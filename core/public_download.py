@@ -17,15 +17,18 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import logging
 import os
 import re
 import sqlite3
+import stat
 import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -74,7 +77,6 @@ from utils import (  # noqa: E402
     LINKS_DIRNAME,
     MAX_DISK_WORKERS,
     MAX_NAME_LEN,
-    avoid_case_collision,
     categorize,
     ensure_dir,
     ensure_utf8_stdio,
@@ -91,14 +93,17 @@ from utils import (  # noqa: E402
     preview_path_for,
     previews_enabled,
     remove_quiet,
+    repair_env_file,
     resolve_local_path,
     retry_every_sec,
     sanitize_component,
     short_hash,
     sqlite_tx,
+    switch_to_wal,
     to_long_path,
     too_big_for_folder,
     under_webui,
+    utc_ts,
 )
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -118,6 +123,13 @@ LOCAL_DISK_GIVE_UP = 10
 FILE_TRIES = 3
 # Список ссылки старше этого собирается заново при новом запуске
 RELIST_SEC = 24 * 3600
+# Сколько раз за сбор списка переспрашиваем страницу, которая пришла пустой или повторилась. На всю
+# ссылку, а не на папку: если Яндекс всегда обещает лишнее, большая ссылка собиралась бы часами
+PAGE_RETRIES = 3
+# С этих слов начинается пометка (links.error) у ссылки, чей список Яндекс отдал не целиком
+SHORT_LIST = "Яндекс отдал список файлов не целиком"
+# Копия, изменённая позже скачивания хотя бы на столько, — правка человека (у FAT время с шагом 2 с)
+EDITED_AFTER_SEC = 10
 # Как часто ожидание раунда проверяет «Попробовать сейчас» и как часто печатается прогресс
 WAKE_POLL_SEC = 2.0
 PROGRESS_EVERY_SEC = 2.0
@@ -632,7 +644,7 @@ def _thread_http() -> requests.Session:
 def connect_db(path: str | os.PathLike | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path or DB_FILE), timeout=30, isolation_level=None)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(conn)
         conn.row_factory = sqlite3.Row
         ensure_schema(conn)
     except BaseException:
@@ -661,6 +673,8 @@ def list_link(api: PublicApi, conn: sqlite3.Connection, link, on_found=None) -> 
     root = link["root_path"] or "/"
     found = 0
     skipped = 0  # фото альбома, о которых Яндекс отдал не всё
+    short = 0    # сколько файлов и папок Яндекс обещал, но так и не прислал
+    retries = PAGE_RETRIES
     batch: list[tuple] = []
     folder_batch: list[tuple[str, float | None, float | None]] = []
     first = api.meta(link["public_url"], root)
@@ -681,8 +695,8 @@ def list_link(api: PublicApi, conn: sqlite3.Connection, link, on_found=None) -> 
             offset = 0
             seen_in_dir: set[str] = set()
             while True:
-                if path == root and offset == 0:
-                    data = first
+                if first is not None:
+                    data, first = first, None  # корень уже получен
                 else:
                     for att in range(3):
                         try:
@@ -719,13 +733,22 @@ def list_link(api: PublicApi, conn: sqlite3.Connection, link, on_found=None) -> 
                     folder_batch.clear()
                 if on_found:
                     on_found(found)
-                skipped += emb.get("skipped", 0)
-                offset += len(items) + emb.get("skipped", 0)
                 raw_total = emb.get("total")
                 try:
                     total = int(raw_total) if raw_total is not None else None
                 except (TypeError, ValueError):
                     total = None
+                if "completed" not in emb and not new_in_page and total is not None and offset < total:
+                    # Страница пустая или та же, а обещано больше: это обрыв, а не конец списка.
+                    # Принять его за конец нельзя — остальные файлы сочли бы удалёнными
+                    if retries:
+                        retries -= 1
+                        time.sleep(2 * (PAGE_RETRIES - retries))
+                        continue
+                    short += total - offset
+                    break
+                skipped += emb.get("skipped", 0)
+                offset += len(items) + emb.get("skipped", 0)
                 if "completed" in emb:
                     if emb["completed"]:
                         break
@@ -736,16 +759,19 @@ def list_link(api: PublicApi, conn: sqlite3.Connection, link, on_found=None) -> 
     if skipped:
         print(f"Пропущено {files_text(skipped)} ({label(link)}): Яндекс отдал о них не всё — "
               f"проверю их при следующем сборе списка", flush=True)
+    note = f"{SHORT_LIST}: не хватает примерно {short:,}".replace(",", " ") if short else None
+    if note:
+        print(f"{note} ({label(link)}). Остальное добавлю при следующем сборе списка", flush=True)
     with sqlite_tx(conn):
-        if not skipped:  # список с пропусками неполон: исчезнувшим по нему не считаем ничего
+        if not skipped and not short:  # список неполон: исчезнувшим по нему не считаем ничего
             conn.execute("UPDATE link_files SET status='gone' WHERE link_id=? AND gen<>? "
                          "AND status IN ('pending','failed')", (link["id"], gen))
         # Пока ничего не скачано, папку можно назвать по-настоящему (при добавлении Яндекс мог не ответить)
         nothing_yet = not conn.execute("SELECT 1 FROM link_files WHERE link_id=? AND status='downloaded' LIMIT 1",
                                        (link["id"],)).fetchone()
         rename = nothing_yet and name and name != link["name"]
-        conn.execute("UPDATE links SET gen=?, listed_at=?, name=?, kind=?, error_kind=NULL, error=NULL WHERE id=?",
-                     (gen, time.time(), name, kind, link["id"]))
+        conn.execute("UPDATE links SET gen=?, listed_at=?, name=?, kind=?, error_kind=NULL, error=? WHERE id=?",
+                     (gen, time.time(), name, kind, note, link["id"]))
         if rename:
             conn.execute("UPDATE links SET local_dir=NULL WHERE id=?", (link["id"],))
             conn.execute("UPDATE links SET local_dir=? WHERE id=?", (link_folder_name(conn, name), link["id"]))
@@ -770,6 +796,8 @@ class Job:
     local: str = ""  # место на диске на этот проход (Round._assign_targets)
     file_time: float | None = None
     created: float | None = None
+    local_path: str | None = None     # куда файл лёг в прошлый раз
+    downloaded_at: str | None = None  # и когда
 
 
 @dataclass
@@ -794,6 +822,52 @@ def local_target(download_dir: str, job: Job) -> str:
     if _is_album(job.public_url):
         return os.path.join(base, album_file_name(job.path))
     return resolve_local_path(base, job.path)
+
+
+def _own_copy(job: Job, target: str) -> str:
+    """Прежняя копия файла, которую можно заменить новой версией, или "".
+
+    Заменяем только то, что программа сама положила в эту же папку и чего с тех пор никто не менял:
+    дата изменения копии — с Яндекса или время записи, то есть не позже downloaded_at. Документ,
+    который человек правил, остаётся как есть, а новая версия ляжет рядом.
+    """
+    path, written = job.local_path, utc_ts(job.downloaded_at)
+    if not path or written is None or path_key(os.path.dirname(path)) != path_key(os.path.dirname(target)):
+        return ""
+    try:
+        st = os.lstat(to_long_path(path))
+    except OSError:
+        return ""
+    return path if stat.S_ISREG(st.st_mode) and st.st_mtime <= written + EDITED_AFTER_SEC else ""
+
+
+def _beside_names(job: Job, target: str) -> Iterator[str]:
+    """Имена рядом с занятым местом: «отчёт_a1b2c3.pdf», «отчёт_a1b2c3_2.pdf»…
+
+    Хеш — от адреса ссылки и пути файла: он тот же и в новой базе, и когда ссылку убрали и добавили
+    снова, поэтому свою копию программа находит и второй раз не качает.
+    """
+    folder, name = os.path.split(target)
+    tag = f"_{short_hash(f'{job.public_url}:{job.path}')}"
+    yield os.path.join(folder, name_with_tag(name, tag))
+    for n in itertools.count(2):
+        yield os.path.join(folder, name_with_tag(name, f"{tag}_{n}"))
+
+
+def _free_place(job: Job, target: str) -> tuple[str, bool]:
+    """Куда положить файл, не затерев чужого: target или имя рядом. (путь, лежит ли там уже этот файл).
+
+    Занять место мог человек, другая ссылка с тем же именем или сама программа, но она об этом не
+    помнит: база новая или ссылку убирали из списка. Как и на Диске, наш файл ляжет рядом.
+    """
+    if not os.path.lexists(to_long_path(target)) or _own_copy(job, target) == target:
+        return target, False
+    for path in _beside_names(job, target):
+        if not os.path.lexists(to_long_path(path)):
+            break
+        if local_copy_matches(path, job.size, job.md5):
+            return path, True
+    return path, False
 
 
 def _normalize_href(href: str) -> str:
@@ -835,11 +909,14 @@ def _download_file(job: Job, download_dir: str, dead: DeadHosts) -> Result:
     local = ""
     part = ""
     try:
-        local = avoid_case_collision(job.local or local_target(download_dir, job))
+        local = target = job.local or local_target(download_dir, job)
         parent = os.path.dirname(local)
         if parent:
             ensure_dir(to_long_path(parent))
         if local_copy_matches(local, job.size, job.md5):
+            return Result(job, "downloaded", local)
+        local, have = _free_place(job, target)
+        if have:
             return Result(job, "downloaded", local)
         if why := too_big_for_folder(parent or download_dir, job.size):
             return Result(job, "failed", error=f"local_file | {why}")
@@ -875,6 +952,7 @@ def _download_file(job: Job, download_dir: str, dead: DeadHosts) -> Result:
                 host_is_dead=dead.is_dead, reject_pages=False,
             )
             if failure is None:
+                local, _have = _free_place(job, target)  # пока качали, место могли занять
                 fs_helpers.replace_with_retry(part, to_long_path(local))
                 set_file_time(local, job.file_time, created=job.created)
                 return Result(job, "downloaded", local, written, api_ok=True)
@@ -940,7 +1018,7 @@ def _take_jobs(conn: sqlite3.Connection, now: float) -> list[Job]:
     rows = conn.execute(
         """
         SELECT f.link_id, f.path, f.size, f.md5, f.error, f.storage_host, f.preview_path,
-               f.file_time, f.created, l.public_url, l.local_dir, l.kind
+               f.file_time, f.created, f.local_path, f.downloaded_at, l.public_url, l.local_dir, l.kind
           FROM link_files f JOIN links l ON l.id = f.link_id
          WHERE l.state='active' AND l.error_kind IS NULL AND l.listed_at IS NOT NULL
            AND (l.limit_until IS NULL OR l.limit_until <= ?) AND f.status='pending'
@@ -949,7 +1027,8 @@ def _take_jobs(conn: sqlite3.Connection, now: float) -> list[Job]:
         (now,),
     ).fetchall()
     return [Job(r["link_id"], r["path"], r["size"], r["md5"], r["error"], r["storage_host"], r["preview_path"],
-                r["public_url"], r["local_dir"], r["kind"], file_time=r["file_time"], created=r["created"])
+                r["public_url"], r["local_dir"], r["kind"], file_time=r["file_time"], created=r["created"],
+                local_path=r["local_path"], downloaded_at=r["downloaded_at"])
             for r in rows]
 
 
@@ -1128,16 +1207,22 @@ class Round:
 
     def _assign_targets(self, jobs: list[Job]) -> None:
         """Каждому файлу — своё место на диске. «Docs/a.txt» и «docs/a.txt» в чужой папке на
-        Windows и macOS — один и тот же файл: второй затёр бы первый. Он получает хеш в имени."""
+        Windows и macOS — один и тот же файл: второй затёр бы первый. Он получает хеш в имени.
+        Файл, который владелец заменил, идёт на место своей прежней копии, где бы она ни лежала."""
         claimed = {path_key(r[0]) for r in self.conn.execute(
             "SELECT local_path FROM link_files WHERE status='downloaded' AND local_path IS NOT NULL")}
+        new = []
         for job in sorted(jobs, key=lambda j: (j.link_id, j.path)):
-            local = local_target(self.download_dir, job)
-            if path_key(local) in claimed:
-                folder, name = os.path.split(local)
-                local = os.path.join(folder, name_with_tag(name, f"_{short_hash(f'{job.link_id}:{job.path}')}"))
-            claimed.add(path_key(local))
-            job.local = local
+            job.local = local_target(self.download_dir, job)
+            if own := _own_copy(job, job.local):
+                job.local = own
+                claimed.add(path_key(own))
+            else:
+                new.append(job)
+        for job in new:
+            if path_key(job.local) in claimed:
+                job.local = next(p for p in _beside_names(job, job.local) if path_key(p) not in claimed)
+            claimed.add(path_key(job.local))
 
     def download(self, jobs: list[Job]) -> bool:
         """Проходит очередь. True — по ходу добавили или убрали ссылки: нужен новый проход."""
@@ -1190,8 +1275,10 @@ class Round:
         return changed and not self.aborted
 
     def run(self, relist: bool = False) -> None:
-        # Причины прошлого раунда (_note) устарели: ссылки пробуем снова — новые запишутся сами
-        self.conn.execute("UPDATE links SET error=NULL WHERE error_kind IS NULL AND error IS NOT NULL")
+        # Причины прошлого раунда (_note) устарели: ссылки пробуем снова — новые запишутся сами.
+        # Пометка о неполном списке верна, пока список не собран заново
+        self.conn.execute("UPDATE links SET error=NULL WHERE error_kind IS NULL AND error NOT LIKE ?",
+                          (SHORT_LIST + "%",))
         interrupted = False
         try:
             while True:
@@ -1235,6 +1322,22 @@ class Round:
             "SELECT COUNT(*) FROM links WHERE state='active' AND error_kind IS NULL AND listed_at IS NULL"
         ).fetchone()[0]
 
+    def unfinished(self) -> list[str]:
+        """Чего не хватает по ссылкам из списка, словами. Пусто — скачано всё.
+
+        По базе, а не по счётчикам раунда: файл, не скачавшийся в прошлый раз, сам в очередь не
+        возвращается, и раунд без него кончался словами «всё доступное скачано».
+        """
+        failed = self.conn.execute(
+            "SELECT COUNT(*) FROM link_files f JOIN links l ON l.id = f.link_id "
+            "WHERE l.state='active' AND l.error_kind IS NULL AND f.status='failed'").fetchone()[0]
+        broken, short = self.conn.execute(
+            "SELECT TOTAL(error_kind IS NOT NULL), TOTAL(error_kind IS NULL AND error LIKE ?) "
+            "FROM links WHERE state='active'", (SHORT_LIST + "%",)).fetchone()
+        return ([f"Не скачано: {files_text(failed)}"] if failed else []) + (
+            [f"Не работают ссылки: {int(broken)}"] if broken else []) + (
+            [f"Список файлов пришёл не целиком у ссылок: {int(short)}"] if short else [])
+
     def exit_code(self) -> int:
         c = self.counters
         if self.aborted == "local_disk":
@@ -1245,7 +1348,7 @@ class Round:
             return EXIT_OUTAGE
         if waiting or unlisted:
             return EXIT_DEFERRED
-        return EXIT_PARTIAL if c["failed"] or c["link_errors"] else EXIT_OK
+        return EXIT_PARTIAL if self.unfinished() else EXIT_OK
 
 
 def _nearest_limit(conn: sqlite3.Connection) -> float | None:
@@ -1289,8 +1392,9 @@ def run(conn: sqlite3.Connection, download_dir: str, workers: int, wait_mode: bo
             if not wait_mode or code not in (EXIT_OUTAGE, EXIT_DEFERRED):
                 meta_set(conn, "state", None)
                 meta_set(conn, "next_retry_at", None)
-                print("Готово: всё доступное по ссылкам скачано." if code == EXIT_OK else f"Раунд закончен (код {code}).",
-                      flush=True)
+                left = "".join(f" {x}." for x in rnd.unfinished()) if code == EXIT_PARTIAL else ""
+                print("Готово: всё доступное по ссылкам скачано." if code == EXIT_OK
+                      else f"Раунд закончен (код {code}).{left}", flush=True)
                 return code
             delay = float(retry_every_sec())
             until = _nearest_limit(conn)
@@ -1360,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help=f"потоков (макс {MAX_DISK_WORKERS})")
     p.add_argument("--relist", action="store_true", help="собрать списки ссылок заново")
     args = p.parse_args(argv)
+    repair_env_file(ENV_FILE)
     load_dotenv(ENV_FILE)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     conn = connect_db()

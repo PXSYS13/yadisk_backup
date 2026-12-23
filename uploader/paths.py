@@ -19,6 +19,8 @@ def __getattr__(name: str) -> Path:
         return _app_paths.COOKIES_FILE
     if name == "DB_FILE":
         return _app_paths.UPLOAD_DB_FILE
+    if name == "UNLIM_DB_FILE":
+        return _app_paths.UNLIM_DB_FILE
     if name == "CONFIG_FILE":
         return _app_paths.UPLOAD_CONFIG_FILE
     if name == "ENV_FILE":

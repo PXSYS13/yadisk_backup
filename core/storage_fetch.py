@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -29,6 +30,13 @@ STORAGE_TIMEOUT_SEC = 10
 STORAGE_RETRY_SEC = 1800
 # Ссылка на скачивание (первый шаг, до редиректа)
 LINK_TIMEOUT = (30, 60)
+# Дожидаться, пока скачанный файл ляжет на диск, и только потом давать ему имя и отмечать в базе.
+# Иначе после отключения света на месте файла с верным размером бывают нули, а программа считает его
+# сохранённым. False — не ждать
+FSYNC_DOWNLOADS = True
+# О нехватке места и сбое диска система иногда узнаёт только при сбросе. Остальные ошибки fsync
+# значат, что папка (обычно сетевая) сбрасывать не умеет: файлу это не мешает
+_FSYNC_FATAL_ERRNOS = {errno.EIO, errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
 
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
 _MAX_REDIRECTS = 5
@@ -129,6 +137,16 @@ def is_md5(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value.lower()) is not None
 
 
+def _sync_to_disk(f) -> None:
+    f.flush()
+    if FSYNC_DOWNLOADS:
+        try:
+            os.fsync(f.fileno())
+        except OSError as e:
+            if e.errno in _FSYNC_FATAL_ERRNOS:
+                raise
+
+
 def fetch_to_file(
     session, url: str, tmp_path: str, *,
     expected_size: int | None = None,
@@ -206,6 +224,7 @@ def fetch_to_file(
                             # print в закрытый вывод (Web UI закрыли) бросает OSError, на Windows —
                             # с EINVAL: это не ошибка записи файла, и файл из-за неё не бросаем
                             pass
+                _sync_to_disk(f)
     except requests.exceptions.HTTPError as e:
         resp = getattr(e, "response", None)
         code = getattr(resp, "status_code", None)

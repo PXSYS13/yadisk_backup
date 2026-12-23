@@ -80,18 +80,39 @@
       let i = 0;
       while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
       const digits = i >= 2 ? 1 : 0;
-      return `${n.toFixed(digits).replace('.', ',')} ${units[i]}`;
+      return `${n.toFixed(digits).replace('.', ',')}\u00a0${units[i]}`;
+    },
+    // Число не отрывается от следующего слова при переносе строки: «13 600 файлов», «15 мин».
+    // Путь к папке в конце фразы не трогаем: его копируют
+    nb(text) {
+      const s = String(text == null ? '' : text);
+      const cut = s.search(/ папк[уе] /);
+      const head = cut < 0 ? s : s.slice(0, cut);
+      return head
+        .replace(/(\d) (?=\d{3}(?!\d))/g, '$1\u00a0')
+        .replace(/(\d) (?=(?:[КМГТ]?Б|₽|ч|мин|сек|файл(?:а|ов)?)(?![а-яё]))/gi, '$1\u00a0') + s.slice(head.length);
     },
     hhmm(ts) {
       if (!ts) return '';
       return new Date(ts * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     },
+    // «сегодня», «завтра», «вчера», иначе «25.12» — для времени рядом
+    day(ts) {
+      if (!ts) return '';
+      const d = new Date(ts * 1000);
+      const now = new Date();
+      const days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate())
+        - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
+      const names = { '-1': 'вчера', 0: 'сегодня', 1: 'завтра' };
+      return names[days] || `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`;
+    },
     duration(sec) {
       if (sec == null || !isFinite(sec)) return '';
       sec = Math.max(0, Math.round(sec));
       const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
-      if (d) return `${d} ${plural(d, 'день', 'дня', 'дней')} ${h} ч`;
-      if (h) return `${h} ч ${m} мин`;
+      // Нулевую часть не пишем: «1 день», а не «1 день 0 ч»
+      if (d) return `${d} ${plural(d, 'день', 'дня', 'дней')}${h ? ` ${h} ч` : ''}`;
+      if (h) return `${h} ч${m ? ` ${m} мин` : ''}`;
       if (m) return `${m} мин`;
       return 'меньше минуты';
     },
@@ -411,12 +432,14 @@
   };
 
   // ── Запросы к программе ──
-  async function request(method, url, body) {
+  async function request(method, url, body, timeoutMs = 0) {
     // Демо показывает придуманные данные, а кнопки поменяли бы настоящие настройки и списки файлов
     if (method !== 'GET' && App.state.status && App.state.status.demo) {
       return { ok: false, error: 'Это демо: кнопки здесь ничего не меняют' };
     }
     let resp;
+    const ctl = timeoutMs && typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
     try {
       const headers = { 'X-Yadisk-UI': '1' };
       if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -424,12 +447,14 @@
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        ...(ctl ? { signal: ctl.signal } : {}),
       });
     } catch (e) {
+      clearTimeout(timer);
       return { ok: false, error: 'Программа не отвечает. Чёрное окно программы закрыто? Запустите её снова.' };
     }
     let data = null;
-    try { data = await resp.json(); } catch (e) { /* не JSON */ }
+    try { data = await resp.json(); } catch (e) { /* не JSON */ } finally { clearTimeout(timer); }
     if (!resp.ok) {
       const detail = data && (data.detail || data.msg);
       return { ok: false, data, error: typeof detail === 'string' ? detail : `Ошибка ${resp.status}` };
@@ -438,7 +463,7 @@
     return { ok: true, data };
   }
   App.api = {
-    get: (url) => request('GET', url),
+    get: (url, timeoutMs) => request('GET', url, undefined, timeoutMs),
     post: (url, body = {}) => request('POST', url, body),
     patch: (url, body = {}) => request('PATCH', url, body),
     del: (url) => request('DELETE', url),
@@ -705,7 +730,7 @@
   App.route = () => {
     const prevRoute = App.state.route;
     const parts = (location.hash || '#/home').replace(/^#\/?/, '').split('/');
-    const route = App.screens[parts[0]] ? parts[0] : 'home';
+    const route = Object.prototype.hasOwnProperty.call(App.screens, parts[0]) ? parts[0] : 'home';
     const params = { source: parts[1] || '' };
     App.state.route = route;
     App.state.params = params;
@@ -765,7 +790,8 @@
       let res;
       do {
         again = false;
-        res = await App.api.get(url);
+        // Первая проверка ключа у Яндекса держит ответ до 35 секунд; дольше — программа зависла
+        res = await App.api.get(url, 45000);
         if (again) continue;
         App.state.offline = !res.ok;
         if (res.ok) {
@@ -868,7 +894,7 @@
     const taskActive = Object.values(s.tasks || {}).some((t) => t && t.running);
     const job = s.update_job;
     const jobActive = !!(job && (job.state === 'running' || job.state === 'restarting'));
-    const pplActive = !!(App.People && App.People.s && App.People.s.statusData && App.People.s.statusData.running);
+    const pplActive = !!(App.state.route === 'people' && App.People && App.People.s && App.People.s.statusData && App.People.s.statusData.running);
     const uploadActive = !!(typeof App.uploadRunning === 'function' && App.uploadRunning());
     const active = !!(
       r.running ||

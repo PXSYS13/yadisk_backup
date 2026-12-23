@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -22,14 +23,21 @@ from sorter.organizer import (
     resume_sort_run,
     rollback_sort_run,
 )
-from sorter.organizer.executor import _check_free_space_for_ops
-from sorter.organizer.planner import _validate_source_and_target
+from sorter.organizer.executor import MovedCallback, _check_free_space_for_ops
+from sorter.organizer.planner import (
+    _validate_source_and_target,
+    confirm_hardlinks,
+    not_enough_space_text,
+)
 from sorter.state import SorterState
 from sorter.utils import (
+    DB_DAMAGED_TEXT,
     CancelledError,
     hhmm,
     human_bytes,
+    is_damaged_db,
     keep_awake,
+    path_key,
     to_long_path,
     validate_dir_safe,
 )
@@ -98,6 +106,24 @@ def _default_frozen_check() -> str | None:
         return None
 
 
+def _save_new_places(pairs: list[tuple[str, str]]) -> bool:
+    """Пишет новые места файлов в базы скачивания: иначе проверка назовёт их пропавшими и предложит качать заново."""
+    import organize
+    from webapp import paths as app_paths
+
+    _updated, saved = organize.sync_moved_paths_in_dbs(
+        pairs, app_paths.DB_FILE.parent, return_status=True
+    )
+    return saved
+
+
+MODE_WORDS = {"hardlink": "жёсткие ссылки", "copy": "копирование", "move": "перенос"}
+
+
+def _error_text(exc: BaseException) -> str:
+    return DB_DAMAGED_TEXT if is_damaged_db(exc) else str(exc)
+
+
 class TaskManager:
     """Потокобезопасный менеджер фоновых задач Web UI с прогрессом и лентой событий."""
 
@@ -106,12 +132,14 @@ class TaskManager:
         *,
         engine_factory: EngineFactory | None = None,
         frozen_check: Callable[[], str | None] | None = None,
+        moved_cb: MovedCallback | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._engine_factory = engine_factory
         self._frozen_check = frozen_check if frozen_check is not None else _default_frozen_check
+        self._moved_cb = moved_cb if moved_cb is not None else _save_new_places
 
         self._running: bool = False
         self._task: str | None = None
@@ -126,6 +154,8 @@ class TaskManager:
         self._error: str | None = None
         self._events: deque[dict[str, str]] = deque(maxlen=120)
         self._age_bridge_count_cache: int | None = None
+        self._bridges_lock = threading.Lock()
+        self._bridges_cache: tuple[Any, list[Any]] | None = None
         self._model_status_cache: dict[str, Any] = {"key": None, "data": None}
         self._idle_status_cache: dict[str, Any] = {"key": None, "data": None}
 
@@ -150,6 +180,14 @@ class TaskManager:
     def is_running(self) -> bool:
         with self._lock:
             return self._running
+
+    def age_bridges(self, state: SorterState) -> list[Any]:
+        """Очередь возрастных пар: одно вычисление на все запросы, пока база не изменилась."""
+        with self._bridges_lock:
+            key = (self._db_wal_sig(paths.DB_FILE), id(find_age_bridge_candidates))
+            if self._bridges_cache is None or key[0] is None or self._bridges_cache[0] != key:
+                self._bridges_cache = (key, find_age_bridge_candidates(state, top_k=200))
+            return self._bridges_cache[1]
 
     def invalidate_age_bridge_cache(self) -> None:
         """Сбрасывает кеш числа кандидатов возрастных мостов (после кластеризации и правок Студии)."""
@@ -250,12 +288,13 @@ class TaskManager:
         return stop_ev
 
     def _abort_unstarted_task(self, exc: BaseException) -> None:
+        reason = str(getattr(exc, "detail", "") or exc)  # str(HTTPException) начинается с номера «409: »
         with self._lock:
             self._running = False
             self._thread = None
             self._phase = "error"
-            self._error = str(exc)
-            self._message = f"Ошибка запуска задачи: {exc}"
+            self._error = reason
+            self._message = f"Ошибка запуска задачи: {reason}"
 
     def _spawn_worker(self, name: str, target: Callable[[], None]) -> None:
         try:
@@ -339,7 +378,11 @@ class TaskManager:
                             else:
                                 self.add_event("info", scan_ev_text)
 
-                            pending_media = state.list_media(scan_status="pending")
+                            pending_media = [
+                                m
+                                for m in state.list_media(scan_status="pending")
+                                if path_key(str(m["source_root"])) == path_key(clean_dir)
+                            ]
                             vision_stats = {
                                 "total": len(pending_media),
                                 "processed": 0,
@@ -424,24 +467,24 @@ class TaskManager:
                                     engine,
                                     stop_event=stop_ev,
                                     progress_cb=_on_vision_progress,
+                                    source_root=clean_dir,
                                 )
 
-                            cluster_msg = ""
                             if recluster and not stop_ev.is_set():
                                 self._set_state(
                                     phase="clustering",
                                     message="Кластеризация лиц по людям…",
                                 )
                                 self.add_event("info", "Запуск кластеризации лиц…")
-                                c_stats = run_initial_clustering(state)
-                                cluster_msg = f", кластеров: {c_stats['clusters_created']}"
+                                run_initial_clustering(state)
                                 self.invalidate_age_bridge_cache()
 
-                            final_stats = state.get_stats()
+                            # Итог — об этой папке: в базе лежат и другие, и файлы, которых уже нет на диске
+                            ready = scan_summary.unchanged_skipped + vision_stats["scanned"]
+                            faces, persons = state.count_faces_in_folder(clean_dir)
                             msg = (
-                                f"Готово: обработано {final_stats['scanned']} из {final_stats['media_total']} файлов, "
-                                f"лиц: {final_stats['faces_active']}, профилей: {final_stats['persons_total']}"
-                                f"{cluster_msg}"
+                                f"Готово: обработано {min(ready, scan_summary.discovered)} "
+                                f"из {scan_summary.discovered} файлов, лиц: {faces}, профилей: {persons}"
                             )
                             issues: list[str] = []
                             if scan_summary.io_errors > 0:
@@ -453,6 +496,10 @@ class TaskManager:
                             self._set_progress(total_items, total_items, "", percent=100.0)
                             if issues:
                                 msg += f" ({', '.join(issues)})"
+                            unreadable = scan_summary.unreadable_text()
+                            if unreadable:
+                                msg += f". {unreadable}"
+                            if issues:
                                 self.add_event("warn", msg)
                                 self._set_state(phase="done", message=msg, error="; ".join(issues))
                             else:
@@ -464,8 +511,9 @@ class TaskManager:
                     self._set_state(phase="cancelled", message=msg, clear_error=True)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("Сбой фонового сканирования")
-                    self.add_event("err", f"Ошибка сканирования: {exc}")
-                    self._set_state(phase="error", message=f"Ошибка: {exc}", error=str(exc))
+                    reason = _error_text(exc)
+                    self.add_event("err", f"Ошибка сканирования: {reason}")
+                    self._set_state(phase="error", message=f"Ошибка: {reason}", error=reason)
                 finally:
                     self.invalidate_age_bridge_cache()
                     with self._lock:
@@ -498,8 +546,9 @@ class TaskManager:
                             self._set_state(phase="done", message=msg, clear_error=True)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("Сбой кластеризации")
-                    self.add_event("err", f"Ошибка кластеризации: {exc}")
-                    self._set_state(phase="error", message=f"Ошибка: {exc}", error=str(exc))
+                    reason = _error_text(exc)
+                    self.add_event("err", f"Ошибка кластеризации: {reason}")
+                    self._set_state(phase="error", message=f"Ошибка: {reason}", error=reason)
                 finally:
                     self.invalidate_age_bridge_cache()
                     with self._lock:
@@ -510,7 +559,13 @@ class TaskManager:
             self._abort_unstarted_task(exc)
             raise
 
-    def start_sort(self, options: SortOptions, *, allow_move: bool = False) -> DryRunPlan:
+    def start_sort(
+        self,
+        options: SortOptions,
+        *,
+        allow_move: bool = False,
+        before_start: Callable[[], None] | None = None,
+    ) -> DryRunPlan:
         """Синхронно строит и проверяет план сортировки, затем запускает выполнение в фоне."""
         if self.is_running():
             raise TaskBusyError("Сейчас уже выполняется другая задача")
@@ -525,23 +580,26 @@ class TaskManager:
                 "Режим перемещения (move) изменяет исходную папку и требует явного "
                 "подтверждения allow_move=True"
             )
+        switched = confirm_hardlinks(plan)
         if not plan.enough_space:
-            raise ValueError(
-                f"Недостаточно свободного места на диске: требуется {human_bytes(plan.required_bytes)} "
-                f"(+100 МБ запас), доступно {human_bytes(plan.free_bytes)}"
-            )
+            raise ValueError(not_enough_space_text(plan))
 
         stop_ev = self._begin_task(
             "sort",
             "sorting",
-            f"Выполняю сортировку ({plan.effective_mode}): 0 из {len(plan.ops)}…",
+            f"Раскладываю по папкам: 0 из {len(plan.ops)}…",
         )
         try:
+            if before_start is not None:
+                before_start()  # пока строился план, могло начаться скачивание; теперь оно уже не начнётся
             self._set_progress(0, len(plan.ops), "", done_ops=0, skipped_ops=0, failed_ops=0)
             self.add_event(
                 "run",
-                f"Запуск сортировки ({plan.effective_mode}): операций {len(plan.ops)} -> {plan.target_dir}",
+                f"Раскладываю по папкам ({MODE_WORDS.get(plan.effective_mode, plan.effective_mode)}), "
+                f"операций: {len(plan.ops)}. Папка: {plan.target_dir}",
             )
+            if switched:
+                self.add_event("warn", switched)
 
             def _worker() -> None:
                 try:
@@ -567,6 +625,7 @@ class TaskManager:
                             allow_move=allow_move,
                             stop_event=stop_ev,
                             progress_cb=_on_progress,
+                            moved_cb=self._moved_cb,
                         )
 
                     for warn_item in res.warnings[:10]:
@@ -628,8 +687,9 @@ class TaskManager:
                         self._set_state(phase="done", message=msg, error=err_detail)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("Сбой выполнения сортировки")
-                    self.add_event("err", f"Ошибка сортировки: {exc}")
-                    self._set_state(phase="error", message=f"Ошибка: {exc}", error=str(exc))
+                    reason = _error_text(exc)
+                    self.add_event("err", f"Ошибка сортировки: {reason}")
+                    self._set_state(phase="error", message=f"Ошибка: {reason}", error=reason)
                 finally:
                     with self._lock:
                         self._running = False
@@ -640,7 +700,13 @@ class TaskManager:
             raise
         return plan
 
-    def start_resume(self, run_id: int, *, allow_move: bool = False) -> None:
+    def start_resume(
+        self,
+        run_id: int,
+        *,
+        allow_move: bool = False,
+        before_start: Callable[[], None] | None = None,
+    ) -> None:
         """Синхронно проверяет запуск и продолжает незавершённые операции в фоне."""
         if self.is_running():
             raise TaskBusyError("Сейчас уже выполняется другая задача")
@@ -682,6 +748,8 @@ class TaskManager:
 
         stop_ev = self._begin_task("sort", "sorting", f"Продолжаю сортировку #{run_id}…")
         try:
+            if before_start is not None:
+                before_start()
             self._set_progress(
                 done_init + skipped_init + failed_init,
                 total_ops,
@@ -716,6 +784,7 @@ class TaskManager:
                             allow_move=allow_move,
                             stop_event=stop_ev,
                             progress_cb=_on_progress,
+                            moved_cb=self._moved_cb,
                         )
 
                     for warn_item in res.warnings[:10]:
@@ -777,8 +846,9 @@ class TaskManager:
                         self._set_state(phase="done", message=msg, error=err_detail)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("Сбой довыполнения сортировки #%d", run_id)
-                    self.add_event("err", f"Ошибка довыполнения #{run_id}: {exc}")
-                    self._set_state(phase="error", message=f"Ошибка: {exc}", error=str(exc))
+                    reason = _error_text(exc)
+                    self.add_event("err", f"Ошибка довыполнения #{run_id}: {reason}")
+                    self._set_state(phase="error", message=f"Ошибка: {reason}", error=reason)
                 finally:
                     with self._lock:
                         self._running = False
@@ -788,7 +858,9 @@ class TaskManager:
             self._abort_unstarted_task(exc)
             raise
 
-    def start_rollback(self, run_id: int) -> None:
+    def start_rollback(
+        self, run_id: int, *, before_start: Callable[[], None] | None = None
+    ) -> None:
         """Синхронно проверяет запуск и безопасно откатывает его в фоновом потоке."""
         if self.is_running():
             raise TaskBusyError("Сейчас уже выполняется другая задача")
@@ -802,6 +874,8 @@ class TaskManager:
         done_ops = int(run.get("done_ops", 0))
         stop_ev = self._begin_task("rollback", "rollback", f"Откатываю сортировку #{run_id}…")
         try:
+            if before_start is not None:
+                before_start()
             self._set_progress(0, done_ops, "", done_ops=0, skipped_ops=0, failed_ops=0)
             self.add_event("run", f"Начинаю безопасный откат сортировки #{run_id}")
 
@@ -834,6 +908,7 @@ class TaskManager:
                                 run_id,
                                 stop_event=stop_ev,
                                 progress_cb=_on_progress,
+                                moved_cb=self._moved_cb,
                             )
 
                     for warn_item in res.warnings[:10]:
@@ -877,8 +952,9 @@ class TaskManager:
                             self._set_state(phase="done", message=msg, clear_error=True)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("Сбой отката сортировки #%d", run_id)
-                    self.add_event("err", f"Ошибка отката #{run_id}: {exc}")
-                    self._set_state(phase="error", message=f"Ошибка: {exc}", error=str(exc))
+                    reason = _error_text(exc)
+                    self.add_event("err", f"Ошибка отката #{run_id}: {reason}")
+                    self._set_state(phase="error", message=f"Ошибка: {reason}", error=reason)
                 finally:
                     with self._lock:
                         self._running = False
@@ -887,6 +963,14 @@ class TaskManager:
         except BaseException as exc:
             self._abort_unstarted_task(exc)
             raise
+
+    def forget_result(self) -> None:
+        """После сброса индекса итог и ошибка прошлой задачи уже ни о чём не говорят."""
+        self.invalidate_age_bridge_cache()
+        with self._lock:
+            self._task = None
+        self._set_progress(0, 0)
+        self._set_state(phase="idle", message="", clear_error=True)
 
     def stop(self) -> bool:
         """Запрашивает мягкую остановку активной фоновой задачи."""
@@ -991,28 +1075,36 @@ class TaskManager:
                 else None
             )
 
+        db_damaged = False
         if idle_hit is not None:
             cached_stats, cached_undo, age_bridge_count = idle_hit
             stats = dict(cached_stats)
             last_undo = dict(cached_undo) if cached_undo is not None else None
         else:
-            with SorterState(paths.DB_FILE) as state:
-                if not is_active:
-                    self.reconcile_stale_runs(state)
-                stats = state.get_stats()
-                if int(stats.get("persons_total", 0)) < 2:
-                    age_bridge_count = 0
+            try:
+                with SorterState(paths.DB_FILE) as state:
                     if not is_active:
+                        self.reconcile_stale_runs(state)
+                    stats = state.get_stats()
+                    if int(stats.get("persons_total", 0)) < 2:
+                        age_bridge_count = 0
+                        if not is_active:
+                            with self._lock:
+                                self._age_bridge_count_cache = 0
+                    elif is_active or cached_bridges is not None:
+                        age_bridge_count = cached_bridges if cached_bridges is not None else 0
+                    else:
+                        age_bridge_count = min(25, len(self.age_bridges(state)))
                         with self._lock:
-                            self._age_bridge_count_cache = 0
-                elif is_active or cached_bridges is not None:
-                    age_bridge_count = cached_bridges if cached_bridges is not None else 0
-                else:
-                    age_bridge_count = len(find_age_bridge_candidates(state, top_k=25))
-                    with self._lock:
-                        if not self._running and self._age_bridge_count_cache is None:
-                            self._age_bridge_count_cache = age_bridge_count
-                raw_undo = state.get_last_undoable()
+                            if not self._running and self._age_bridge_count_cache is None:
+                                self._age_bridge_count_cache = age_bridge_count
+                    raw_undo = state.get_last_undoable()
+            except sqlite3.DatabaseError as exc:
+                if not is_damaged_db(exc):
+                    raise
+                # Без ответа вкладка не открылась бы вовсе, а сбросить базу можно только на ней
+                db_damaged = True
+                stats, raw_undo, age_bridge_count = {}, None, 0
 
             last_undo = None
             if raw_undo is not None:
@@ -1022,7 +1114,7 @@ class TaskManager:
                     "description": str(raw_undo["description"]),
                     "created_at": float(raw_undo["created_at"]),
                 }
-            if not is_active:
+            if not is_active and not db_damaged:
                 post_sig = self._db_wal_sig(paths.DB_FILE)
                 with self._lock:
                     if not self._running and post_sig is not None:
@@ -1043,6 +1135,8 @@ class TaskManager:
             message = self._message
             error = self._error
             events = list(self._events)
+        if db_damaged and not running:
+            phase, message, error = "error", DB_DAMAGED_TEXT, DB_DAMAGED_TEXT
 
         return {
             "running": running,
@@ -1054,6 +1148,7 @@ class TaskManager:
             "config": cfg,
             "model": model_info,
             "stats": stats,
+            "db_damaged": db_damaged,
             "age_bridge_count": age_bridge_count,
             "last_undo": last_undo,
             "events": events,

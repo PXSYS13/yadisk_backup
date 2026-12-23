@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from core.fs_helpers import pick_folder_dialog
 from unlim_common import reset_failed_files
 from utils import (
     CATEGORY_LABELS,
@@ -34,6 +37,7 @@ from utils import (
 )
 from webapp import (
     access,
+    autocheck,
     config,
     folders,
     paths,
@@ -93,6 +97,10 @@ from webapp.verify_routes import (  # noqa: F401 — реэкспорт для �
 log = logging.getLogger("webui")
 router = APIRouter()
 
+# Сколько ждать сеть, когда программа запустилась вместе с компьютером
+NETWORK_WAIT_SEC = 180
+NETWORK_STEP_SEC = 3
+
 # Совместимость с тестами, подменяющими как webapp.rescue.rescue, так и webapp.control.rescue
 _default_rescue = rescue_mod.rescue
 rescue = _default_rescue
@@ -117,6 +125,11 @@ def busy_msg() -> str:
     return ""
 
 
+def _start_blocked() -> str:
+    """Почему сейчас нельзя начать скачивание («» — можно)."""
+    return tm.frozen() or (ORGANIZE_BUSY if organize_moving() else busy_msg())
+
+
 # ── Настройки: что и как качать ──
 
 
@@ -130,6 +143,7 @@ class SettingsPayload(BaseModel):
     previews: bool | None = None
     resume: bool | None = None
     auto_update: bool | None = None
+    autocheck_hours: int | None = None
 
 
 @router.get("/api/settings")
@@ -178,6 +192,10 @@ def api_set_settings(p: SettingsPayload):
         updates["BACKUP_RESUME_ON_START"] = "1" if p.resume else "0"
     if p.auto_update is not None:
         updates["BACKUP_AUTO_UPDATE"] = "1" if p.auto_update else "0"
+    if p.autocheck_hours is not None:
+        if p.autocheck_hours not in config.AUTOCHECK_HOURS:
+            raise HTTPException(400, "Проверять новые файлы можно раз в 6, 12 или 24 часа")
+        updates["BACKUP_AUTOCHECK_HOURS"] = str(p.autocheck_hours)
     config.ensure_env_file()
     if updates:
         config.env_set_many_verified(updates)
@@ -185,6 +203,10 @@ def api_set_settings(p: SettingsPayload):
     shown = [f"{k}={folders_note if k == 'BACKUP_DISK_FOLDERS' else v}" for k, v in updates.items()]
     log.info("настройки сохранены: %s", ", ".join(shown) or "без изменений")
     out = {"ok": True, "settings": config.get_settings()}
+    if changes_what:
+        _rescue().selection_changed(out["settings"])
+    if p.autocheck_hours is not None:
+        autocheck.auto.switched()
     # Число одновременных скачиваний задаётся при запуске: идущее скачивание
     # переключатель не меняет, и человек ждал бы, что интернет освободится сразу
     if p.gentle is not None and p.gentle != gentle_was and _rescue().is_running():
@@ -197,20 +219,61 @@ class DownloadDirPayload(BaseModel):
     download_dir: str
 
 
+def _dir_locked() -> str:
+    """Почему сейчас нельзя сменить папку (пусто — можно)."""
+    if _rescue().is_running():
+        # Раунды спасения качают в одну папку; смена посреди них расколола бы бэкап
+        return "Сначала остановите скачивание — потом можно сменить папку"
+    if tm.any_alive(SLOT_LINKS):
+        return "Сначала остановите скачивание по ссылкам — потом можно сменить папку"
+    if organize_moving():
+        return ORGANIZE_BUSY
+    if busy := busy_msg():
+        return busy
+    if tm.any_alive(SLOT_DISK) or tm.any_alive(UNLIM_SLOT_PREFIX):
+        return "Сначала дождитесь конца текущей операции — потом можно сменить папку"
+    return ""
+
+
+# Окно выбора папки одно на всю программу: второе спряталось бы за первым
+_pick_lock = threading.Lock()
+# Выбрали диск целиком (E:\) — складывать файлы в его корень нельзя, заводим на нём папку
+DRIVE_FOLDER_NAME = "Яндекс Диск"
+
+
+@router.post("/api/config/pick_dir")
+def api_pick_dir():
+    """«Выбрать папку»: системное окно выбора на этом компьютере.
+
+    Здесь ничего не сохраняется: путь возвращается в форму, и её кнопка проверяет его так же,
+    как набранный руками (api_set_dir).
+    """
+    if locked := _dir_locked():
+        raise HTTPException(409, locked)
+    if not _pick_lock.acquire(blocking=False):
+        raise HTTPException(409, "Окно выбора папки уже открыто — посмотрите, не спряталось ли оно за браузером")
+    try:
+        cfg = config.get_config()
+        start = cfg["download_dir"] if cfg.get("download_dir_set") else ""
+        res = pick_folder_dialog(start, "Папка для файлов с Яндекс.Диска")
+    finally:
+        _pick_lock.release()
+    if not res.get("ok"):
+        log.warning("окно выбора папки не открылось: %s", res.get("error"))
+        raise HTTPException(503, "Не получилось открыть окно выбора папки — впишите путь в поле вручную")
+    if not res.get("picked"):
+        return {"ok": True, "picked": False}
+    path = os.path.normpath(str(res["path"]))
+    whole_drive = os.path.dirname(path) == path
+    return {"ok": True, "picked": True, "whole_drive": whole_drive,
+            "path": os.path.join(path, DRIVE_FOLDER_NAME) if whole_drive else path}
+
+
 @router.post("/api/config/download_dir")
 def api_set_dir(payload: DownloadDirPayload):
     d = (payload.download_dir or "").strip()
-    if _rescue().is_running():
-        # Раунды спасения качают в одну папку; смена посреди них расколола бы бэкап
-        raise HTTPException(409, "Сначала остановите скачивание — потом можно сменить папку")
-    if tm.any_alive(SLOT_LINKS):
-        raise HTTPException(409, "Сначала остановите скачивание по ссылкам — потом можно сменить папку")
-    if organize_moving():
-        raise HTTPException(409, ORGANIZE_BUSY)
-    if busy := busy_msg():
-        raise HTTPException(409, busy)
-    if tm.any_alive(SLOT_DISK) or tm.any_alive(UNLIM_SLOT_PREFIX):
-        raise HTTPException(409, "Сначала дождитесь конца текущей операции — потом можно сменить папку")
+    if locked := _dir_locked():
+        raise HTTPException(409, locked)
     ok, msg = is_safe_download_dir(d)
     if ok and _inside_program(d):
         ok, msg = False, "Это папка самой программы: файлы с Диска легли бы поверх её файлов. Выберите другую"
@@ -261,13 +324,8 @@ def api_rescue_start():
             # Безлимит качается, Диск ждал подписки: «Я продлил подписку — продолжить»
             return _continue_after_subscription()
         return _resp(r.start())  # идёт — значит «попробовать отложенные сейчас»
-    frozen = tm.frozen()
-    if frozen:  # идёт обновление программы: задачи всё равно не запустились бы
-        return {"ok": False, "msg": frozen}
-    if organize_moving():
-        return {"ok": False, "msg": ORGANIZE_BUSY}
-    if busy := busy_msg():
-        return {"ok": False, "msg": busy}
+    if blocked := _start_blocked():
+        return {"ok": False, "msg": blocked}
     cfg = config.get_config()
     if do_disk and (r.waits_for("disk", "overdraft") or access.token_snapshot(cfg["token"]).get("overdraft")):
         access.invalidate_token_cache()
@@ -281,6 +339,10 @@ def api_rescue_start():
         # Качать нечего: Диск переполнен, а Безлимит не выбран или не подключён. Запуск только
         # собрал бы список и снова остановился на «переполнен»
         return {"ok": False, "msg": STILL_FULL}
+    # Яндекс мог отвечать на проверку ключа полминуты. За это время в соседней вкладке успевали начать
+    # сортировку, проверку файлов или чистку, и они портили друг другу файлы — смотрим ещё раз
+    if blocked := _start_blocked():
+        return {"ok": False, "msg": blocked}
     workers, batch = rescue_workers(st)
     ok, msg = r.start(workers=workers, batch=batch, do_disk=do_disk, do_unlim=do_unlim,
                       disk_categories=st["categories"], unlim_categories=st["categories"],
@@ -290,15 +352,35 @@ def api_rescue_start():
     return {"ok": ok, "msg": msg, "notes": src["notes"] if ok else []}
 
 
+def wait_for_network() -> None:
+    """Программа запустилась вместе с компьютером (лаунчер с --no-browser), а Wi-Fi ещё подключается:
+    без ожидания первая же попытка не удалась бы и следующая была бы только через полчаса."""
+    if os.environ.get("YADISK_NO_BROWSER") != "1":
+        return
+    deadline = time.monotonic() + NETWORK_WAIT_SEC
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("cloud-api.yandex.net", 443), timeout=5).close()
+            return
+        except OSError:
+            time.sleep(NETWORK_STEP_SEC)
+
+
+def _wants_resume(r) -> bool:
+    return (os.environ.get("YADISK_DEMO") != "1" and not r.is_running()
+            and config.resume_pending() and bool(config.get_settings()["resume"]))
+
+
 def resume_after_restart() -> bool:
     """Программу закрыли посреди скачивания (окно, перезагрузка, пропал свет) — продолжаем сами,
     как просили в сообществе. Только если человек не нажимал «Остановить» и не выключил это
     в «Настройках». True — скачивание запущено."""
     r = _rescue()
     try:
-        if os.environ.get("YADISK_DEMO") == "1" or r.is_running():
+        if not _wants_resume(r):
             return False
-        if not config.resume_pending() or not config.get_settings()["resume"]:
+        wait_for_network()
+        if not _wants_resume(r):  # пока ждали сеть, человек мог сам продолжить или передумать
             return False
         res = api_rescue_start()
         if res.get("ok"):
@@ -338,6 +420,7 @@ def api_rescue_retry_failed(p: RetryFailedPayload):
     if p.source in ("unlim", "all") and paths.UNLIM_DB_FILE.exists():
         try:
             n += reset_failed_files(str(paths.UNLIM_DB_FILE))
+            invalidate_db_stats_cache(paths.UNLIM_DB_FILE)
         except sqlite3.Error as e:
             return {"ok": False, "msg": f"База Безлимита занята: {e}"}
     r = _rescue()
@@ -609,38 +692,42 @@ def safe_remove_db_files(base_file: Path) -> tuple[bool, str]:
         time.sleep(0.3)
 
 
-@router.post("/api/disk/clear")
-def disk_clear():
-    """«Забыть список файлов» Диска: очистка БД + надёжная остановка задач."""
+def _forget_list(db_file: Path, slots: str, whose: str) -> dict:
+    """«Забыть список файлов»: останавливает всё, что пишет в базу источника, и удаляет её.
+
+    Спасение у обоих источников одно, поэтому останавливается и второй — и об этом говорим прямо
+    (stopped). Сами его не перезапускаем: вместе с ним сразу собрался бы и только что забытый список.
+    """
     if frozen := tm.frozen():
         return {"ok": False, "msg": frozen}
     if busy := busy_msg():
         return {"ok": False, "msg": busy}
     config.set_resume_pending(False)
     r = _rescue()
-    if r.is_running():
+    stopped = r.is_running()
+    if stopped:
         r.stop()
     r.forget()
-    stop_and_wait(tm.stop_matching(SLOT_DISK))
-    res = safe_remove_db_files(paths.DB_FILE)
-    invalidate_db_stats_cache(paths.DB_FILE)
+    stop_and_wait(tm.stop_matching(slots))
+    ok, msg = safe_remove_db_files(db_file)
+    invalidate_db_stats_cache(db_file)
+    if ok:
+        msg = (f"Список файлов {whose} забыт" + (", скачивание остановлено" if stopped else "")
+               + ". Программа соберёт его заново, когда вы нажмёте на Главной «Сохранить мои файлы»")
+    elif stopped:
+        msg += " Скачивание остановлено — продолжить можно кнопкой на Главной."
+    return {"ok": ok, "msg": msg, "stopped": stopped}
+
+
+@router.post("/api/disk/clear")
+def disk_clear():
+    """«Забыть список файлов» Диска."""
+    res = _forget_list(paths.DB_FILE, SLOT_DISK, "Диска")
     folders.invalidate_folders_summary_cache()
-    return _resp(res)
+    return res
 
 
 @router.post("/api/unlim/clear")
 def unlim_clear():
-    """«Забыть список файлов» Безлимита: очистка БД + надёжная остановка воркеров."""
-    if frozen := tm.frozen():
-        return {"ok": False, "msg": frozen}
-    if busy := busy_msg():
-        return {"ok": False, "msg": busy}
-    config.set_resume_pending(False)
-    r = _rescue()
-    if r.is_running():
-        r.stop()
-    r.forget()
-    stop_and_wait(tm.stop_matching(UNLIM_SLOT_PREFIX))
-    res = safe_remove_db_files(paths.UNLIM_DB_FILE)
-    invalidate_db_stats_cache(paths.UNLIM_DB_FILE)
-    return _resp(res)
+    """«Забыть список файлов» Безлимита."""
+    return _forget_list(paths.UNLIM_DB_FILE, UNLIM_SLOT_PREFIX, "Безлимита")

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3f5f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#080b10" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Бэкап Диска">
+<title>Бэкап Яндекс.Диска</title>
+<link rel="icon" type="image/png" id="icon">
+<link rel="apple-touch-icon" id="touch-icon">
+<!-- Страница для телефона (webapp/phone.py): только посмотреть. Один файл без внешних частей; текст
+     приходит готовым и вставляется как текст, а не как разметка -->
+<style nonce="__NONCE__">
+/* Цвета — те же, что у программы (app.css): страница должна выглядеть её частью */
+:root{color-scheme:light dark;--bg:#f3f5f9;--surface:#fff;--well:#e2e8f2;--border:rgba(15,23,42,.09);--text:#0f172a;--text-2:#3f485b;--text-3:#5a667c;
+  --ok:#0f7640;--ok-fill:#10b981;--ok-grad:linear-gradient(90deg,#34d399,#059669);--wait:#925705;--wait-fill:#e59a1a;--err:#b42323;--err-fill:#dc2626;
+  --shadow:0 1px 2px rgba(15,23,42,.04),0 10px 26px -12px rgba(15,23,42,.09)}
+@media (prefers-color-scheme:dark){:root{--bg:#080b10;--surface:#111722;--well:#1e283b;--border:rgba(255,255,255,.08);--text:#e6ecf5;--text-2:#adb8ca;--text-3:#8996ab;
+  --ok:#6ee7b7;--ok-fill:#22c55e;--ok-grad:linear-gradient(90deg,#6ee7b7,#10b981);--wait:#facc6b;--wait-fill:#eab308;--err:#fca5a5;--err-fill:#ef4444;
+  --shadow:0 12px 30px -16px rgba(0,0,0,.72)}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  -webkit-text-size-adjust:100%;overflow-wrap:break-word}
+main{max-width:560px;margin:0 auto;padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
+.top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:4px 2px 14px;color:var(--text-3);font-size:14px}
+.top b{color:var(--text);font-size:15px;font-weight:600}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:22px;padding:20px;box-shadow:var(--shadow)}
+.card+.card,#jobs>.card{margin-top:12px}
+.state{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:var(--text-2)}
+.state i{width:8px;height:8px;border-radius:50%;background:var(--text-3);flex:none}
+[data-tone=work] .state,[data-tone=ok] .state{color:var(--ok)}
+[data-tone=work] .state i,[data-tone=ok] .state i{background:var(--ok-fill)}
+[data-tone=wait] .state{color:var(--wait)}[data-tone=wait] .state i{background:var(--wait-fill)}
+[data-tone=err] .state{color:var(--err)}[data-tone=err] .state i{background:var(--err-fill)}
+h1{font-size:21px;line-height:1.3;font-weight:600;margin-top:10px;text-wrap:balance}
+.text{margin-top:6px;color:var(--text-2)}
+.percent{margin-top:18px;font-size:46px;line-height:1.1;font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.percent small{font-size:26px;color:var(--text-2);margin-left:2px;letter-spacing:0}
+.bar{display:flex;height:12px;margin-top:10px;border-radius:99px;background:var(--well);overflow:hidden}
+.bar span{display:block;height:100%;background:var(--ok-grad)}
+.bar span+span{background:var(--wait-fill)}
+.bar.busy span{width:30%;border-radius:99px;animation:seek 1.8s ease-in-out infinite alternate}
+@keyframes seek{from{transform:translateX(0)}to{transform:translateX(233%)}}
+@media (prefers-reduced-motion:reduce){.bar.busy span{animation:fade 1.8s ease-in-out infinite alternate}
+  @keyframes fade{from{opacity:.35}to{opacity:1}}}
+dl{margin-top:18px;border-top:1px solid var(--border)}
+dl div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;padding:11px 0;border-bottom:1px solid var(--border)}
+dl div:last-child{border-bottom:0;padding-bottom:0}
+dt{color:var(--text-2)}
+dd{font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
+dd.note{grid-column:1/-1;text-align:left;font-weight:400;font-size:14px;color:var(--text-3)}
+.job b{font-weight:600}
+.job p{display:flex;justify-content:space-between;gap:12px;color:var(--text-2);font-size:14px;margin-top:2px}
+.stale #card,.stale #jobs{opacity:.55}
+.lost{border-color:var(--err-fill)}
+.lost b{display:block;font-weight:600}
+.lost p{color:var(--text-2);font-size:15px;margin-top:4px}
+footer{padding:14px 2px 0;color:var(--text-3);font-size:14px}
+[hidden]{display:none!important}
+@media (orientation:landscape) and (max-height:480px){.percent{margin-top:10px;font-size:38px}h1{margin-top:6px}.card{padding:16px}}
+</style>
+</head>
+<body>
+<main>
+  <div class="top"><b>Бэкап Яндекс.Диска</b><span id="version"></span></div>
+  <section class="card lost" id="lost" role="alert" hidden><b>Компьютер не отвечает</b>
+    <p>Возможно, он уснул, выключен или программа закрыта. Проверьте, что телефон подключён к домашней сети.</p></section>
+  <section class="card" id="card" aria-live="off">
+    <div class="state"><i></i><span id="label">Подключаюсь…</span></div>
+    <h1 id="title">Спрашиваю у компьютера, как идут дела</h1>
+    <p class="text" id="text"></p>
+    <div class="percent" id="percent" hidden><span id="percent-num"></span><small>%</small></div>
+    <div class="bar" id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Скачано" hidden><span id="bar-done"></span><span id="bar-wait"></span></div>
+    <dl id="rows" hidden></dl>
+  </section>
+  <div id="jobs"></div>
+  <footer id="foot">Здесь можно только посмотреть: управляет скачиванием компьютер.</footer>
+</main>
+<noscript><p>Включите JavaScript в браузере телефона, чтобы увидеть ход скачивания.</p></noscript>
+<script nonce="__NONCE__">
+(function () {
+  'use strict';
+  var base = location.pathname.replace(/\/+$/, '');
+  var $ = function (id) { return document.getElementById(id); };
+  $('icon').href = $('touch-icon').href = base + '/icon.png';
+  var lastOk = 0, timer = 0, busy = false;
+
+  function put(tag, text, cls) {
+    var el = document.createElement(tag);
+    el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
+  }
+  function show(el, on) { el.hidden = !on; }
+  function set(id, text) { var el = $(id); if (el.textContent !== text) el.textContent = text; }
+  function clock(ms) { return new Date(ms).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }); }
+  function percentText(p) { return String(p).replace('.', ','); }
+
+  function paint(v) {
+    document.body.dataset.tone = v.tone;
+    set('version', 'версия ' + v.version);
+    set('label', v.label); set('title', v.title); set('text', v.text);
+    var known = v.percent !== null;
+    show($('text'), !!v.text); show($('percent'), known); show($('bar'), known || v.busy);
+    $('bar').classList.toggle('busy', v.busy);
+    if (known) {
+      set('percent-num', percentText(v.percent));
+      $('bar').setAttribute('aria-valuenow', Math.floor(v.percent));
+    } else $('bar').removeAttribute('aria-valuenow');
+    $('bar-done').style.width = known ? v.percent + '%' : '';
+    $('bar-wait').style.width = known ? Math.min(v.waiting, 100 - v.percent) + '%' : '0';
+    var rows = $('rows');
+    rows.replaceChildren.apply(rows, v.rows.map(function (r) {
+      var row = document.createElement('div');
+      row.append(put('dt', r.name), put('dd', r.value), put('dd', r.note, 'note'));
+      return row;
+    }));
+    show(rows, v.rows.length > 0);
+    var jobs = $('jobs');
+    jobs.replaceChildren.apply(jobs, v.jobs.map(function (j) {
+      var card = document.createElement('section'), bar = put('div', '', 'bar'), fill = put('span', ''), line = document.createElement('p');
+      card.className = 'card job';
+      fill.style.width = (j.percent || 0) + '%';
+      bar.append(fill);
+      line.append(put('span', j.note), put('span', percentText(j.percent || 0) + '%'));
+      card.append(put('b', j.name), bar, line);
+      return card;
+    }));
+    // Название вкладки: главное видно, даже когда страница не на экране
+    document.title = (v.tone === 'err' ? '● Нужно действие' : v.percent === 100 && v.tone === 'ok' ? '✓ Готово' : known ? percentText(v.percent) + '%' : v.label)
+      + ' — Бэкап Диска';
+  }
+
+  function lost() {
+    show($('lost'), true);
+    document.body.classList.add('stale');
+    document.title = '● Нет связи — Бэкап Диска';
+    if (lastOk) set('foot', 'Последние данные — в ' + clock(lastOk) + '. Страница обновится сама, когда компьютер ответит.');
+  }
+
+  function ask() {
+    if (busy || document.hidden) return;
+    busy = true;
+    var stop = new AbortController();
+    var limit = setTimeout(function () { stop.abort(); }, 20000);
+    fetch(base + '/status', { cache: 'no-store', signal: stop.signal })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (v) {
+        lastOk = Date.now();
+        show($('lost'), false);
+        document.body.classList.remove('stale');
+        paint(v);
+        set('foot', 'Обновлено в ' + clock(lastOk) + '. Здесь можно только посмотреть: управляет скачиванием компьютер.');
+      })
+      .catch(lost)
+      .then(function () {
+        clearTimeout(limit);
+        busy = false;
+        clearTimeout(timer);
+        timer = setTimeout(ask, 5000);
+      });
+  }
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) ask(); });
+  window.addEventListener('online', ask);
+  ask();
+}());
+</script>
+</body>
+</html>

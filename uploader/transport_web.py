@@ -23,8 +23,8 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 import requests
@@ -42,6 +42,7 @@ from uploader.cookies import (
 )
 from uploader.quota_guard import QuotaGuard, QuotaGuardError
 from uploader.state import UploadRow
+from uploader.stoppable_http import StopFlag, make_stoppable
 from uploader.transport_base import ProgressCallback, UploadResult
 from uploader.utils import (
     DEFAULT_CHUNK_MB,
@@ -52,6 +53,7 @@ from uploader.utils import (
 )
 
 log = logging.getLogger("unlim_uploader")
+T = TypeVar("T")
 
 UNLIM_PREFIX = "/photounlim/"
 
@@ -63,6 +65,7 @@ MPFS_UPLOAD_LIMIT_TECH = 312
 
 MAX_NAME_COLLISION_TRIES = 6
 MAX_CHUNK_RETRIES = 4
+INFO_RETRY_PAUSES = (1.0, 2.0, 4.0)
 STREAM_READ_BLOCK = 256 * 1024
 ALLOWED_UPLOAD_HOST_SUFFIXES = (".yandex.net", ".yandex.ru")
 
@@ -105,8 +108,17 @@ def _sleep_interruptible(seconds: float, stop_event: threading.Event | None) -> 
 class SessionContext:
     """Потокобезопасный держатель sk/uid и per-thread HTTP-сессий с автообновлением при bad_sk."""
 
-    def __init__(self, session: requests.Session, sk: str, uid: str, *, owns_session: bool = False):
+    def __init__(
+        self,
+        session: requests.Session,
+        sk: str,
+        uid: str,
+        *,
+        owns_session: bool = False,
+        stop: StopFlag | None = None,
+    ):
         self.session = session
+        self.stop = stop  # по этому сигналу запросы всех потоков прерываются, не дожидаясь ответа
         self._owns_root_session = owns_session
         self._seed_cookies: dict[str, str] | None = getattr(session, "yadisk_seed_cookies", None)
         self._base_url: str | None = getattr(session, "yadisk_base", None)
@@ -125,7 +137,7 @@ class SessionContext:
         tls = self._tls
         s = getattr(tls, "session", None)
         if s is None:
-            s = make_session(cookies=self._seed_cookies, base=self._base_url)
+            s = make_stoppable(make_session(cookies=self._seed_cookies, base=self._base_url), self.stop)
             tls.session = s
             with self._lock:
                 self._created_sessions.append(s)
@@ -145,6 +157,22 @@ class SessionContext:
             self._generation += 1
             log.info("Обновил sk/uid сессии (generation=%d)", self._generation)
             return self._sk, self._uid, self._generation
+
+    def call(self, request: Callable[[requests.Session, str, str], T]) -> T:
+        """request(session, sk, uid) с одним обновлением протухшего sk.
+
+        Отказ сразу после обновления — это отказ в самом запросе: вход только что подтверждён.
+        Если же не годятся сами куки, AuthExpiredError приходит из refresh_if_stale.
+        """
+        sk, uid, generation = self.get()
+        try:
+            return request(self.thread_session(), sk, uid)
+        except AuthExpiredError:
+            sk, uid, _ = self.refresh_if_stale(generation)
+        try:
+            return request(self.thread_session(), sk, uid)
+        except AuthExpiredError as e:
+            raise UnlimApiError(f"Яндекс отклонил запрос, хотя вход действует: {e}") from None
 
     def close(self) -> None:
         with self._lock:
@@ -266,7 +294,7 @@ class WebModelsTransport:
         tls = self._put_tls
         s = getattr(tls, "session", None)
         if s is None:
-            s = requests.Session()
+            s = make_stoppable(requests.Session(), self.ctx.stop)
             tls.session = s
             with self._put_lock:
                 self._created_put_sessions.append(s)
@@ -299,21 +327,35 @@ class WebModelsTransport:
         *,
         timeout: float | tuple[float, float] = (15.0, 60.0),
     ):
-        sk, uid, gen = self.ctx.get()
-        try:
-            return raw_api_call(self.ctx.thread_session(), sk, uid, method, params, timeout=timeout)
-        except AuthExpiredError:
-            sk, uid, _ = self.ctx.refresh_if_stale(gen)
-            return raw_api_call(self.ctx.thread_session(), sk, uid, method, params, timeout=timeout)
-
-    def _fetch_resource_info(self, path: str) -> dict[str, Any] | None:
-        resp = self._call_with_sk_retry(
-            "mpfs/info",
-            {"path": path, "meta": "size,md5,mimetype,mediatype,etime,storage_type"},
+        return self.ctx.call(
+            lambda session, sk, uid: raw_api_call(session, sk, uid, method, params, timeout=timeout)
         )
-        if resp.status_code == 200 and isinstance(resp.data, dict) and not resp.data.get("error"):
-            return resp.data
-        return None
+
+    def _fetch_resource_info(
+        self,
+        path: str,
+        stop_event: threading.Event | None = None,
+        *,
+        just_saved: bool = True,
+    ) -> dict[str, Any] | None:
+        """Сведения о файле в облаке; None — файла нет. Сбой Яндекса — YandexUnavailableError, а не «нет».
+
+        just_saved — файл сохранён только что: Яндекс показывает его не сразу, ответу «нет» верим не с первого раза.
+        """
+        for pause in (*INFO_RETRY_PAUSES, None):
+            resp = self._call_with_sk_retry(
+                "mpfs/info",
+                {"path": path, "meta": "size,md5,mimetype,mediatype,etime,storage_type"},
+            )
+            if resp.status_code == 200 and isinstance(resp.data, dict) and not resp.data.get("error"):
+                return resp.data
+            worth_waiting = resp.status_code >= 500 or (resp.status_code == 404 and just_saved)
+            if pause is None or not worth_waiting:
+                break
+            _sleep_interruptible(pause, stop_event)
+        if resp.status_code == 404:
+            return None
+        raise YandexUnavailableError(f"mpfs/info: HTTP {resp.status_code} — файл пока не проверен")
 
     def _request_store(
         self,
@@ -400,7 +442,7 @@ class WebModelsTransport:
     ) -> None:
         """Отправляет файл на upload_url чанками (RFC 9110 Content-Range) с докачкой по HEAD Content-Length."""
         sess = self._get_put_session()
-        offset = 0
+        offset = furthest = 0
         retries = 0
         while offset < total_size:
             if stop_event is not None and stop_event.is_set():
@@ -454,13 +496,12 @@ class WebModelsTransport:
                 )
             if r.status_code in (200, 201, 202):
                 offset = end
-                retries = 0
+                if end > furthest:  # новых байт не прибавилось — это не успех, иначе цикл не кончится
+                    furthest = end
+                    retries = 0
                 continue
-            if r.status_code in (401, 403):
-                raise AuthExpiredError(
-                    f"Сервер загрузки отклонил авторизацию (HTTP {r.status_code})"
-                )
-            if r.status_code in (404, 410):
+            # 401/403 от сервера загрузки — про подписанную ссылку, а не про куки: берём новую ссылку
+            if r.status_code in (401, 403, 404, 410):
                 raise _UploadUrlExpired(f"Ссылка загрузки устарела (HTTP {r.status_code})")
             if r.status_code == 429:
                 raise RateLimitError("Сервер загрузки Яндекса вернул HTTP 429")
@@ -545,17 +586,27 @@ class WebModelsTransport:
             f"Истекло время ожидания фиксации файла в Яндексе (oid={oid[:12]}…)"
         )
 
+    def _check_duplicate(self, path: str, stop_event: threading.Event | None = None) -> None:
+        """«Такой файл уже есть» — но если он лежит на обычном Диске, в Безлимит фото не попало."""
+        known = self._fetch_resource_info(path, stop_event, just_saved=False)
+        kind = ((known or {}).get("meta") or {}).get("storage_type")
+        if kind and kind != "photounlim":
+            raise UnlimApiError("такой же файл уже лежит на обычном Диске, а не в Безлимите")
+
     def _confirm_photounlim(
-        self, resource: dict[str, Any] | None, target_path: str
+        self,
+        resource: dict[str, Any] | None,
+        target_path: str,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any] | None:
         if not self.verify_storage_type:
             return resource
         raw_meta = resource.get("meta") if isinstance(resource, dict) else None
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         if not isinstance(resource, dict) or meta.get("storage_type") is None:
-            fetched = self._fetch_resource_info(target_path)
-            if fetched is not None:
-                resource = fetched
+            resource = self._fetch_resource_info(target_path, stop_event)
+            if resource is None:
+                raise YandexUnavailableError("Яндекс ещё не показывает сохранённый файл — проверю позже")
         QuotaGuard.verify_resource(resource, require_present=True)
         return resource
 
@@ -576,6 +627,7 @@ class WebModelsTransport:
             target_path = f"{UNLIM_PREFIX}{final_name}"
 
             if store_data.get("status") == "duplicate_remote":
+                self._check_duplicate(target_path, stop_event)
                 return UploadResult(
                     outcome="duplicate_remote",
                     remote_id=target_path,
@@ -586,7 +638,9 @@ class WebModelsTransport:
             if store_data.get("status") == "hardlinked":
                 if on_progress is not None:
                     on_progress(row.size, row.size)
-                resource = self._confirm_photounlim(store_data.get("resource"), target_path)
+                resource = self._confirm_photounlim(
+                    store_data.get("resource"), target_path, stop_event
+                )
                 return UploadResult(
                     outcome="hardlinked",
                     remote_id=target_path,
@@ -624,7 +678,15 @@ class WebModelsTransport:
                 ) from None
 
             resource = self._wait_operation(str(oid), row.size, stop_event=stop_event)
-            resource = self._confirm_photounlim(resource, target_path)
+            resource = self._confirm_photounlim(resource, target_path, stop_event)
+            meta = (resource or {}).get("meta") or {}
+            cloud_size, cloud_md5 = meta.get("size"), str(meta.get("md5") or "").lower()
+            if (cloud_size is not None and int(cloud_size) != row.size) or (
+                cloud_md5 and cloud_md5 != md5.lower()
+            ):
+                raise UnlimApiError(
+                    f"Яндекс сохранил не то, что отправлено: {cloud_size} байт вместо {row.size} — загружу заново"
+                )
 
             actual_path = str((resource or {}).get("path") or target_path)
             actual_name = str((resource or {}).get("name") or final_name)

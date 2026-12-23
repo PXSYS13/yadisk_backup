@@ -3,6 +3,7 @@
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -51,20 +52,26 @@ class _Occupant:
         self.httpd.server_close()
 
 
-def _two_free_ports() -> int:
-    """Порт P, у которого свободен и следующий P+1."""
+def _free_ports(count: int) -> int:
+    """Порт P, у которого свободны и следующие: P … P+count-1."""
     for _ in range(50):
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
         s.close()
-        if port >= 65535:
+        if port + count > 65536:
             continue
-        nxt = webapp.ports.bind_port(port + 1)
-        if nxt is not None:
-            nxt.close()
+        rest = [webapp.ports.bind_port(p) for p in range(port + 1, port + count)]
+        for sock in rest:
+            if sock is not None:
+                sock.close()
+        if None not in rest:
             return port
-    pytest.skip("не нашлось двух свободных портов подряд")
+    pytest.skip(f"не нашлось {count} свободных портов подряд")
+
+
+def _two_free_ports() -> int:
+    return _free_ports(2)
 
 
 def test_free_port_is_used_as_is():
@@ -99,6 +106,64 @@ def test_running_copy_is_opened_instead_of_starting_a_second_one():
     with _Occupant(port, {"/api/hello": hello}):
         sock, chosen, running = webapp.ports.choose_port(port, 5)
     assert sock is None and chosen == port and running["folder"] == str(webapp.paths.PROJECT)
+
+
+def test_running_copy_on_a_later_port_is_opened_too():
+    """Два аккаунта в двух папках: одна копия на 8000, другая на 8001. Первую закрыли, вторую запустили
+    ещё раз — открыть её страницу. Раньше она занимала освободившийся 8000 и сама продолжала скачивание
+    рядом с уже идущим: воркеры двух копий писали в один временный файл, и фотографии портились."""
+    port = _two_free_ports()
+    hello = {"app": webapp.ports.APP_ID, "version": "3.6.1", "folder": str(webapp.paths.PROJECT)}
+    with _Occupant(port + 1, {"/api/hello": hello}):
+        sock, chosen, running = webapp.ports.choose_port(port, 5)
+    assert sock is None and chosen == port + 1 and running["folder"] == str(webapp.paths.PROJECT)
+    free = webapp.ports.bind_port(port)  # свободный порт, который присмотрели, отпущен
+    assert free is not None
+    free.close()
+
+
+def test_other_account_on_a_later_port_does_not_get_in_the_way():
+    port = _two_free_ports()
+    hello = {"app": webapp.ports.APP_ID, "version": "3.6.1", "folder": "/home/user/yadisk_backup_wife"}
+    with _Occupant(port + 1, {"/api/hello": hello}):
+        sock, chosen, running = webapp.ports.choose_port(port, 5)
+    try:
+        assert sock is not None and chosen == port and running is None
+    finally:
+        sock.close()
+
+
+def test_silent_programs_on_later_ports_do_not_slow_the_start(monkeypatch):
+    """Порты после свободного спрашиваем все сразу: три молчащие программы — одно ожидание, а не три."""
+    monkeypatch.setattr(webapp.ports, "HELLO_TIMEOUT_SEC", 1.0)
+    port = _free_ports(4)
+    silent = []
+    try:
+        for p in range(port + 1, port + 4):
+            s = socket.socket()
+            silent.append(s)
+            s.bind(("127.0.0.1", p))
+            s.listen()  # соединение примет, но не ответит
+        started = time.monotonic()
+        sock, chosen, running = webapp.ports.choose_port(port, 4)
+        spent = time.monotonic() - started
+        sock.close()
+    finally:
+        for s in silent:
+            s.close()
+    assert chosen == port and running is None
+    assert spent < 2.5
+
+
+def test_chosen_port_listens_at_once():
+    """Программу запустили дважды подряд. Первая копия порт уже заняла, но ещё готовится: вторая должна
+    подключиться и дождаться её, а не принять за чужую программу и работать рядом над теми же базами."""
+    port = _two_free_ports()
+    sock, _chosen, _running = webapp.ports.choose_port(port, 1)
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+    finally:
+        sock.close()
 
 
 def test_copy_from_another_folder_runs_next_to_it():

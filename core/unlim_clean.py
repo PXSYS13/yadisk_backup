@@ -3,14 +3,16 @@
   uv run core/unlim_clean.py --all            # всё, что уже скачано на компьютер
   uv run core/unlim_clean.py --ids FILE       # выбранные: JSON-список file_id из unlim_state.db
 
-В Корзину уходит только файл, который программа скачала и который сейчас лежит на компьютере
-с тем же размером, что у Яндекса (MD5 сверялся при скачивании), и у которого проверка
-скачанного не нашла проблем. Нескачанное не трогается никогда. Удаляет так же, как кнопка
-«Удалить» в веб-версии Диска (mpfs/bulk-async-delete, по 40 файлов): из Корзины файл можно
-вернуть, пока Яндекс её не очистил.
+В Корзину уходит только файл, который программа скачала и чья копия на компьютере сейчас та же,
+что на Яндексе: совпадают размер и MD5. Нескачанное не трогается никогда. Поэтому чистка
+начинается со свежего списка Безлимита (фото там могли заменить, а куки — оказаться от другого
+аккаунта), а каждую копию читает целиком прямо перед отправкой, если её ещё не сверила проверка
+скачанного. Удаляет так же, как кнопка «Удалить» в веб-версии Диска (mpfs/bulk-async-delete, по
+40 файлов): из Корзины файл можно вернуть, пока Яндекс её не очистил.
 
 В журнал: «clean_progress | {json}» по ходу и «clean_summary | {json}» в конце (их читает
-Web UI). Коды: 0 — готово, 1 — часть файлов Яндекс не убрал, 2 — нужен новый вход,
+Web UI). Пока читается список, в clean_progress есть stage="list" и found — сколько файлов уже
+в списке. Коды: 0 — готово, 1 — часть файлов Яндекс не убрал, 2 — нужен новый вход,
 3 — Яндекс не отвечает или отказывает, 130 — остановлено.
 """
 
@@ -35,18 +37,23 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.append(_PROJECT_ROOT)
 
+import unlim_download  # noqa: E402
+from storage_fetch import is_md5  # noqa: E402
 from unlim_common import (  # noqa: E402
     LOG_DIR,
     UNLIM_DB_FILE,
     AuthExpiredError,
     CookiesFormatError,
     UnlimError,
+    add_verify_problems,
     api_call,
     connect_unlim_db,
     ensure_unlim_schema,
     get_sk_uid,
+    get_unlim_verify_cache,
     load_cookies,
     make_session,
+    save_unlim_verify_cache,
     unlim_tx,
 )
 from utils import (  # noqa: E402
@@ -60,10 +67,14 @@ from utils import (  # noqa: E402
     files_text,
     human_bytes,
     is_sqlite_disk_error,
+    keep_awake,
+    path_key,
     to_long_path,
 )
 from verify import (  # noqa: E402
+    PROGRESS_EVERY_SEC,
     Item as VerifyItem,
+    _md5,
     _not_owners,
 )
 
@@ -78,6 +89,17 @@ POLL_TIMEOUT_SEC = 300  # дольше операция над пачкой не
 DONE_STATES = ("DONE", "COMPLETED")
 FAILED_STATES = ("FAILED", "ERROR", "CONFLICT", "ABORTED", "CANCELLED")
 EXAMPLES = 20
+# Почему файл не тронут: ключ в clean_summary.skipped → слова для журнала
+SKIP_TEXT = {
+    "missing": "нет на компьютере",
+    "size": "на компьютере другой размер",
+    "problem": "проверка нашла проблему, или на их месте другой файл",
+    "not_downloaded": "ещё не скачаны",
+    "changed": "на Яндексе лежит уже другая версия, она скачается заново",
+    "not_listed": "нет в списке Безлимита (вход в другой аккаунт или файлы там удалены)",
+    "trashed": "уже в Корзине",
+    "unknown": "программа о них не знает",
+}
 
 
 class CleanError(UnlimError):
@@ -90,7 +112,8 @@ class Target:
     remote: str    # путь для Яндекса: /photounlim/имя
     name: str
     size: int
-    local: str     # копия на компьютере; перед отправкой пачки её проверяют ещё раз
+    local: str     # копия на компьютере; перед отправкой пачки её сверяют ещё раз
+    md5: str = ""  # MD5 оригинала; Яндекс его не сообщил — сверяется только размер
 
 
 @dataclass
@@ -101,6 +124,7 @@ class Result:
     unknown: list[str] = field(default_factory=list)              # Яндекс не сказал, чем кончилось
     vanished: int = 0   # копия пропала с компьютера, пока шла чистка (диск отключили, файлы перенесли)
     gone: int = 0       # оригинала на Безлимите уже нет (убран прошлой чисткой или вручную)
+    differs: Counter = field(default_factory=Counter)  # копия не та, что на Яндексе: size, md5, unreadable
 
 
 def remote_path(file_id: str) -> str | None:
@@ -121,16 +145,42 @@ def _local_size(path: str) -> int | None:
     return st.st_size if stat.S_ISREG(st.st_mode) else None
 
 
-def _still_here(t: Target) -> bool:
-    return _local_size(t.local) == t.size
+def _copy_problem(t: Target, cache: dict[str, tuple[int, int, str]], confirmed: list[tuple[str, int, int, str]],
+                  tick: Callable[[int], None]) -> str:
+    """Чем копия на компьютере отличается от оригинала: missing, size, md5, unreadable или "" — ничем.
+
+    Одного размера мало: после сбоя питания на месте фото бывает файл той же длины из одних нулей.
+    cache — что уже сверила проверка скачанного: не изменившийся с тех пор файл второй раз не
+    читаем. Сверенное сейчас дописывается в confirmed: следующей проверке читать это не придётся.
+    """
+    try:
+        st = os.lstat(to_long_path(t.local))
+        if not stat.S_ISREG(st.st_mode):
+            return "missing"
+        if st.st_size != t.size:
+            return "size"
+        want = t.md5.lower()
+        if not is_md5(want) or cache.get(path_key(t.local)) == (st.st_size, st.st_mtime_ns, want):
+            return ""
+        if _md5(t.local, tick) != want:
+            return "md5"
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError as e:  # файл занят другой программой, нет прав — сверить не вышло
+        log.warning("не прочитать копию: %s", e)
+        return "unreadable"
+    confirmed.append((t.local, st.st_size, st.st_mtime_ns, want))
+    return ""
 
 
-def pick(db_path: str, ids: list[str] | None) -> tuple[list[Target], Counter]:
+def pick(db_path: str, ids: list[str] | None, listed: set[str] | None = None) -> tuple[list[Target], Counter]:
     """Что можно убрать в Корзину и сколько пропущено по каким причинам.
 
     ids=None — всё скачанное (уже убранное не считается пропущенным); иначе только эти file_id.
+    listed — пути из свежего списка Яндекса: чего в нём нет, того не трогаем и убранным не считаем.
     Причины: not_downloaded, trashed, missing (нет на компьютере), size (размер не тот),
-    problem (проверка скачанного нашла проблему), unknown (такого файла в списке нет).
+    problem (проверка скачанного нашла проблему), not_listed (нет в свежем списке),
+    unknown (такого файла в базе нет).
     """
     ensure_unlim_schema(db_path)
     c = connect_unlim_db(db_path)
@@ -141,8 +191,16 @@ def pick(db_path: str, ids: list[str] | None) -> tuple[list[Target], Counter]:
         shared = [VerifyItem(r["file_id"], r["local_path"], r["size"] or None, r["md5"]) for r in c.execute(
             "SELECT file_id, local_path, size, md5 FROM unlim_files WHERE status = 'downloaded' "
             "AND local_path IS NOT NULL AND local_path <> ''")]
-        problems |= {shared[i].key for i in _not_owners(shared)}
-        cols = "SELECT file_id, name, status, local_path, size, trashed_at FROM unlim_files"
+        losers = _not_owners(shared)
+        problems |= {shared[i].key for i in losers}
+        # На один файл указывает несколько записей, а чей он, решить нечем: он занят другой программой
+        # или MD5 неизвестен, и владелец назван наугад. Такие не трогаем все
+        keys = [path_key(it.local_path) for it in shared]
+        claims = Counter(keys)
+        left = Counter(k for i, k in enumerate(keys) if i not in losers)
+        unclear = {it.key for it, k in zip(shared, keys, strict=True)
+                   if claims[k] > 1 and (left[k] > 1 or not is_md5(it.md5))}
+        cols = "SELECT file_id, name, status, local_path, size, md5, trashed_at FROM unlim_files"
         if ids is None:
             rows = c.execute(f"{cols} WHERE status = 'downloaded' AND trashed_at IS NULL ORDER BY rowid").fetchall()
         else:
@@ -166,15 +224,19 @@ def pick(db_path: str, ids: list[str] | None) -> tuple[list[Target], Counter]:
             skipped["not_downloaded"] += 1
         elif r["trashed_at"] is not None:
             skipped["trashed"] += 1
+        elif listed is not None and remote not in listed:
+            skipped["not_listed"] += 1
         elif r["file_id"] in problems:
             skipped["problem"] += 1
         elif not r["local_path"] or (have := _local_size(r["local_path"])) is None:
             skipped["missing"] += 1
         elif r["size"] is None or have != int(r["size"]):
             skipped["size"] += 1
+        elif r["file_id"] in unclear:
+            skipped["problem"] += 1
         else:
             ready.append(Target(r["file_id"], remote, r["name"] or remote.rsplit("/", 1)[-1], int(r["size"]),
-                                r["local_path"]))
+                                r["local_path"], r["md5"] or ""))
     return ready, skipped
 
 
@@ -277,25 +339,83 @@ def trash(s, sk: str, uid: str, targets: list[Target], db_path: str, *,
           say: Callable[[str], None] = print, res: Result | None = None) -> Result:
     """Убирает файлы в Корзину пачками по CHUNK и отмечает trashed_at у тех, что ушли.
 
-    Каждую копию проверяет ещё раз прямо перед своей пачкой: чистка всего Безлимита идёт часами,
-    а диск за это время могут отключить. Готовые отмечаются сразу по ответу Яндекса.
-    AuthExpiredError, RuntimeError (Яндекс не отвечает) и CleanError прерывают чистку:
-    подтверждённое к этому моменту отмечено в базе и посчитано в res.
+    Каждую копию сверяет с оригиналом прямо перед своей пачкой: чистка всего Безлимита идёт часами,
+    а диск за это время могут отключить. Чья копия не совпала, тот остаётся на Безлимите и попадает
+    в итог проверки скачанного: «Заменить повреждённые» скачает его заново. Готовые отмечаются сразу
+    по ответу Яндекса. AuthExpiredError, RuntimeError (Яндекс не отвечает) и CleanError прерывают
+    чистку: подтверждённое к этому моменту отмечено в базе и посчитано в res.
     """
     res = res if res is not None else Result()
     creds = [sk, uid]
     total = len(targets)
+    cache = get_unlim_verify_cache(db_path)
+    done = 0  # сколько файлов уже разобрано
+    said_at = time.monotonic()
+
+    def progress() -> None:
+        nonlocal said_at
+        said_at = time.monotonic()
+        say("clean_progress | " + json.dumps({"done": done, "total": total, "trashed": res.trashed,
+                                              "failed": len(res.failed) + len(res.unknown)}))
+
+    def tick(_read: int = 0) -> None:
+        # Сверка пачки больших видео идёт минутами: без этих строк чистка выглядела бы зависшей
+        if time.monotonic() - said_at >= PROGRESS_EVERY_SEC:
+            progress()
+
     for at in range(0, total, CHUNK):
         if at:
             time.sleep(CHUNK_PAUSE_SEC)
-        chunk = [t for t in targets[at:at + CHUNK] if _still_here(t)]
-        res.vanished += min(CHUNK, total - at) - len(chunk)
+        chunk: list[Target] = []
+        confirmed: list[tuple[str, int, int, str]] = []
+        damaged: list[tuple[str, str]] = []
+        for t in targets[at:at + CHUNK]:
+            tick()
+            problem = _copy_problem(t, cache, confirmed, tick)
+            if not problem:
+                chunk.append(t)
+            elif problem == "missing":
+                res.vanished += 1
+            else:
+                res.differs[problem] += 1
+                if problem != "unreadable":
+                    damaged.append((t.file_id, problem))
+            done += 1
+        add_verify_problems(damaged, db_path)
         if chunk:
             _trash_chunk(s, creds, chunk, db_path, res)
+        try:
+            save_unlim_verify_cache(confirmed, db_path)
+        except sqlite3.Error as e:  # кэш лишь экономит время следующей проверки
+            log.warning("не сохранил сверенные MD5: %s", e)
         say(f"Убрано в Корзину: {res.trashed} из {total}")
-        say("clean_progress | " + json.dumps({"done": min(at + CHUNK, total), "total": total, "trashed": res.trashed,
-                                              "failed": len(res.failed) + len(res.unknown)}))
+        progress()
     return res
+
+
+def _fresh_list(s, sk: str, uid: str, total: int) -> set[str]:
+    """Читает список Безлимита заново и возвращает пути всех файлов, которые там сейчас.
+
+    Удаление идёт по одному пути, а под ним уже может лежать другое фото: его заменили на Яндексе
+    или куки теперь от другого аккаунта. Сбор возвращает заменённые в очередь, об остальных скажет
+    сам список. Он оборвался — ошибка наружу: по неполному списку не убираем ничего.
+    """
+    listed: set[str] = set()
+
+    def on_page(files: list[dict]) -> None:
+        listed.update(f.get("path") for f in files)
+        print("clean_progress | " + json.dumps({"done": 0, "total": total, "trashed": 0, "failed": 0,
+                                                "stage": "list", "found": len(listed)}), flush=True)
+
+    try:
+        unlim_download.collect_via_list(s, sk, uid, on_page)
+    except unlim_download.ListBroken as e:
+        if isinstance(e.cause, (AuthExpiredError, sqlite3.Error)):
+            raise e.cause from e  # у этих причин свои слова и коды выхода
+        raise
+    finally:
+        unlim_download.close_db()
+    return listed
 
 
 def _read_ids(path: str) -> list[str]:
@@ -307,14 +427,14 @@ def _read_ids(path: str) -> list[str]:
 
 
 def _summary(res: Result, skipped: Counter, started: float) -> str:
+    why = skipped + res.differs + Counter(missing=res.vanished, gone=res.gone)
     return "clean_summary | " + json.dumps({
         "trashed": res.trashed,
         "trashed_bytes": res.trashed_bytes,
         "failed": len(res.failed) + len(res.unknown),
         "failed_examples": [{"name": n, "error": e} for n, e in res.failed[:EXAMPLES]] +
                            [{"name": n, "error": "Яндекс не сообщил, удалось ли"} for n in res.unknown[:EXAMPLES]],
-        "skipped": {**skipped, **({"missing": skipped.get("missing", 0) + res.vanished} if res.vanished else {}),
-                     **({"gone": res.gone} if res.gone else {})},
+        "skipped": dict(why),
         "seconds": round(time.monotonic() - started),
     }, ensure_ascii=False)
 
@@ -325,21 +445,44 @@ def _setup_logging() -> None:
                         format="%(asctime)s | %(levelname)s | %(message)s")
 
 
+def _say_plan(ready: list[Target], skipped: Counter) -> None:
+    if skipped:
+        print(f"Не трогаю {files_text(sum(skipped.values()))}: "
+              + "; ".join(f"{SKIP_TEXT.get(k, k)} — {n}" for k, n in skipped.items()) + ".", flush=True)
+    if ready:
+        print(f"Убираю в Корзину Яндекса {files_text(len(ready))} ({human_bytes(sum(t.size for t in ready))}). "
+              f"Перед этим сверяю каждую копию с оригиналом (MD5), поэтому большие видео — не сразу.", flush=True)
+    else:
+        print("Убирать в Корзину нечего.", flush=True)
+
+
 def _run(ids: list[str] | None, res: Result, skipped: Counter) -> int:
     ready, found = pick(DB_FILE, ids)
     skipped.update(found)
-    if skipped:
-        print(f"Не трогаю {files_text(sum(skipped.values()))} — нет на компьютере, не скачаны, "
-              f"не совпали с Яндексом или уже в Корзине.", flush=True)
     if not ready:
-        print("Убирать в Корзину нечего.", flush=True)
+        _say_plan(ready, skipped)
         return EXIT_OK
-    print(f"Убираю в Корзину Яндекса {files_text(len(ready))} ({human_bytes(sum(t.size for t in ready))}).",
-          flush=True)
-    with make_session(load_cookies()) as s:
+    print("Сначала читаю свежий список Безлимита: фото, которые на Яндексе заменили, вернутся в очередь, "
+          "а не уйдут в Корзину. На большом Безлимите это несколько минут.", flush=True)
+    # Сверка копий большого Безлимита идёт часами: компьютер не должен уснуть посреди неё
+    with make_session(load_cookies()) as s, keep_awake():
         sk, uid = get_sk_uid(s)
+        listed = _fresh_list(s, sk, uid, len(ready))
+        ready, found = pick(DB_FILE, [t.file_id for t in ready], listed)
+        # Минуту назад файл был скачанным, а теперь снова в очереди: на Яндексе лежит другая версия
+        found["changed"] = found.pop("not_downloaded", 0)
+        skipped.update(+found)
+        _say_plan(ready, skipped)
+        if not ready:
+            return EXIT_OK
         trash(s, sk, uid, ready, DB_FILE, say=lambda line: print(line, flush=True), res=res)
     print(f"✓ В Корзине: {files_text(res.trashed)} ({human_bytes(res.trashed_bytes)}).", flush=True)
+    if n := res.differs["md5"] + res.differs["size"]:
+        print(f"⚠️ Не совпали с оригиналами: {files_text(n)}. Оригиналы остались на Безлимите. Чтобы скачать их "
+              f"заново, запустите «Проверку скачанных файлов» и нажмите «Заменить повреждённые».", flush=True)
+    if n := res.differs["unreadable"]:
+        print(f"⚠️ Не удалось прочитать {files_text(n)} на компьютере (открыты в другой программе?) — "
+              f"их оригиналы остались на Безлимите.", flush=True)
     if res.failed or res.unknown:
         print(f"⚠️ Яндекс не убрал {files_text(len(res.failed) + len(res.unknown))} — они остались на Безлимите.",
               flush=True)

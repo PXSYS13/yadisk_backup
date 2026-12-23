@@ -45,7 +45,9 @@
       case 'needs_action':
         return r.running ? `<button type="button" data-action="rescue-stop">${icon('stop')}Остановить</button>` : App.actionButtons(r.action, s, true);
       case 'done':
-        return `<button type="button" class="primary big" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>` +
+        return ((r.summary || {}).unlim_left_bytes
+          ? `<button type="button" class="primary big" data-action="go-access" data-field="cookies">${icon('key')}Подключить Безлимит</button>` : '') +
+          `<button type="button" class="${(r.summary || {}).unlim_left_bytes ? '' : 'primary '}big" data-action="open-folder" data-which="download">${icon('folder')}Открыть папку</button>` +
           (failed ? `<button type="button" data-action="retry-failed" data-source="all">${icon('refresh')}Повторить для ${fmt.filesOf(failed)}</button>` : '') +
           `<button type="button" data-action="relist" data-source="all">${icon('download')}Проверить новые файлы</button>${summaryAction(true)}`;
       case 'stopped':
@@ -107,7 +109,7 @@
     }
     const total = sm.selected_files || 0;
     if (r.state === 'idle' && !sm.downloaded_files) return `<div class="hero-art">${icon('download')}</div>`;
-    if (r.state === 'done' && sm.complete) {
+    if (r.state === 'done' && App.allSaved(sm)) {
       if (App.festive && App.festive.season() && (!App.festive.mode || App.festive.mode() !== 'plain')) {
         return `<div class="hero-art ok festive" role="img" aria-label="Все файлы сохранены"><span>${icon('check')}</span><span class="festive-star" aria-hidden="true">${icon('star')}</span></div>`;
       }
@@ -120,6 +122,19 @@
   function tile(cls, label, value, sub) {
     return `<div class="stat ${cls}"><div class="s-label"><span class="s-dot"></span>${esc(label)}</div>
       <div class="s-value">${value}</div><div class="s-sub">${sub}</div></div>`;
+  }
+
+  // Всё скачано и ничего не ждёт: пустые «ждут Яндекса» и «в очереди» уступают место свежести копии
+  function freshTiles(r, s) {
+    const listed = Math.max(0, ...Object.values(r.sources || {}).map((x) => (x.enabled && x.listed_at) || 0));
+    const found = !r.auto ? '' : r.auto_new ? ` · новых: ${fmt.num(r.auto_new)}` : ' · новых нет';
+    const a = s.autocheck || {};
+    return tile('', 'Список проверен', listed ? fmt.hhmm(listed) : '—', listed ? `${fmt.day(listed)}${found}` : 'ещё не собран') +
+      (a.next_at
+        ? tile('', 'Следующая проверка', fmt.hhmm(a.next_at), `${fmt.day(a.next_at)}, автоматически`)
+        : tile('', 'Следующая проверка', '—',
+          `<button type="button" class="link" data-action="go-setting" data-target="set-autocheck">${
+            a.hours ? 'настроить' : 'включить автоматическую'}</button>`));
   }
 
   function stats(r, s, offline) {
@@ -161,7 +176,7 @@
     const done = tile('ok', 'Скачано', fmt.num(sm.downloaded_files || 0),
       `${fmt.bytes(sm.downloaded_bytes || 0)} · из ${fmt.filesOf(sm.selected_files || 0)}`);
     const wait = tile('wait', 'Ждут Яндекса', fmt.num(sm.deferred_files || 0), sm.deferred_files
-      ? (r.next_retry_at ? `повтор в ${fmt.hhmm(r.next_retry_at)}` : 'программа повторит сама') : 'таких пока нет');
+      ? (r.next_retry_at ? `повтор в ${fmt.hhmm(r.next_retry_at)}` : r.running ? 'программа повторит сама' : 'повторю после «Продолжить»') : 'таких пока нет');
     const queue = tile('', 'В очереди', fmt.num(left), left ? (eta ? `осталось ≈ ${fmt.duration(eta)}` : 'ждут своей очереди') : 'очередь пуста');
     let fourth;
     const rc = r.recent;
@@ -179,11 +194,12 @@
       // на телефоне «больше» уходит на свою строку, а не обрезает число многоточием
       const folder = (src.disk || {}).folder || {};
       fourth = folder.size_partial
-        ? tile('wrap', 'В папке', `<small>больше</small> ${fmt.bytes(folder.size_bytes || 0).replace(' ', '&nbsp;')}`,
+        ? tile('wrap', 'В папке', `<small>больше</small> ${fmt.bytes(folder.size_bytes || 0)}`,
           'уже на вашем диске')
         : tile('', 'В папке', fmt.bytes(folder.size_bytes || 0), 'уже на вашем диске');
     }
-    return `<div class="stats">${done}${wait}${queue}${fourth}</div>`;
+    const fresh = r.state === 'done' && !left && !sm.deferred_files;
+    return `<div class="stats">${done}${fresh ? freshTiles(r, s) : wait + queue}${fourth}</div>`;
   }
 
   function folderNames(folders) {
@@ -307,7 +323,7 @@
       App.text(byId('home-headline'), offline ? 'Программа не отвечает' : r.headline || '');
       App.text(byId('home-subline'), offline
         ? 'Похоже, окно программы закрыто. Запустите её снова — всё скачанное сохранено, она продолжит с того же места.'
-        : r.subline || '');
+        : fmt.nb(r.subline));
       App.html(byId('home-reassure'), reassure(r, offline));
       App.html(byId('home-actions'), offline ? '' : heroActions(r, s));
       App.html(byId('home-stats'), stats(r, s, offline));
@@ -315,7 +331,7 @@
       byId('home-what').classList.toggle('hidden', setup || offline);
       App.html(byId('home-space'), offline || setup ? '' : App.spaceBanner(r));
       // Плашка про молчащие серверы уже просит ничего не удалять — второй раз не повторяем
-      const showSafety = r.state !== 'idle' && !((r.summary || {}).complete) && !r.notice;
+      const showSafety = r.state !== 'idle' && !App.allSaved(r.summary) && !r.notice;
       App.html(byId('home-safety'), showSafety && !offline ? App.safetyNote() : '');
       App.html(byId('home-notice'), offline ? '' : App.noticeBanner(r.notice));
       // Флажок «От автора» (flag.js) — только после удачного скачивания целиком. Пока карточка

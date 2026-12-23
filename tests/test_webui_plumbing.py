@@ -1,10 +1,14 @@
 """Плюмбинг Web UI для «Режима спасения»: отложенные файлы, честная диагностика, быстрый стоп."""
 
+import errno
 import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+import state
+import unlim_common
 import webapp.access
 import webapp.diagnostics
 import webapp.queue_db
@@ -50,6 +54,89 @@ def test_db_stats_counts_deferred_files_and_hosts(tmp_path):
     assert st["pending"] == 4  # отложенные — часть очереди
     assert st["deferred"] == 3 and st["bytes_deferred"] == 60
     assert st["deferred_hosts"] == 2
+
+
+# (статус, ошибка, сервер, превью): всё, что бывает в базе, и статус, которого программа не знает
+MARKS = (state.CATEGORY_SKIP_MARKER, state.FOLDER_SKIP_MARKER, state.USER_SKIP_MARKER)
+KINDS = [("pending", None, None, None), ("pending", None, "s9klg", "_превью/a.jpg"),
+         ("pending", "storage_down | молчит", "s1klg", None), ("pending", "storage_down | молчит", "s1klg", "b.jpg"),
+         ("pending", "storage_down | молчит", "s2klg", None), ("pending", "storage_downX", "s3klg", None),
+         ("in_progress", None, "s4klg", None), ("failed", "gone | нет", "s5klg", "c.jpg"),
+         ("downloaded", None, "s6klg", "d.jpg"), ("downloaded", None, None, None),
+         ("skipped", "found on disk", None, "e.jpg"), *(("skipped", m, "s7klg", "f.jpg") for m in MARKS),
+         ("новый_статус", None, None, "g.jpg")]
+
+
+@pytest.mark.parametrize("table,id_col", [("files", "remote_path"), ("unlim_files", "file_id")])
+def test_db_stats_counts_every_kind_of_file(tmp_path, table, id_col):
+    """Все счётчики берутся одним проходом по базе — каждый сверяем с отдельным простым запросом."""
+    db = tmp_path / "база.db"
+    con = sqlite3.connect(db)
+    con.executescript(state.SCHEMA if table == "files" else unlim_common.UNLIM_SCHEMA)
+    cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+    for col in {"storage_host", "preview_path"} - cols:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
+    con.executemany(f"INSERT INTO {table} ({id_col}, size, status, error, storage_host, preview_path) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", [(f"f{i}", 2**i, *k) for i, k in enumerate(KINDS)])
+    con.commit()
+
+    def one(what, where, *args):
+        return con.execute(f"SELECT {what} FROM {table} WHERE {where}", args).fetchone()[0] or 0
+
+    chosen_off = f"status='skipped' AND error IN {MARKS}" if table == "files" else "status='skipped'"
+    here = f"status='downloaded' OR (status='skipped' AND NOT ({chosen_off}))"
+    deferred = "status='pending' AND substr(error, 1, 14) = 'storage_down |'"
+    out = webapp.queue_db.db_stats(db, table, id_col)
+    for status in ("pending", "downloaded", "skipped", "failed", "in_progress", "новый_статус"):
+        assert out[status] == one("COUNT(*)", "status = ?", status), status
+    for key, where in (("bytes_total", "1"), ("bytes_pending", "status='pending'"), ("bytes_deferred", deferred),
+                       ("bytes_in_progress", "status='in_progress'"), ("bytes_failed", "status='failed'"),
+                       ("bytes_done_real", "status='downloaded'"), ("bytes_done", here),
+                       ("category_skipped_bytes", chosen_off), ("bytes_selected_total", f"NOT ({chosen_off})")):
+        assert out[key] == one("SUM(size)", where), key
+    for key, where in (("total", "1"), ("deferred", deferred), ("category_skipped", chosen_off),
+                       ("folder_skipped", f"error = '{state.FOLDER_SKIP_MARKER}'"),
+                       ("user_skipped", f"error = '{state.USER_SKIP_MARKER}'"),
+                       ("previews", f"preview_path IS NOT NULL AND NOT ({here})")):
+        assert out[key] == one("COUNT(*)", where), key
+    assert out["deferred_hosts"] == one("COUNT(DISTINCT storage_host)", deferred) == 2
+    con.close()
+
+
+def test_big_database_is_recounted_less_often_while_downloading(tmp_path, monkeypatch):
+    """Подсчёт по сотням тысяч строк на каждый опрос грузил процессор всё время скачивания."""
+    db = tmp_path / "state.db"
+    monkeypatch.setattr(webapp.queue_db, "SLOW_COUNT_SEC", -1.0)  # любая база считается большой
+    counted, count_all = [], webapp.queue_db._count_all
+    monkeypatch.setattr(webapp.queue_db, "_count_all", lambda c, table: counted.append(table) or count_all(c, table))
+
+    def stats(working):
+        return webapp.queue_db.db_stats(db, "files", "remote_path", working=working)
+
+    with state.State(str(db)) as st:
+        st.mark_pending_batch([("disk:/a.jpg", 5, None), ("disk:/b.jpg", 7, None)])
+        assert stats(True)["pending"] == 2
+        st.mark_downloaded("disk:/a.jpg", "a.jpg", "")
+        shown = stats(True)
+        assert shown["pending"] == 2 and len(counted) == 1  # подсчёт по всей базе — прежний
+        assert shown["bytes_10m"] == 5 and shown["recent"][0]["path"] == "disk:/a.jpg"  # остальное свежее
+        assert shown["first_10m_at"] == shown["recent"][0]["at"]
+        assert stats(False)["pending"] == 1 and len(counted) == 2  # спасение решает по точным цифрам
+        st.mark_downloaded("disk:/b.jpg", "b.jpg", "")
+        monkeypatch.setattr(webapp.queue_db, "FULL_COUNT_SEC", 0.0)  # прошло несколько секунд
+        assert stats(True)["pending"] == 0
+
+
+def test_damaged_database_is_not_left_open(tmp_path, monkeypatch):
+    """Windows не удаляет открытый файл: «Забыть список файлов» не могло убрать повреждённую базу."""
+    db = tmp_path / "state.db"
+    db.write_bytes(b"not a sqlite database")
+    opened, connect = [], sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: opened.append(connect(*a, **kw)) or opened[-1])
+    assert webapp.queue_db.db_stats(db)["damaged"] is True
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")
+    db.unlink()
 
 
 class _Task:
@@ -270,6 +357,43 @@ def test_env_set_many_verified_rolls_back_on_verify_failure(tmp_path, monkeypatc
     assert webapp.config.get_settings()["gentle"] is False
 
 
+@pytest.mark.parametrize("saved_before", [0, 1])
+def test_full_disk_never_empties_the_env_file(tmp_path, monkeypatch, saved_before):
+    """Место на диске кончилось посреди сохранения настроек. Возврат прежнего .env сначала обрезал
+    его до нуля, а записать обратно было уже некуда: пропадали ключ и все настройки."""
+    import webapp.config
+    import webapp.paths
+
+    env_file = tmp_path / ".env"
+    before = "YA_DISK_TOKEN='y0_secret'\nGENTLE_MODE='0'\n"
+    env_file.write_text(before, encoding="utf-8")
+    monkeypatch.setattr(webapp.paths, "ENV_FILE", env_file)
+    real_set_key, calls = webapp.config.set_key, []
+
+    def set_key(*args, **kwargs):
+        calls.append(args)
+        if len(calls) > saved_before:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_set_key(*args, **kwargs)
+
+    def write_bytes(self, data):  # как настоящая запись без места: файл уже обрезан, а дописать некуда
+        open(self, "wb").close()
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def atomic_write_bytes(path, data, *, mode=None):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(webapp.config, "set_key", set_key)
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    monkeypatch.setattr(webapp.config, "atomic_write_bytes", atomic_write_bytes, raising=False)
+    with pytest.raises(OSError):
+        webapp.config.env_set_many_verified({"GENTLE_MODE": "1", "DOWNLOAD_DIR": "D:/photos"})
+    after = env_file.read_text(encoding="utf-8")
+    assert "YA_DISK_TOKEN='y0_secret'" in after
+    if not saved_before:
+        assert after == before
+
+
 def test_queue_db_exact_prefix_corrupt_stats_and_pending_only_filter(tmp_path, monkeypatch):
     """Точный префикс без LIKE-подстановки '_', полный формат db_stats при ошибке, filter_to_categories только pending."""
     import webapp.paths
@@ -389,12 +513,12 @@ def test_webui_contracts_version_router_order_and_shutdown_cancels_update_timers
     cancelled = []
     import webapp.rescue
 
-    monkeypatch.setattr(webapp.selfupdate, "cancel_timers", lambda: cancelled.append(True))
+    monkeypatch.setattr(webapp.selfupdate, "cancel_timers", lambda keep_exit=False: cancelled.append(keep_exit))
     monkeypatch.setattr(webapp.rescue.rescue, "stop", lambda: None)
     monkeypatch.setattr(webapp.tasks.tm, "stop_matching", lambda p: [])
     monkeypatch.setattr(webapp.diagnostics, "health_monitor", None)
     webui._shutdown_subsystems()
-    assert cancelled == [True]
+    assert cancelled == [False]
 
 
 def test_mutual_exclusion_people_clean_organize_and_person_name_validation(monkeypatch, tmp_path):
