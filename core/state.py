@@ -34,6 +34,7 @@ from utils import (
     set_aside,
     short_hash,
     sqlite_tx,
+    switch_to_wal,
     to_long_path,
 )
 
@@ -191,7 +192,7 @@ class State:
     def _init_schema(self) -> None:
         with self._lock:
             conn = self._conn()
-            conn.execute("PRAGMA journal_mode=WAL;")
+            switch_to_wal(conn)
             conn.executescript(SCHEMA)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
             # modified — когда файл менялся на Диске (секунды эпохи): то же время получает копия.

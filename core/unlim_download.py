@@ -67,6 +67,7 @@ from utils import (  # noqa: E402
     is_sqlite_disk_error,
     remove_preview,
     sqlite_tx,
+    switch_to_wal,
 )
 from verify import (  # noqa: E402
     Item as VerifyItem,
@@ -126,7 +127,7 @@ def db() -> sqlite3.Connection:
         c = sqlite3.connect(DB_FILE, timeout=30, isolation_level=None,
                             check_same_thread=False)
         try:
-            c.execute("PRAGMA journal_mode=WAL;")
+            switch_to_wal(c)
             c.execute("PRAGMA synchronous=NORMAL;")
             c.row_factory = sqlite3.Row
         except BaseException:

@@ -939,6 +939,26 @@ def sqlite_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
+WAL_WAIT_SEC = 15.0  # базу держит соседний поток или другое окно программы: столько ждём
+
+
+def switch_to_wal(conn: sqlite3.Connection) -> None:
+    """Режим WAL: чтение и запись не мешают друг другу. Уже переключённую базу не трогает.
+
+    Новую переводит первое открытие, и соседей SQLite в этот момент не ждёт (timeout не действует),
+    а сразу отвечает «database is locked» — поэтому ждём сами.
+    """
+    deadline = time.monotonic() + WAL_WAIT_SEC
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
+
+
 # ── Файлы и форматирование ──────────────────────────────────────────────────
 
 

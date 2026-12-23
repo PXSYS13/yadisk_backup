@@ -18,7 +18,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.append(_PROJECT_ROOT)
 
-from utils import ensure_utf8_stdio, is_media, sqlite_tx  # noqa: E402
+from utils import ensure_utf8_stdio, is_media, sqlite_tx, switch_to_wal  # noqa: E402
 
 DB = os.path.join(_PROJECT_ROOT, "state.db")
 
@@ -49,7 +49,7 @@ def main() -> int:
 
     with closing(sqlite3.connect(DB, timeout=30, isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        switch_to_wal(conn)
         return _run_dedupe(conn)
 
 

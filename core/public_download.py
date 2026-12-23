@@ -99,6 +99,7 @@ from utils import (  # noqa: E402
     sanitize_component,
     short_hash,
     sqlite_tx,
+    switch_to_wal,
     to_long_path,
     too_big_for_folder,
     under_webui,
@@ -643,7 +644,7 @@ def _thread_http() -> requests.Session:
 def connect_db(path: str | os.PathLike | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path or DB_FILE), timeout=30, isolation_level=None)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(conn)
         conn.row_factory = sqlite3.Row
         ensure_schema(conn)
     except BaseException:

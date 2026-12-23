@@ -21,7 +21,14 @@ import requests
 from dotenv import load_dotenv
 
 from storage_fetch import response_trace  # noqa: F401 — заодно реэкспорт для воркера и тестов
-from utils import path_key, repair_env_file, scrub_urls, set_aside, sqlite_tx
+from utils import (
+    path_key,
+    repair_env_file,
+    scrub_urls,
+    set_aside,
+    sqlite_tx,
+    switch_to_wal,
+)
 
 log = logging.getLogger("unlim")
 
@@ -789,7 +796,7 @@ def ensure_unlim_schema(db_path: str | None = None) -> None:
     db_path = db_path or UNLIM_DB_FILE
     c = sqlite3.connect(db_path, timeout=60, isolation_level=None)
     try:
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         with sqlite_tx(c):
             cols = {r[1] for r in c.execute("PRAGMA table_info(unlim_files)")}
             if cols and "attempts" not in cols:

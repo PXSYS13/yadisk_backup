@@ -21,7 +21,7 @@ from state import (
     USER_SKIP_MARKER,
 )
 from unlim_common import DEFERRED_MARKER, RELEASE_IN_PROGRESS_SQL, unlim_tx
-from utils import CATEGORY_LABELS, categorize, sqlite_tx, utc_ts
+from utils import CATEGORY_LABELS, categorize, sqlite_tx, switch_to_wal, utc_ts
 from webapp import paths
 from webapp.db_predicates import connect_ro, connect_rw, db_wal_sig, deferred_sql
 from webapp.listing import LISTING_KEY, parse_listing
@@ -452,7 +452,7 @@ def filter_to_categories(db_file: Path, table: str, id_col: str,
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         with sqlite_tx(c):
             rows = c.execute(
                 f"SELECT {id_col}, {category_key_expr(table, id_col)} FROM {table} WHERE status='pending'"
@@ -478,7 +478,7 @@ def unskip_markers(db_file: Path, table: str, markers: tuple[str, ...]) -> int:
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         with sqlite_tx(c):
             return c.execute(
                 f"UPDATE {table} SET status='pending', error=NULL "
@@ -512,7 +512,7 @@ def filter_to_folders(db_file: Path, folders: list[str]) -> tuple[int, int]:
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         with sqlite_tx(c):
             skipped = c.execute(
                 f"UPDATE files SET status='skipped', error=? "
@@ -566,7 +566,7 @@ def ignore_files(
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         if not cols:
             return (0, 0)
@@ -640,7 +640,7 @@ def unignore_files(
     c = None
     try:
         c = connect_rw(db_file)
-        c.execute("PRAGMA journal_mode=WAL")
+        switch_to_wal(c)
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         if not cols:
             return 0

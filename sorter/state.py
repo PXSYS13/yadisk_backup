@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from sorter.utils import IS_WINDOWS, path_key, sqlite_tx
+from utils import switch_to_wal
 
 log = logging.getLogger("photo_sorter.state")
 
@@ -182,22 +183,8 @@ CREATE INDEX IF NOT EXISTS idx_ops_run ON run_operations(run_id, status);
 """
 
 
-# Новую базу первое открытие переводит в режим WAL. Соседей SQLite в этот момент не ждёт, а сразу отвечает
-# «database is locked», а вкладка «По людям» открывается несколькими запросами разом — пускаем их по одному
+# Вкладка «По людям» открывается несколькими запросами разом: новую базу создаёт первый, остальные ждут
 _OPEN_LOCK = threading.Lock()
-_OPEN_WAIT_SEC = 15.0  # другое окно программы держит базу: столько ждём его
-
-
-def _switch_to_wal(conn: sqlite3.Connection) -> None:
-    deadline = time.monotonic() + _OPEN_WAIT_SEC
-    while True:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
-                raise
-        time.sleep(0.05)
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -229,7 +216,7 @@ class SorterState:
             )
             try:
                 conn.row_factory = sqlite3.Row
-                _switch_to_wal(conn)
+                switch_to_wal(conn)
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA busy_timeout=15000")
