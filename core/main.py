@@ -22,7 +22,9 @@ import platform
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from contextlib import closing
+from functools import wraps
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -46,6 +48,7 @@ from downloader import (  # noqa: E402
     token_state,
 )
 from file_dates import restored_line, restored_text  # noqa: E402
+from organize import replay_moves  # noqa: E402
 from state import State  # noqa: E402
 from utils import (  # noqa: E402
     APP_VERSION,
@@ -65,6 +68,7 @@ from utils import (  # noqa: E402
     deferred_round_text,
     ensure_dir,
     ensure_utf8_stdio,
+    file_lock,
     files_text,
     hhmm,
     human_bytes,
@@ -72,6 +76,7 @@ from utils import (  # noqa: E402
     is_sqlite_disk_error,
     keep_awake,
     plural,
+    repair_env_file,
     retry_every_sec,
     safe_int,
     to_disk_path,
@@ -132,6 +137,7 @@ def load_config(require_token: bool = True) -> dict:
     Для команд stats/verify токен не нужен, можно работать только с БД.
     """
     dotenv_path = PROJECT_DIR / ".env"
+    repair_env_file(dotenv_path)
     if dotenv_path.exists():
         load_dotenv(dotenv_path)
     elif require_token:
@@ -142,7 +148,8 @@ def load_config(require_token: bool = True) -> dict:
         )
 
     token = os.getenv("YA_DISK_TOKEN", "").strip()
-    download_dir = os.getenv("DOWNLOAD_DIR", str(PROJECT_DIR / "downloads")).strip()
+    # Пустая строка «DOWNLOAD_DIR=» в .env — тоже «папка по умолчанию», а не папка с пустым именем
+    download_dir = os.getenv("DOWNLOAD_DIR", "").strip() or str(PROJECT_DIR / "downloads")
     max_workers = safe_int(os.getenv("MAX_WORKERS"), default=4, min_val=1, max_val=16)
     log_level = os.getenv("LOG_LEVEL", "INFO").strip() or "INFO"
 
@@ -540,6 +547,25 @@ def _scan_if_empty(cfg: dict, state: State, args: argparse.Namespace) -> int | N
     return None
 
 
+def _one_at_a_time(cmd: Callable[[dict, argparse.Namespace], int]) -> Callable[[dict, argparse.Namespace], int]:
+    """Базу state.db качает только один процесс: второй сразу выходит с кодом 3 («повторить позже»).
+
+    Web UI и консоль вместе брали одни и те же файлы: качали их дважды и мешали друг другу переименовывать.
+    """
+    @wraps(cmd)
+    def run(cfg: dict, args: argparse.Namespace) -> int:
+        with file_lock(f"{DB_FILE}-lock") as ours:
+            if ours:
+                return cmd(cfg, args)
+        # Метку already_running читает Rescue: Яндекс тут ни при чём
+        print(("already_running | " if under_webui() else "")
+              + "Файлы с Диска уже скачивает другое окно программы: дождитесь его или остановите "
+                "скачивание там.", flush=True)
+        return EXIT_OUTAGE
+    return run
+
+
+@_one_at_a_time
 def cmd_download(cfg: dict, args: argparse.Namespace) -> int:
     workers = args.workers or cfg["max_workers"]
     if not args.wait:
@@ -608,6 +634,7 @@ def _sleep_until(ts: float) -> bool:
     return True
 
 
+@_one_at_a_time
 def cmd_retry_failed(cfg: dict, args: argparse.Namespace) -> int:
     if (code := _require_token(cfg)) is not None:
         return code
@@ -638,7 +665,7 @@ def cmd_stats(cfg: dict, args: argparse.Namespace) -> int:
     print(f"    skipped:           {s['skipped']}")
     print(f"    failed:            {s['failed']}")
     print(f"  Объём всего:         {human_bytes(s['bytes_total'])}")
-    print(f"  Объём скачано/skip:  {human_bytes(s['bytes_downloaded'])}")
+    print(f"  Объём скачано:       {human_bytes(s['bytes_downloaded'])}")
     if last:
         when = time.strftime("%d.%m %H:%M", time.localtime(last))
         print(f"  Последний файл скачан: {when} (по часам этого компьютера)")
@@ -658,6 +685,8 @@ def cmd_verify(cfg: dict, args: argparse.Namespace) -> int:
     в порядке, 1 — нет.
     """
     full = bool(getattr(args, "full", False))
+    # Сортировку могли оборвать на середине: без её последних переносов проверка сочла бы файлы пропавшими
+    replay_moves(DB_FILE.parent)
     items: list[VerifyItem] = []
     cache: dict[str, tuple[int, int, str]] | None = None
     if DB_FILE.exists():

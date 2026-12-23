@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import calendar
 import errno
+import json
 import os
+import stat
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 import pytest
+
+pytest.importorskip("sorter.webapp.manager")  # нужны библиотеки распознавания лиц (extra people)
+
+import numpy as np
 
 from sorter.organizer import (
     SortOptions,
     build_sort_plan,
     check_hardlink_support,
     execute_sort_plan,
+    executor as executor_mod,
     planner as planner_mod,
     resume_sort_run,
     rollback_sort_run,
 )
 from sorter.state import SorterState
-from sorter.utils import compute_sha256
+from sorter.utils import compute_partial_hash, compute_sha256, real_ts
 
 
 def _ts(year: int, month: int, day: int = 15, hour: int = 12) -> float:
@@ -57,7 +67,7 @@ def _add_media(
         media_kind=media_kind,
         size=st.st_size,
         mtime_ns=st.st_mtime_ns,
-        partial_hash=f"ph_{rel_path}",
+        partial_hash=compute_partial_hash(str(full)),
         shot_ts=shot_ts,
         date_source="exif" if shot_ts is not None else "unknown",
         duration_sec=duration_sec,
@@ -467,10 +477,6 @@ def test_execute_hardlink_and_full_rollback(tmp_path: Path) -> None:
         assert f1.read_bytes() == payload_1
         assert f2.read_bytes() == payload_2
 
-        # SHA-256 закеширован в media_files
-        m1_row = st.get_media(m1)
-        assert m1_row is not None and m1_row["sha256"] == compute_sha256(str(f1))
-
         # Полный откат: 0 остаточных файлов и пустых папок в target_dir, исходники целы
         rb = rollback_sort_run(st, res.run_id)
         assert rb.status == "rolled_back"
@@ -535,8 +541,8 @@ def test_execute_copy_preserves_dates_and_rollback_skips_modified(tmp_path: Path
 
         # Проверяем SHA-256 и дату изменения файла и родительской папки
         assert compute_sha256(str(dst_clean)) == compute_sha256(str(f1))
-        assert abs(dst_clean.stat().st_mtime - shot_ts) < 2.0
-        assert abs(dst_clean.parent.stat().st_mtime - shot_ts) < 2.0
+        assert abs(dst_clean.stat().st_mtime - real_ts(shot_ts, "exif")) < 2.0
+        assert abs(dst_clean.parent.stat().st_mtime - real_ts(shot_ts, "exif")) < 2.0
 
         # Пользователь отредактировал второй скопированный файл
         dst_edited.write_bytes(b"user-edited-version-must-survive")
@@ -742,3 +748,553 @@ def test_cross_volume_rollback_cleans_up_src_when_dst_unlink_fails(
         assert rb2.reverted == 1
         assert src_file.exists() and compute_sha256(str(src_file)) == orig_sha
         assert not dst_file.exists()
+
+
+# ---------------------------------------------------------------------------
+# Сбои диска, повторные запуски и точный возврат: файлы не теряются и не двоятся
+# ---------------------------------------------------------------------------
+
+
+class _PowerCut(BaseException):
+    """Программу закрыли посреди работы: обычные обработчики ошибок этого не ловят."""
+
+
+def _library(tmp_path: Path, count: int = 3) -> tuple[SorterState, Path, Path, list[Path]]:
+    """База с фото одного человека, исходная и целевая папки, сами файлы."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    st = SorterState(tmp_path / "people.db")
+    person = st.create_person(name="Злата", is_named=True)
+    files = []
+    for i in range(count):
+        mid, path = _add_media(
+            st, src, f"p{i}.jpg", f"фото {i} ".encode() * 300, shot_ts=_ts(2023, 7, i + 1)
+        )
+        _add_faces(st, mid, [{"person_id": person}])
+        files.append(path)
+    return st, src, dst, files
+
+
+def _plan(st: SorterState, src: Path, dst: Path, mode: str, **options: Any) -> Any:
+    return build_sort_plan(
+        st, SortOptions(source_dir=str(src), target_dir=str(dst), mode=mode, **options)
+    )
+
+
+def _contents(folder: Path) -> list[bytes]:
+    return sorted(p.read_bytes() for p in folder.rglob("*") if p.is_file())
+
+
+def _inside(path: Any, folder: Path) -> bool:
+    return f"{folder}{os.sep}" in os.fspath(path)
+
+
+def _rename_folder(old: Path, new: Path) -> None:
+    for _ in range(50):
+        try:
+            old.rename(new)
+            return
+        except PermissionError:  # Windows: антивирус ещё смотрит новые файлы
+            time.sleep(0.1)
+    old.rename(new)
+
+
+def _separate_drives(monkeypatch: pytest.MonkeyPatch, src: Path, dst: Path) -> None:
+    """Папки будто на разных дисках: переименовать файл из одной в другую нельзя."""
+    real_replace = os.replace
+
+    def _replace(a: Any, b: Any) -> None:
+        if (_inside(a, src) and _inside(b, dst)) or (_inside(a, dst) and _inside(b, src)):
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_replace(a, b)
+
+    monkeypatch.setattr(os, "replace", _replace)
+
+
+def _cut_power_at_done(monkeypatch: pytest.MonkeyPatch, st: SorterState, op_number: int) -> None:
+    """Сбой после самой операции, но до записи «готово» в журнал."""
+    real_update = st.update_operation_status
+    done = iter(range(1, 1000))
+
+    def _update(op_id: int, status: str, **kwargs: Any) -> None:
+        if status == "done" and next(done) == op_number:
+            raise _PowerCut
+        real_update(op_id, status, **kwargs)
+
+    monkeypatch.setattr(st, "update_operation_status", _update)
+
+
+def test_move_between_drives_keeps_the_copy_if_the_original_is_already_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Сетевой диск удалил исходник, но вернул ошибку: копия — уже единственная, её нельзя «прибрать»."""
+    st, src, dst, files = _library(tmp_path, 1)
+    content = files[0].read_bytes()
+    _separate_drives(monkeypatch, src, dst)
+    real_unlink = os.unlink
+
+    def _unlink(path: Any, **kwargs: Any) -> None:
+        real_unlink(path, **kwargs)
+        if _inside(path, src):
+            raise PermissionError("сеть пропала на середине удаления")
+
+    monkeypatch.setattr(os, "unlink", _unlink)
+    with st:
+        res = execute_sort_plan(st, _plan(st, src, dst, "move"), allow_move=True)
+
+    assert _contents(dst) == [content]
+    assert (res.status, res.done_ops) == ("completed", 1)
+
+
+@pytest.mark.parametrize("unplugged", ["src", "dst"])
+@pytest.mark.parametrize("mode", ["copy", "move"])
+def test_sort_continues_after_the_drive_is_plugged_back(tmp_path: Path, mode: str, unplugged: str) -> None:
+    """Диск выдернули: оставшиеся файлы ждут продолжения, а не числятся ошибками."""
+    st, src, dst, files = _library(tmp_path, 4)
+    contents = _contents(src)
+    drive, away = {"src": src, "dst": dst}[unplugged], tmp_path / "away"
+
+    def _unplug(info: dict[str, Any]) -> None:
+        if info["processed"] == 1:
+            _rename_folder(drive, away)
+            drive.write_bytes(b"")  # чтобы программа не создала папку заново
+
+    with st:
+        with pytest.raises(RuntimeError, match="диск отключён"):
+            execute_sort_plan(st, _plan(st, src, dst, mode), allow_move=True, progress_cb=_unplug)
+        run_id = int(st.list_sort_runs()[0]["id"])
+        assert len(st.list_run_operations(run_id, status="pending")) == 3
+
+        drive.unlink()
+        _rename_folder(away, drive)
+        res = resume_sort_run(st, run_id, allow_move=True)
+    assert (res.status, res.done_ops, res.failed_ops) == ("completed", 4, 0)
+    assert _contents(dst) == contents
+    assert _contents(src) == ([] if mode == "move" else contents)
+
+
+@pytest.mark.parametrize("mode", ["hardlink", "copy", "move"])
+def test_rollback_does_not_claim_success_when_the_target_drive_is_gone(tmp_path: Path, mode: str) -> None:
+    """Нет папки — не значит «файлы уже убраны»: иначе кнопка отката исчезла бы навсегда."""
+    st, src, dst, _files = _library(tmp_path, 4)
+    contents, away = _contents(src), tmp_path / "away"
+
+    def _unplug(info: dict[str, Any]) -> None:
+        if info["processed"] == 1:
+            _rename_folder(dst, away)
+
+    with st:
+        run_id = execute_sort_plan(st, _plan(st, src, dst, mode), allow_move=True).run_id
+        with pytest.raises(RuntimeError, match="диск отключён"):
+            rollback_sort_run(st, run_id, progress_cb=_unplug)
+        assert len(st.list_run_operations(run_id, status="done")) == 3
+
+        _rename_folder(away, dst)
+        res = rollback_sort_run(st, run_id)
+    assert (res.status, res.reverted, res.failed) == ("rolled_back", 3, 0)
+    assert _contents(src) == contents
+    assert _contents(dst) == []
+
+
+@pytest.mark.parametrize("then", ["resume", "rollback"])
+@pytest.mark.parametrize("mode", ["hardlink", "copy", "move", "move to another drive"])
+def test_crash_right_after_an_operation_loses_and_doubles_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, then: str
+) -> None:
+    """Файл уже на новом месте, а в журнале этого нет: и продолжение, и откат должны это понять."""
+    st, src, dst, _files = _library(tmp_path, 3)
+    contents = _contents(src)
+    if " " in mode:
+        mode = "move"
+        _separate_drives(monkeypatch, src, dst)
+    plan = _plan(st, src, dst, mode)
+    with st:
+        with monkeypatch.context() as crash:
+            _cut_power_at_done(crash, st, 2)
+            with pytest.raises(_PowerCut):
+                execute_sort_plan(st, plan, allow_move=True)
+        run_id = int(st.list_sort_runs()[0]["id"])
+        # Недописанная копия, на которой программу могли закрыть
+        part = Path(plan.ops[1].dst_path).parent / ".sorter.abcd1234.part"
+        part.write_bytes(b"half")
+
+        if then == "resume":
+            res = resume_sort_run(st, run_id, allow_move=True)
+            assert (res.status, res.done_ops, res.failed_ops) == ("completed", 3, 0)
+            assert _contents(dst) == contents
+            assert _contents(src) == ([] if mode == "move" else contents)
+        else:
+            rb = rollback_sort_run(st, run_id)
+            assert (rb.status, rb.reverted, rb.failed) == ("rolled_back", 2, 0)
+            assert _contents(src) == contents
+            assert list(dst.rglob("*")) == []
+
+
+def test_move_between_drives_interrupted_before_removing_the_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Копия готова, исходник ещё не удалён: файл должен остаться ровно один."""
+    st, src, dst, files = _library(tmp_path, 2)
+    contents = _contents(src)
+    _separate_drives(monkeypatch, src, dst)
+    plan = _plan(st, src, dst, "move")
+    stop = threading.Event()
+    with st:
+        run_id = execute_sort_plan(
+            st, plan, allow_move=True, stop_event=stop, progress_cb=lambda _info: stop.set()
+        ).run_id
+        Path(plan.ops[1].dst_path).write_bytes(files[1].read_bytes())
+
+        res = resume_sort_run(st, run_id, allow_move=True)
+        assert (res.done_ops, res.failed_ops) == (2, 0)
+        assert (_contents(src), _contents(dst)) == ([], contents)
+
+        # То же на обратном пути: откат вернул файл и прервался, не убрав его из целевой папки
+        files[1].write_bytes(Path(plan.ops[1].dst_path).read_bytes())
+        (src / ".sorter.abcd1234.part").write_bytes(b"half")
+        rb = rollback_sort_run(st, run_id)
+    assert (rb.status, rb.reverted) == ("rolled_back", 2)
+    assert (_contents(src), _contents(dst)) == (contents, [])
+
+
+def test_move_between_drives_flushes_the_copy_before_removing_the_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Питание может пропасть сразу после удаления: копия к этому моменту обязана быть на диске."""
+    st, src, dst, _files = _library(tmp_path, 1)
+    _separate_drives(monkeypatch, src, dst)
+    steps: list[str] = []
+    real_fsync, real_unlink = os.fsync, os.unlink
+
+    def _fsync(fd: int) -> None:
+        steps.append("на диск")
+        real_fsync(fd)
+
+    def _unlink(path: Any, **kwargs: Any) -> None:
+        steps.append("удаление")
+        real_unlink(path, **kwargs)
+
+    with st:
+        plan = _plan(st, src, dst, "move")
+        monkeypatch.setattr(os, "fsync", _fsync)
+        monkeypatch.setattr(os, "unlink", _unlink)
+        run_id = execute_sort_plan(st, plan, allow_move=True).run_id
+        assert steps == ["на диск", "удаление"]
+        steps.clear()
+        assert rollback_sort_run(st, run_id).status == "rolled_back"
+        assert steps == ["на диск", "удаление"]
+
+
+@pytest.mark.parametrize("two_drives", [False, True])
+def test_rollback_of_a_move_returns_the_original_file_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, two_drives: bool
+) -> None:
+    st, src, dst, files = _library(tmp_path, 2)
+    if two_drives:
+        _separate_drives(monkeypatch, src, dst)
+    for i, path in enumerate(files):  # фото скопировали с телефона позже, чем сняли
+        os.utime(path, (_ts(2024, 2, i + 1), _ts(2024, 2, i + 1)))
+    before = [path.stat().st_mtime_ns for path in files]
+    with st:
+        plan = _plan(st, src, dst, "move")
+        run_id = execute_sort_plan(st, plan, allow_move=True).run_id
+        assert [Path(op.dst_path).stat().st_mtime_ns for op in plan.ops] != before
+        # Запуск прошлой версии: даты в журнале нет, но её помнит прошлое сканирование
+        conn = st._get_conn()
+        conn.execute("UPDATE media_files SET mtime_ns = ? WHERE local_path = ?", (before[1], str(files[1])))
+        conn.execute("UPDATE run_operations SET src_mtime_ns = 0 WHERE src_path = ?", (str(files[1]),))
+        assert rollback_sort_run(st, run_id).status == "rolled_back"
+    assert [path.stat().st_mtime_ns for path in files] == before
+
+
+@pytest.mark.parametrize("mode", ["hardlink", "copy"])
+def test_sorting_again_adds_only_new_files(tmp_path: Path, mode: str) -> None:
+    st, src, dst, _files = _library(tmp_path, 3)
+    with st:
+        execute_sort_plan(st, _plan(st, src, dst, mode))
+        again = _plan(st, src, dst, mode)
+        assert again.ops == []
+        assert any("Уже разложены" in w and w.endswith(": 3") for w in again.warnings)
+
+        person = int(st.list_persons()[0]["id"])
+        mid, _path = _add_media(st, src, "new.jpg", b"new photo", shot_ts=_ts(2023, 7, 9))
+        _add_faces(st, mid, [{"person_id": person}])
+        # Другое фото с тем же именем и размером — не то же самое: ему нужен свой номер
+        clash, _path = _add_media(st, src, "sub/p0.jpg", "фото 9 ".encode() * 300, shot_ts=_ts(2023, 7, 1))
+        _add_faces(st, clash, [{"person_id": person}])
+        plan = _plan(st, src, dst, mode)
+        assert sorted(Path(op.dst_path).name for op in plan.ops) == ["new.jpg", "p0_2.jpg"]
+        execute_sort_plan(st, plan)
+    assert _contents(dst) == _contents(src)
+
+
+def test_moved_files_are_reported_in_batches_and_again_after_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """База скачивания должна узнать о новых местах, даже если программу закрыли на середине."""
+    st, src, dst, files = _library(tmp_path, 4)
+    known: dict[str, str] = {str(path): str(path) for path in files}  # файл → где он, по мнению базы
+    calls: list[int] = []
+
+    def _save(pairs: list[tuple[str, str]]) -> bool:
+        calls.append(len(pairs))
+        for old, new in pairs:
+            for name, place in known.items():
+                if place == old:
+                    known[name] = new
+        return True
+
+    with st:
+        plan = _plan(st, src, dst, "move")
+        new_places = {op.src_path: op.dst_path for op in plan.ops}
+        with monkeypatch.context() as crash:
+            _cut_power_at_done(crash, st, 4)
+            crash.setattr(executor_mod.MovedPairs, "MIN_PAUSE_SEC", 0.0)
+            crash.setattr(executor_mod, "time", SimpleNamespace(monotonic=lambda: 0.0))
+            with pytest.raises(_PowerCut):
+                execute_sort_plan(st, plan, allow_move=True, moved_cb=_save)
+        assert calls == [1, 1, 1]  # по ходу дела, а не один раз в самом конце
+        run_id = int(st.list_sort_runs()[0]["id"])
+
+        known.update({str(path): str(path) for path in files})  # последняя порция не успела записаться
+        resume_sort_run(st, run_id, allow_move=True, moved_cb=_save)
+        assert known == new_places
+
+        rollback_sort_run(st, run_id, moved_cb=_save)
+        assert known == {str(path): str(path) for path in files}
+
+
+def test_reporting_moved_files_takes_a_small_share_of_the_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Одна запись читает базу скачивания целиком, на больших архивах это десятые доли секунды."""
+    clock, saves = [0.0], []
+
+    def _slow_save(pairs: list[tuple[str, str]]) -> bool:
+        clock[0] += 0.5
+        saves.append(len(pairs))
+        return True
+
+    monkeypatch.setattr(executor_mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    moved = executor_mod.MovedPairs(_slow_save)
+    for i in range(10_000):
+        clock[0] += 0.01
+        moved.add(f"old{i}", f"new{i}")
+    moved.flush()
+    assert sum(saves) == 10_000
+    assert len(saves) > 5 and len(saves) * 0.5 < clock[0] * 0.07
+
+
+def test_locked_download_database_does_not_stop_the_move(tmp_path: Path) -> None:
+    st, src, dst, _files = _library(tmp_path, 3)
+    contents = _contents(src)
+
+    def _locked(_pairs: list[tuple[str, str]]) -> bool:
+        raise OSError("database is locked")
+
+    with st:
+        copied = execute_sort_plan(st, _plan(st, src, tmp_path / "copies", "copy"), moved_cb=_locked)
+        assert (copied.done_ops, copied.warnings) == (3, [])  # при копировании места не меняются
+        res = execute_sort_plan(st, _plan(st, src, dst, "move"), allow_move=True, moved_cb=_locked)
+    assert (res.status, res.done_ops) == ("completed", 3)
+    assert _contents(dst) == contents
+    assert any("новые места файлов (3)" in w for w in res.warnings)
+
+
+@pytest.mark.parametrize("mode", ["hardlink", "move"])
+def test_plan_switches_to_copying_when_the_drive_refuses_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """exFAT на macOS и Linux виден только по отказу: место на диске нужно посчитать до начала."""
+    st, src, dst, files = _library(tmp_path, 2)
+    size = sum(path.stat().st_size for path in files)
+    dst.mkdir()
+
+    def _no_links(_src: Any, _dst: Any, **_kwargs: Any) -> None:
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    with st:
+        st.create_person(name="Мама", is_named=True)
+        both = [{"person_id": int(p["id"])} for p in st.list_persons()]
+        for row in st.list_media():
+            _add_faces(st, int(row["id"]), both)
+        plan = _plan(st, src, dst, mode)
+        assert plan.required_bytes == 0
+        monkeypatch.setattr(os, "link", _no_links)
+        with monkeypatch.context() as full_drive:
+            full_drive.setattr(planner_mod.shutil, "disk_usage", lambda _p: SimpleNamespace(free=10**7))
+            with pytest.raises(RuntimeError, match="Недостаточно свободного места"):
+                execute_sort_plan(st, plan, allow_move=True)
+        assert st.list_sort_runs() == [] and list(dst.iterdir()) == []
+
+        plan = _plan(st, src, dst, mode)
+        res = execute_sort_plan(st, plan, allow_move=True)
+    copies = 1 if mode == "move" else 2  # последним при переносе уходит сам файл
+    assert plan.required_bytes == size * copies
+    assert (res.status, res.done_ops, res.effective_mode) == (
+        "completed", 4, "move" if mode == "move" else "copy",
+    )
+    assert sum("Жёсткие ссылки" in w for w in res.warnings) == 1
+    assert len(_contents(dst)) == 4
+
+
+def test_one_refused_link_does_not_switch_the_whole_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Чужой файл или файл с тысячей ссылок — случай одного файла: копируется только он."""
+    st, src, dst, files = _library(tmp_path, 3)
+    real_link = os.link
+
+    def _link(a: Any, b: Any, **kwargs: Any) -> None:
+        if os.path.basename(a) == files[0].name:
+            raise OSError(errno.EMLINK, "Too many links")
+        real_link(a, b, **kwargs)
+
+    monkeypatch.setattr(os, "link", _link)
+    with st:
+        plan = _plan(st, src, dst, "hardlink")
+        res = execute_sort_plan(st, plan)
+        assert (res.status, res.effective_mode, res.fallback_copy_ops) == ("completed", "hardlink", 1)
+        same = [os.path.samefile(op.src_path, op.dst_path) for op in plan.ops]
+        assert same == [False, True, True]
+        assert rollback_sort_run(st, res.run_id).status == "rolled_back"
+    assert list(dst.rglob("*")) == []
+
+
+def test_hardlinks_do_not_read_the_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ссылка — тот же файл: терабайт фото незачем читать ради контрольных сумм."""
+    st, src, dst, files = _library(tmp_path, 3)
+    read: list[str] = []
+    monkeypatch.setattr(
+        executor_mod, "compute_sha256", lambda path, **_kw: read.append(path) or compute_sha256(path)
+    )
+    with st:
+        plan = _plan(st, src, dst, "hardlink")
+        res = execute_sort_plan(st, plan)
+        assert (res.status, read) == ("completed", [])
+
+        # Пересохранённый исходник рвёт ссылку: копию можно убрать, только если содержимое то же
+        for path, content in ((files[0], files[0].read_bytes()), (files[1], b"edited")):
+            path.unlink()
+            path.write_bytes(content)
+        rb = rollback_sort_run(st, res.run_id)
+    assert (rb.status, rb.reverted, rb.skipped_modified) == ("partial", 2, 1)
+    assert [Path(op.dst_path).exists() for op in plan.ops] == [False, True, False]
+
+
+def test_copies_keep_permissions_and_date_of_the_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Временный файл создаётся «только для владельца»: другие пользователи Mac и NAS не открыли бы фото."""
+    st, src, dst, files = _library(tmp_path, 1)
+    os.chmod(files[0], 0o644)
+    os.utime(files[0], (_ts(2020, 5), _ts(2020, 5)))
+    modes: list[int] = []
+    real_chmod = os.chmod
+
+    def _chmod(path: Any, mode: int, **kwargs: Any) -> None:
+        modes.append(mode)
+        real_chmod(path, mode, **kwargs)
+
+    monkeypatch.setattr(executor_mod, "IS_WINDOWS", False, raising=False)
+    monkeypatch.setattr(os, "chmod", _chmod)
+    with st:
+        plan = _plan(st, src, dst, "copy", preserve_dates=False)
+        execute_sort_plan(st, plan)
+    copy = Path(plan.ops[0].dst_path)
+    assert modes == [stat.S_IMODE(files[0].stat().st_mode)]
+    assert stat.S_IMODE(copy.stat().st_mode) == stat.S_IMODE(files[0].stat().st_mode)
+    assert copy.stat().st_mtime == _ts(2020, 5)
+
+
+def test_long_equal_names_get_different_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Номер у длинного имени обрезался, и подбор свободной папки шёл бесконечно."""
+    long_name = "Anna Preobrazhenskaya " * 6  # 132 байта, а на имя папки отведено 120
+    calls = iter(range(1000))
+    real_sanitize = planner_mod.sanitize_segment
+
+    def _limited(*args: Any, **kwargs: Any) -> str:
+        assert next(calls, None) is not None, "подбор имени папки зациклился"
+        return real_sanitize(*args, **kwargs)
+
+    monkeypatch.setattr(planner_mod, "sanitize_segment", _limited)
+    src = tmp_path / "src"
+    src.mkdir()
+    with SorterState(tmp_path / "people.db") as st:
+        for i in range(3):
+            person = st.create_person(name=f"{long_name}{i}", is_named=True)
+            mid, _path = _add_media(st, src, f"p{i}.jpg", b"x%d" % i, shot_ts=_ts(2023, 7))
+            _add_faces(st, mid, [{"person_id": person}])
+        plan = _plan(st, src, tmp_path / "dst", "copy")
+    folders = {op.rel_dst.split("/")[1] for op in plan.ops}
+    assert len(folders) == 3
+    assert all(len(name.encode()) <= 120 for name in folders)
+
+
+def test_failed_copy_still_blocks_the_move_after_index_reset(tmp_path: Path) -> None:
+    """Общее фото не скопировалось одному из двоих: переносить его нельзя и после «Сбросить индекс»."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    stop = threading.Event()
+    with SorterState(tmp_path / "people.db") as st:
+        people = [st.create_person(name=name, is_named=True) for name in ("Злата", "Мама")]
+        mid, photo = _add_media(st, src, "both.jpg", b"together", shot_ts=_ts(2023, 7))
+        _add_faces(st, mid, [{"person_id": pid} for pid in people])
+        plan = _plan(st, src, dst, "move")
+        taken = Path(plan.ops[0].dst_path)
+        taken.parent.mkdir(parents=True)
+        taken.write_bytes(b"other file")
+        first = execute_sort_plan(
+            st, plan, allow_move=True, stop_event=stop, progress_cb=lambda _info: stop.set()
+        )
+        assert (first.failed_ops, first.total_ops) == (1, 2)
+
+        st.clear_all()
+        res = resume_sort_run(st, first.run_id, allow_move=True)
+        assert (res.done_ops, res.failed_ops) == (0, 2)
+        assert rollback_sort_run(st, first.run_id).reverted == 0
+    assert photo.read_bytes() == b"together"
+    assert taken.read_bytes() == b"other file"
+
+
+_TIME_ZONE_SCRIPT = """
+import calendar, json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from sorter.organizer import SortOptions, build_sort_plan, execute_sort_plan
+from sorter.state import SorterState
+
+root = Path(sys.argv[2])
+src = root / "src"
+src.mkdir()
+moment = calendar.timegm((2023, 12, 31, 21, 30, 0))
+wall = calendar.timegm((2024, 1, 1, 0, 30, 0))
+with SorterState(root / "people.db") as st:
+    for name, kind, ts, source in (
+        ("camera.jpg", "photo", wall, "exif"),
+        ("IMG_20240101_003000.jpg", "photo", wall, "filename"),
+        ("clip.mp4", "video", moment, "mvhd"),
+        ("plain.jpg", "photo", moment, "mtime"),
+    ):
+        path = src / name
+        path.write_bytes(name.encode())
+        info = path.stat()
+        st.upsert_media_file(
+            local_path=str(path), rel_path=name, source_root=str(src), media_kind=kind,
+            size=info.st_size, mtime_ns=info.st_mtime_ns, shot_ts=float(ts), date_source=source,
+            scan_status="scanned",
+        )
+    plan = build_sort_plan(st, SortOptions(source_dir=str(src), target_dir=str(root / "dst"), mode="copy"))
+    execute_sort_plan(st, plan)
+print(json.dumps([[op.rel_dst.split("/")[1:], os.stat(op.dst_path).st_mtime - moment] for op in plan.ops]))
+"""
+
+
+def test_new_year_photos_keep_local_date_and_real_time(tmp_path: Path) -> None:
+    """Снято в Москве 1 января в 00:30: папка — январь у всех файлов, дата файла — тот самый момент."""
+    out = subprocess.run(
+        [sys.executable, "-c", _TIME_ZONE_SCRIPT, str(Path(__file__).resolve().parent.parent), str(tmp_path)],
+        env={**os.environ, "TZ": "MSK-3", "PYTHONIOENCODING": "utf-8"},
+        capture_output=True, text=True, encoding="utf-8", timeout=120, check=True,
+    ).stdout
+    rows = json.loads(out)
+    assert [parts[:2] for parts, _shift in rows] == [["2024", "01 Январь"]] * 4
+    assert all(abs(shift) < 2 for _parts, shift in rows), rows

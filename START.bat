@@ -1,2 +1,2 @@
 @echo off
-call "%~dp0webui.bat"
+"%~dp0webui.bat"

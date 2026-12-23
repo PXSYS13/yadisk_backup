@@ -30,7 +30,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import struct
@@ -56,6 +55,7 @@ from utils import (  # noqa: E402
     EXIT_DISK_FULL,
     EXIT_OK,
     EXIT_PARTIAL,
+    IS_WINDOWS,
     LINKS_DIRNAME,
     MAX_NAME_LEN,
     PREVIEW_DIRNAME,
@@ -70,10 +70,13 @@ from utils import (  # noqa: E402
     is_local_disk_error,
     is_local_file_error,
     is_safe_dir,
+    is_stale_part,
     is_symlink_or_junction,
     keep_awake,
+    move_file,
     name_with_tag,
     path_key,
+    remove_quiet,
     sqlite_tx,
     to_long_path,
 )
@@ -86,10 +89,21 @@ SKIP_DIRS = {DIR_PHOTO, DIR_VIDEO, DIR_DOC, DIR_ARCHIVE, DIR_PROGRAM,
              DIR_AUDIO, DIR_OTHER, DIR_DUP, ".sync", "_unlim_tmp_zips", PREVIEW_DIRNAME, LINKS_DIRNAME,
              SET_ASIDE_DIRNAME}
 _SKIP_DIRS_KEYS = {d.casefold() for d in SKIP_DIRS} if CASE_INSENSITIVE_PATHS else set(SKIP_DIRS)
+# Эти не трогаем и глубже корня: человек мог выбрать папку уровнем выше папки скачивания
+SERVICE_DIRS = {d.casefold() for d in (DIR_DUP, "_unlim_tmp_zips", PREVIEW_DIRNAME, LINKS_DIRNAME, SET_ASIDE_DIRNAME)}
 # Недокачанные файлы и БД состояния — не трогаем
 SKIP_SUFFIXES = (".part", ".db", ".db-wal", ".db-shm")
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Где лежат state.db и unlim_state.db (тесты подменяют)
+DB_DIR = Path(PROJECT_DIR)
+
+# Столько файлов переносится между записями новых путей в базу
+MOVE_BATCH = 500
+# Журнал переносов рядом с базами: по строке JSON [откуда, куда, сортируемая папка] на файл пачки.
+# Пишется до переноса пачки и стирается, когда новые пути уже в базе. «Остановить» обрывает
+# процесс, а свет гаснет без спроса — по журналу база всё равно узнаёт, куда уехали файлы
+MOVES_FILE = "organize_moves.jsonl"
 
 
 def _is_skip_dir_name(name: str) -> bool:
@@ -300,19 +314,31 @@ def target_path(root: str, src: str, category: str) -> str:
     return os.path.join(sub, name)
 
 
-def unique_path(dst: str, counters: dict[str, int] | None = None) -> str:
-    if not os.path.lexists(to_long_path(dst)):
+def unique_path(dst: str, counters: dict[str, int] | None = None, taken: set[str] | None = None) -> str:
+    """Свободное имя для dst. taken — имена (path_key), обещанные другим файлам той же пачки."""
+    def free(path: str) -> bool:
+        return not (taken and path_key(path) in taken) and not os.path.lexists(to_long_path(path))
+
+    if free(dst):
         return dst
     folder, fname = os.path.split(dst)
     key = path_key(dst)
     i = counters.get(key, 1) if counters is not None else 1
     while True:
         cand = os.path.join(folder, name_with_tag(fname, f"_{i}", MAX_NAME_LEN))
-        if not os.path.lexists(to_long_path(cand)):
+        if free(cand):
             if counters is not None:
                 counters[key] = i + 1
             return cand
         i += 1
+
+
+def _long_root(root: str) -> str:
+    r"""Корень обхода с префиксом \\?\ (Windows), даже если сам он короткий: os.walk собирает из него
+    пути подпапок и папки длиннее 260 знаков без префикса молча пропускает."""
+    if os.name != "nt" or root.startswith("\\\\"):
+        return to_long_path(root)
+    return "\\\\?\\" + os.path.abspath(root)
 
 
 def _is_link_or_mount(path: str) -> bool:
@@ -347,13 +373,16 @@ def _is_link_or_mount_entry(entry: os.DirEntry[str], full_path: str) -> bool:
     return is_symlink_or_junction(lp, st=st)
 
 
-def scan(root: str, tree: list | None = None) -> list[dict]:
+def scan(root: str, tree: list | None = None, *, drop_parts: bool = False) -> list[dict]:
     """Файлы для сортировки. В tree (если передан) ложится сам обход: (папка, подпапки, файлы).
 
     В подпапках tree — и те, куда обход не пошёл (ссылки, служебные папки): папка со ссылкой
     внутри не опустеет, и уборка её не удалит — отчёт не должен обещать обратное.
+    Наши временные файлы, брошенные больше суток назад, в tree не попадают: перенос
+    (drop_parts) их убирает, и папку они не держат.
     """
     files: list[dict] = []
+    dropped = 0
     skip = {path_key(os.path.join(root, d)) for d in SKIP_DIRS}
     print(f"\n[1/4] Сканирую {root}...")
     stack = [_strip_long_prefix(root)]
@@ -378,8 +407,14 @@ def scan(root: str, tree: list | None = None) -> list[dict]:
                 continue
             if is_dir:
                 dirs.append(name)
-                if path_key(full) not in skip and not _is_link_or_mount_entry(entry, full):
+                if (path_key(full) not in skip and name.casefold() not in SERVICE_DIRS
+                        and not _is_link_or_mount_entry(entry, full)):
                     sub_dirs.append(full)
+                continue
+            if is_stale_part(entry):
+                if drop_parts:
+                    remove_quiet(full)
+                    dropped += not os.path.lexists(to_long_path(full))
                 continue
             fns.append(name)
             if name.lower().endswith(SKIP_SUFFIXES):
@@ -396,6 +431,8 @@ def scan(root: str, tree: list | None = None) -> list[dict]:
         if sub_dirs:
             stack.extend(reversed(sub_dirs))
     print(f"  Найдено: {len(files)}")
+    if dropped:
+        print(f"  Убрано временных файлов от прерванных скачиваний: {dropped}")
     return files
 
 
@@ -521,7 +558,11 @@ def main():
     print("=" * 60)
 
     with keep_awake():
-        return _run_organize(root, args.action)
+        try:
+            return _run_organize(root, args.action)
+        except BaseException:
+            replay_moves()  # Ctrl+C посреди пачки: куда уехали её файлы, в базу ещё не записано
+            raise
 
 
 _SYNC_DB_SPECS = (
@@ -532,7 +573,7 @@ _SYNC_DB_SPECS = (
 
 def _preload_db_path_index(db_dir: Path | None = None) -> dict[str, dict[str, list[tuple[str, str]]] | None | bool]:
     """Предзагружает path_key(local_path) -> [(key_val, local_path)] из state.db и unlim_state.db."""
-    base = Path(__file__).resolve().parent.parent if db_dir is None else Path(db_dir)
+    base = DB_DIR if db_dir is None else Path(db_dir)
     index: dict[str, dict[str, list[tuple[str, str]]] | None | bool] = {}
     for db_name, table, key_col in _SYNC_DB_SPECS:
         db_path = base / db_name
@@ -578,7 +619,7 @@ def sync_moved_paths_in_dbs(
     """
     if not moved_pairs:
         return (0, True) if return_status else 0
-    base = Path(__file__).resolve().parent.parent if db_dir is None else Path(db_dir)
+    base = DB_DIR if db_dir is None else Path(db_dir)
     moved_map: dict[str, str] | None = None
     total_updated = 0
     ok = True
@@ -694,10 +735,102 @@ def _flush_moved_pairs(
     return updated
 
 
+def _write_moves(moves: list[tuple[str, str, str]], *, append: bool = False, db_dir: Path | None = None) -> None:
+    """Записывает журнал переносов и дожидается, пока он ляжет на диск. Пустой список стирает его.
+
+    Файл переписывается на месте: прежние строки к этому времени уже в базе, а оборванная запись
+    значит, что перенос этой пачки не начинался. Не записался — сортируем без журнала.
+    """
+    path = (DB_DIR if db_dir is None else Path(db_dir)) / MOVES_FILE
+    try:
+        if not moves and not append:
+            path.unlink(missing_ok=True)
+        elif moves:
+            lines = "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in moves)
+            with open(path, "ab" if append else "wb") as f:
+                f.write(lines.encode("utf-8", "surrogatepass"))  # на Linux бывают имена не в UTF-8
+                f.flush()
+                os.fsync(f.fileno())
+    except OSError as e:
+        log.warning("журнал переносов %s: %s", path, e)
+
+
+def _read_moves(db_dir: Path | None = None) -> list[tuple[str, str, str]]:
+    path = (DB_DIR if db_dir is None else Path(db_dir)) / MOVES_FILE
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        log.warning("журнал переносов %s: %s", path, e)
+        return []
+    moves: list[tuple[str, str, str]] = []
+    for line in raw.splitlines():
+        try:
+            src, dst, root = json.loads(line.decode("utf-8", "surrogatepass"))
+        except (ValueError, TypeError):
+            break  # запись оборвалась — эти файлы ещё не переносили
+        moves.append((str(src), str(dst), str(root)))
+    return moves
+
+
+def replay_moves(db_dir: Path | None = None) -> list[tuple[str, str, str]]:
+    """Дописывает в базы переносы сортировки, которую оборвали на середине пачки.
+
+    Файла на старом месте нет, а на новом есть — записывает новое место. Иначе запись в базе верна:
+    файл остался, где был, или его убрал человек. Возвращает переносы, о которых пока не узнать:
+    папка недоступна (диск отключён), они остаются в журнале. Никогда не бросает.
+    """
+    moves = _read_moves(db_dir)
+    if not moves:
+        return []
+    done: list[tuple[str, str]] = []
+    unknown: list[tuple[str, str, str]] = []
+    for src, dst, root in moves:
+        if os.path.lexists(to_long_path(src)):
+            continue
+        if os.path.lexists(to_long_path(dst)):
+            done.append((src, dst))
+        elif not os.path.isdir(to_long_path(root)):
+            unknown.append((src, dst, root))
+    # Сразу после обрыва сортировки база может не открыться долю секунды — пробуем ещё
+    deadline = time.monotonic() + 1.0
+    while True:
+        _n, ok = sync_moved_paths_in_dbs(done, db_dir, return_status=True)
+        if ok:
+            _write_moves(unknown, db_dir=db_dir)
+            return unknown
+        if time.monotonic() > deadline:
+            return moves
+        time.sleep(0.1)
+
+
+def _settle(path: str) -> None:
+    """Сбрасывает на диск перенесённый файл, а с ним и переименования до него: файловая система
+    ведёт их общим журналом. Иначе после отключения света база знала бы новое место, а файл
+    вернулся бы на старое."""
+    try:
+        # Windows сбрасывает только файл, открытый на запись; содержимое не меняется
+        with open(to_long_path(path), "r+b" if IS_WINDOWS else "rb") as f:
+            os.fsync(f.fileno())
+    except OSError as e:
+        log.debug("fsync %s: %s", path, e)
+
+
+def _in_some_db(path: str, db_index: dict | None) -> bool:
+    """Помнит ли файл хоть одна база. Базу, которую не удалось прочитать (False), считаем помнящей."""
+    if db_index is None:
+        return False
+    key = path_key(path)
+    return any(known is False or (known and key in known) for known in db_index.values())
+
+
 def _run_organize(root: str, action: str) -> int:
     t0 = time.time()
+    # Прошлую сортировку могли оборвать на середине пачки — сначала доделываем её записи в базе
+    unknown = replay_moves() if action == "move" else []
     tree: list = []
-    files = scan(root, tree)
+    files = scan(root, tree, drop_parts=action == "move")
     compute_md5_batch(files)
     dups = find_dup_paths(files)
 
@@ -757,50 +890,80 @@ def _run_organize(root: str, action: str) -> int:
     db_index = _preload_db_path_index() if moving and sync_moved_paths_in_dbs is _REAL_SYNC_MOVED_PATHS else None
     moved = 0
     err = 0
-    last = time.time()
+    last = last_flush = time.time()
     uniq_counters: dict[str, int] = {}
-    moved_pairs: list[tuple[str, str]] = []
+    moved_pairs: list[tuple[str, str]] = []  # перенесённое, чьи новые пути ещё не в базе
     db_updated = 0
     aborted_disk = False
-    for src, dst, _is_dup in plan:
-        if path_key(os.path.abspath(src)) == path_key(os.path.abspath(dst)):
-            continue  # Файл уже лежит в нужной папке
-        try:
-            target = unique_path(dst, uniq_counters)
-            if path_key(os.path.abspath(src)) == path_key(os.path.abspath(target)):
-                continue
-            os.makedirs(to_long_path(os.path.dirname(target)), exist_ok=True)
-            shutil.move(to_long_path(src), to_long_path(target))
-            moved_pairs.append((src, target))
-            moved += 1
-        except Exception as e:
-            err += 1
-            if err <= 5:
-                print(_printable(f"  err: {src}: {e}"))
-            if is_local_disk_error(e) and not is_local_file_error(e):
-                print(_printable(f"local_disk | Остановлено: ошибка локального диска ({e})."), flush=True)
-                aborted_disk = True
-                break
-        if time.time() - last > 5:
-            print(f"  progress: {moved}/{len(plan)} (err={err})")
-            # «Остановить» обрывает процесс: новые пути — в базу по ходу, а не только в конце,
-            # иначе проверка скачанного сочтёт перенесённое пропавшим и предложит скачать заново
-            db_updated += _flush_moved_pairs(moved_pairs, db_index)
-            last = time.time()
 
-    db_updated += _flush_moved_pairs(moved_pairs, db_index)
+    def save_paths() -> int:
+        if not moved_pairs:
+            return 0
+        if any(known is not None for known in (db_index or {}).values()):
+            _settle(moved_pairs[-1][1])
+        return _flush_moved_pairs(moved_pairs, db_index)
+
+    todo = [(src, dst) for src, dst, _is_dup in plan if src in moving]
+    for start in range(0, len(todo), MOVE_BATCH):
+        # Имена пачки выбираем заранее: журнал с ними ложится на диск раньше, чем сдвинется первый файл
+        names: set[str] = set()
+        batch: list[tuple[str, str, str]] = []
+        for src, dst in todo[start:start + MOVE_BATCH]:
+            target = unique_path(dst, uniq_counters, names)
+            names.add(path_key(target))
+            batch.append((src, dst, target))
+        known = [(src, target, root) for src, _dst, target in batch if _in_some_db(src, db_index)]
+        # Пути прошлой пачки ещё не в базе (она была занята) — дописываем журнал, а не начинаем заново
+        _write_moves(known if moved_pairs else unknown + known, append=bool(moved_pairs))
+        for src, dst, target in batch:
+            try:
+                if os.path.lexists(to_long_path(target)):  # имя занял кто-то другой, пока дошла очередь
+                    target = unique_path(dst, uniq_counters, names)
+                    names.add(path_key(target))
+                    if _in_some_db(src, db_index):
+                        _write_moves([(src, target, root)], append=True)
+                os.makedirs(to_long_path(os.path.dirname(target)), exist_ok=True)
+                move_file(to_long_path(src), to_long_path(target))
+                moved_pairs.append((src, target))
+                moved += 1
+            except Exception as e:
+                err += 1
+                if err <= 5:
+                    print(_printable(f"  err: {src}: {e}"))
+                # Файл открыт в другой программе (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION) —
+                # остальные переносятся
+                if (is_local_disk_error(e) and not is_local_file_error(e)
+                        and getattr(e, "winerror", None) not in (32, 33)):
+                    print(_printable(f"local_disk | Остановлено: ошибка локального диска ({e})."), flush=True)
+                    aborted_disk = True
+                    break
+            now = time.time()
+            if moved_pairs and now - last_flush > 5.0:
+                db_updated += save_paths()
+                last_flush = now
+            if now - last > 5:
+                print(f"  progress: {moved}/{len(plan)} (err={err})")
+                last = now
+        db_updated += save_paths()
+        if aborted_disk:
+            break
+
+    db_updated += save_paths()  # база была занята, когда пачка закончилась, — ещё одна попытка
+    if not moved_pairs:
+        _write_moves(unknown)
     if db_updated:
         print(f"  Обновлено путей в базе: {db_updated}")
 
     cleaned = 0
     root_k = path_key(root)
     walked = []  # сверху вниз, без ссылок и junction; убираем снизу вверх
-    for raw_dp, dirs, _fns in os.walk(to_long_path(root)):
+    for raw_dp, dirs, _fns in os.walk(_long_root(root)):
         dp = _strip_long_prefix(raw_dp)
         is_root = path_key(dp) == root_k
         dirs[:] = [
             d for d in dirs
-            if not (is_root and _is_skip_dir_name(d)) and not _is_link_or_mount(os.path.join(dp, d))
+            if not (is_root and _is_skip_dir_name(d)) and d.casefold() not in SERVICE_DIRS
+            and not _is_link_or_mount(os.path.join(dp, d))
         ]
         walked.append(dp)
     for dp in reversed(walked):

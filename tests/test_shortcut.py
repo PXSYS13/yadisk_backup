@@ -21,6 +21,8 @@ def test_parse_xdg_desktop_and_exec_quote(tmp_path):
     assert sc._parse_xdg_desktop("XDG_DESKTOP_DIR=${HOME}/Desktop\n", home) == Path(f"{home}/Desktop")
     assert sc._parse_xdg_desktop("# empty\n", home) is None
     assert sc._desktop_exec_quote('/home/user/my "dir"/$1/webui.sh') == '"/home/user/my \\"dir\\"/\\$1/webui.sh"'
+    # Одиночный % в Exec= — начало кода вроде %f: с папкой «100% бэкап» ярлык не запускался
+    assert sc._desktop_exec_quote("/home/user/100% бэкап/webui.sh") == '"/home/user/100%% бэкап/webui.sh"'
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="COM IShellLinkW работает только на Windows")
@@ -124,6 +126,69 @@ def test_macos_and_linux_shortcut_generation(tmp_path, monkeypatch):
     assert lin_file.suffix == ".desktop"
     text_lin = lin_file.read_text(encoding="utf-8")
     assert "[Desktop Entry]" in text_lin and "Terminal=true" in text_lin and "app.svg" in text_lin
+    assert f"\nName={sc.SHORTCUT_TITLE}\n" in text_lin
+    # При ошибке окно терминала ждёт, пока человек её прочитает (webui.sh)
+    assert '/webui.sh" --keep-open\n' in text_lin.replace("\\", "/")
+
+
+def _copy_of_the_program(folder: Path) -> Path:
+    folder.mkdir(parents=True)
+    for name in ("webui.bat", "webui.sh"):
+        (folder / name).write_text("", encoding="utf-8")
+    return folder.resolve()
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_second_copy_gets_its_own_shortcut(tmp_path, monkeypatch, platform):
+    """Два аккаунта — две папки с программой. Ярлык второй копии затирал ярлык первой, и её было не запустить."""
+    if platform == "win32" and not IS_WINDOWS:
+        pytest.skip("COM IShellLinkW работает только на Windows")
+    monkeypatch.setattr(sc, "IS_WINDOWS", platform == "win32")
+    monkeypatch.setattr(sc.sys, "platform", platform)
+    desk = tmp_path / "Desktop"
+    desk.mkdir()
+    mine = _copy_of_the_program(tmp_path / "a" / "yadisk_backup-main")
+    wife = _copy_of_the_program(tmp_path / "b" / "Копия жены")
+
+    first = sc.create_desktop_shortcut(mine, desk)
+    second = sc.create_desktop_shortcut(wife, desk)
+    assert Path(first["path"]).stem == sc.SHORTCUT_TITLE
+    assert Path(second["path"]).stem == f"{sc.SHORTCUT_TITLE} (Копия жены)"
+    assert second["ok"] and not second["updated"] and f"«{sc.SHORTCUT_TITLE} (Копия жены)»" in second["msg"]
+    assert sc.shortcut_folder(Path(first["path"])).resolve() == mine
+    assert sc.shortcut_folder(Path(second["path"])).resolve() == wife
+    # Кнопку нажали ещё раз — каждая копия обновляет свой ярлык, а не плодит новые
+    for folder, res in ((mine, first), (wife, second)):
+        again = sc.create_desktop_shortcut(folder, desk)
+        assert again["path"] == res["path"] and again["updated"]
+    # Третья копия в папке с тем же именем
+    third = sc.create_desktop_shortcut(_copy_of_the_program(tmp_path / "c" / "Копия жены"), desk)
+    assert Path(third["path"]).stem == f"{sc.SHORTCUT_TITLE} (Копия жены 2)"
+    # Первую папку перенесли: её прежний ярлык ведёт в никуда — его и заменяем
+    moved = mine.rename(tmp_path / "moved")
+    res = sc.create_desktop_shortcut(moved, desk)
+    assert res["path"] == first["path"] and sc.shortcut_folder(Path(res["path"])).resolve() == moved.resolve()
+    assert len(list(desk.iterdir())) == 3
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="буквы дисков — только в Windows")
+def test_shortcut_to_an_unplugged_drive_is_kept(tmp_path):
+    """Вторая копия программы — на внешнем диске, он сейчас не подключён: её ярлык ещё понадобится."""
+    letter = next(c for c in "QRSTUVWXYZ" if not Path(f"{c}:/").exists())
+    there = Path(f"{letter}:/backup/webui.bat")
+    lnk = tmp_path / f"{sc.SHORTCUT_TITLE}.lnk"
+    sc.create_windows_lnk(lnk, there, there.parent, "")
+    assert sc.windows_lnk_target(lnk) == there
+    res = sc.create_desktop_shortcut(_copy_of_the_program(tmp_path / "app"), tmp_path)
+    assert Path(res["path"]).stem == f"{sc.SHORTCUT_TITLE} (app)"
+    assert sc.windows_lnk_target(lnk) == there
+
+
+def test_unreadable_shortcut_is_not_a_target(tmp_path):
+    lnk = tmp_path / "x.lnk"
+    lnk.write_bytes(b"not a shortcut")
+    assert sc.windows_lnk_target(lnk) is None
+    assert sc.windows_lnk_target(tmp_path / "missing.lnk") is None
 
 
 def test_shortcut_errors_and_http_route(tmp_path, monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -18,9 +19,15 @@ from uploader.cookies import (
     load_cookies,
     make_session,
 )
-from uploader.engine import LiveProgress, UploadEngine, scan_source_folder
+from uploader.engine import (
+    PROGRAM_FOLDER_NOTE,
+    LiveProgress,
+    UploadEngine,
+    db_error_text,
+    scan_source_folder,
+)
 from uploader.quota_guard import QuotaSnapshot, fetch_quota_snapshot
-from uploader.state import UploadState
+from uploader.state import UploadState, set_aside_damaged_db
 from uploader.utils import (
     EXIT_AUTH,
     EXIT_INTERRUPTED,
@@ -28,6 +35,7 @@ from uploader.utils import (
     CancelledError,
     hhmm,
     human_bytes,
+    is_damaged_db,
     to_long_path,
     validate_source_dir_safe,
 )
@@ -50,7 +58,7 @@ class UploadManager:
     """Потокобезопасный менеджер фоновой операции и сводки для GET /api/status."""
 
     def __init__(self, *, frozen_check: Callable[[], str | None] | None = None) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # add_event зовут и те, кто уже держит замок
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._frozen_check = frozen_check if frozen_check is not None else _default_frozen_check
@@ -145,6 +153,24 @@ class UploadManager:
             self._cookies_error = error
             self._cookies_sig = self._current_cookies_sig() if (info or error) else None
 
+    def _open_queue(self) -> UploadState:
+        """Очередь загрузки. Испорченную (сбой питания, полный диск) откладывает и начинает новую."""
+        try:
+            state = UploadState(paths.DB_FILE)
+            state.check_health()
+            return state
+        except sqlite3.DatabaseError as e:
+            if not is_damaged_db(e):
+                raise
+            log.warning("База очереди загрузки не читается: %s", e)
+        kept = set_aside_damaged_db(paths.DB_FILE)
+        self.add_event(
+            "warn",
+            f"Файл очереди загрузки был повреждён: сохранил его как {kept} и начал новую очередь. "
+            "Уже загруженное повторно не загрузится — программа сверит папку с Безлимитом",
+        )
+        return UploadState(paths.DB_FILE)
+
     def start_scan(self, source_dir: str) -> str:
         clean_dir = validate_source_dir_safe(source_dir)
         if not os.path.isdir(to_long_path(clean_dir)):
@@ -171,7 +197,7 @@ class UploadManager:
 
         def _worker() -> None:
             try:
-                state = UploadState(paths.DB_FILE)
+                state = self._open_queue()
 
                 def _on_prog(n: int) -> None:
                     with prog.lock:
@@ -183,12 +209,15 @@ class UploadManager:
                     stop_event=stop_ev,
                     on_progress=_on_prog,
                 )
-                st = state.stats()
+                st = state.stats(clean_dir)
                 msg = (
                     f"Проверка завершена: найдено {res.photos} фото и {res.videos} видео "
                     f"({human_bytes(st['media_bytes'])}), пропущено неподходящих: {res.unsupported}"
                 )
+                if res.program_folder:
+                    self.add_event("info", PROGRAM_FOLDER_NOTE)
                 if res.unreadable_dirs or res.unreadable_files:
+                    self.add_event("warn", res.unreadable_text())
                     msg += f" (не прочитано папок: {res.unreadable_dirs}, файлов: {res.unreadable_files})"
                     self.add_event("warn", msg)
                 else:
@@ -206,11 +235,12 @@ class UploadManager:
                     self._message = msg
             except Exception as e:  # noqa: BLE001
                 log.exception("Сбой сканирования папки")
-                self.add_event("err", f"Ошибка сканирования: {e}")
+                text = db_error_text(e) if isinstance(e, sqlite3.Error) else str(e)
+                self.add_event("err", f"Ошибка сканирования: {text}")
                 prog.set_phase("error")
                 with self._lock:
                     self._exit_code = 1
-                    self._message = str(e)
+                    self._message = text
             finally:
                 with self._lock:
                     self._running = False
@@ -265,7 +295,7 @@ class UploadManager:
 
         def _worker() -> None:
             try:
-                state = UploadState(paths.DB_FILE)
+                state = self._open_queue()
                 engine = UploadEngine(
                     state,
                     workers=cfg["max_workers"],
@@ -300,11 +330,12 @@ class UploadManager:
                     self._message = summary.message
             except Exception as e:  # noqa: BLE001
                 log.exception("Сбой фоновой загрузки")
-                self.add_event("err", f"Непредвиденная ошибка: {e}")
+                text = db_error_text(e) if isinstance(e, sqlite3.Error) else str(e)
+                self.add_event("err", f"Непредвиденная ошибка: {text}")
                 prog.set_phase("error")
                 with self._lock:
                     self._exit_code = 1
-                    self._message = str(e)
+                    self._message = text
             finally:
                 with self._lock:
                     self._running = False
@@ -344,13 +375,13 @@ class UploadManager:
                 )
 
     def retry_failed(self) -> tuple[bool, int | str]:
-        """Потокобезопасно возвращает failed-файлы в очередь под self._lock."""
+        """Потокобезопасно возвращает failed-файлы выбранной папки в очередь под self._lock."""
         with self._lock:
             if self._running:
                 return False, "Сначала остановите текущую загрузку"
             if paths.DB_FILE.exists():
-                state = UploadState(paths.DB_FILE)
-                count = state.retry_failed()
+                state = self._open_queue()
+                count = state.retry_failed(state.get_meta("source_dir"))
             else:
                 count = 0
             self._events.appendleft(
@@ -368,8 +399,7 @@ class UploadManager:
             if self._running:
                 return False, "Сначала остановите текущую загрузку"
             if paths.DB_FILE.exists():
-                state = UploadState(paths.DB_FILE)
-                state.clear_queue()
+                self._open_queue().clear_queue()
             msg = "Локальная очередь загрузки очищена (оригиналы на диске и облако не затронуты)"
             self._events.appendleft({"at": hhmm(), "kind": "info", "text": msg})
             return True, msg

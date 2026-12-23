@@ -105,11 +105,22 @@
     if (txt) txt.href = `/api/links/files/export?${lfParams({ format: 'txt' })}`;
   }
 
+  // busy, at, stale — опрос не просит список, пока не пришёл прошлый ответ, и не чаще раза в 15 секунд
+  const lfFeed = { busy: 0, at: 0, stale: false };
+
   async function loadLinkFiles() {
     if (!lf.linkId) return;
     const seq = ++lf.seq;
     syncLfExport();
-    const res = await App.api.get(`/api/links/files?${lfParams()}`);
+    lfFeed.busy += 1;
+    lfFeed.stale = false;
+    let res;
+    try {
+      res = await App.api.get(`/api/links/files?${lfParams()}`);
+    } finally {
+      lfFeed.busy -= 1;
+      lfFeed.at = Date.now();
+    }
     if (seq !== lf.seq) return;
     const data = res.ok && res.data ? res.data : null;
     const error = data ? data.error : res.error || 'Не получилось загрузить список';
@@ -300,11 +311,11 @@
         } else {
           const cf = curItem.files || {};
           const snap = `${curItem.state}|${curItem.listed_at || ''}|${cf.done || 0}|${cf.total || 0}|${cf.failed || 0}|${cf.deferred || 0}|${cf.limited || 0}`;
-          if (!lf.snap) lf.snap = snap;
-          else if (snap !== lf.snap) {
-            lf.snap = snap;
-            if (!offline) loadLinkFiles();
-          }
+          if (lf.snap && snap !== lf.snap) lfFeed.stale = true;
+          lf.snap = snap;
+          const old = Date.now() - lfFeed.at > 15000;
+          const again = (lfFeed.stale && (!L.running || old)) || (lf.data && lf.data.error && old);
+          if (again && !offline && !lfFeed.busy) loadLinkFiles();
         }
       }
       App.text(byId('links-folder'), L.folder || '');
@@ -377,6 +388,7 @@
   App.action('links-files-filter', (btn) => {
     lf.status = btn.dataset.status || 'not_downloaded';
     lf.page = 1;
+    if (lf.data) lf.data = null;  // строки прошлого фильтра под новым не показываем
     paintLinkFiles();
     loadLinkFiles();
   });

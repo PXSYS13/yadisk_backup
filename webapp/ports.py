@@ -13,6 +13,7 @@ import logging
 import os
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 from fastapi.responses import JSONResponse
@@ -26,6 +27,9 @@ HOST = "127.0.0.1"
 # Так вторая копия узнаёт первую на занятом порте (/api/hello)
 APP_ID = "yadisk-backup"
 PORT_TRIES = 20
+# Сколько ждать ответа портов дальше первого свободного. Их спрашиваем все сразу: чужие
+# программы, которые молчат, задержат запуск на это время, а не на это время каждая
+HELLO_TIMEOUT_SEC = 2.0
 
 
 def _env_port() -> int | None:
@@ -128,6 +132,9 @@ def bind_port(port: int) -> socket.socket | None:
         if not IS_WINDOWS:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((HOST, port))
+        # Сразу и слушаем: если программу запустили дважды подряд, вторая копия подключится
+        # к ещё не готовой первой, дождётся её ответа и не станет работать рядом с ней
+        sock.listen()
     except OSError:
         sock.close()
         return None
@@ -222,26 +229,52 @@ def neighbour_text(info: dict) -> str:
     return "старая версия программы"
 
 
+def _this_copy_among(ports: list[int]) -> tuple[int, dict] | None:
+    """На каком из занятых портов уже работает программа из этой же папки: (порт, /api/hello) или None."""
+    if not ports:
+        return None
+    with ThreadPoolExecutor(max_workers=len(ports)) as pool:
+        answers = list(pool.map(lambda port: _ask_port(port, "/api/hello", HELLO_TIMEOUT_SEC), ports))
+    for port, hello in zip(ports, answers, strict=True):
+        if hello is not None and hello.get("app") == APP_ID and same_folder(hello):
+            return port, hello
+    return None
+
+
 def choose_port(first: int, tries: int) -> tuple[socket.socket | None, int, dict | None]:
     """Где запускаться.
 
     (сокет, порт, None) — порт свободен и уже занят нами; (None, порт, сведения) — там
     работает эта программа из этой же папки; (None, first, None) — все порты заняты.
-    Вторую копию над теми же базами не запускаем: две копии мешали бы друг другу. Копия
+    Вторую копию над теми же базами не запускаем: их воркеры писали бы в одни и те же
+    временные файлы, и фотографии портились бы. Поэтому смотрим и порты после первого
+    свободного: копия могла занять соседний, пока этот держала другая программа. Копия
     из другой папки — это другой аккаунт со своими ключом, базами и папкой для файлов:
     рядом с ней можно работать, поэтому просто берём следующий порт.
     """
+    free: tuple[socket.socket, int] | None = None
+    later: list[int] = []
     for port in range(first, min(first + tries, 65536)):
         sock = bind_port(port)
         if sock is not None:
-            if not _ipv6_port_taken(port):
-                return sock, port, None
-            sock.close()
+            if free is None and not _ipv6_port_taken(port):
+                free = sock, port  # держим, пока не убедимся, что эта копия ещё не запущена
+            else:
+                sock.close()
+            continue
+        if free is not None:
+            later.append(port)
             continue
         ours = _our_copy_on(port)
         if ours is not None and same_folder(ours):
             return None, port, ours
-    return None, first, None
+    if free is None:
+        return None, first, None
+    running = _this_copy_among(later)
+    if running is not None:
+        free[0].close()
+        return None, *running
+    return *free, None
 
 
 def show_running_copy(port: int, info: dict) -> None:

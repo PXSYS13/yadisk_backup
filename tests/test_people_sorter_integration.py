@@ -5,6 +5,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
+
+pytest.importorskip("sorter.webapp.manager")  # нужны библиотеки распознавания лиц (extra people)
+
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -303,8 +307,6 @@ def test_sorter_manager_frozen_config_order_cancelled_rollback_and_single_model_
     """M12 & координация: frozen_check под _lock, порядок save_config, частичный % отката, без двойной SHA-256."""
     import threading
 
-    import pytest
-
     from sorter.organizer import SortOptions, build_sort_plan, execute_sort_plan
     from sorter.vision.models import ModelPackPaths
     from sorter.webapp import config as sorter_cfg, manager as sorter_mgr
@@ -382,14 +384,14 @@ def test_sorter_manager_frozen_config_order_cancelled_rollback_and_single_model_
     rb_mgr = sorter_mgr.TaskManager()
     real_rb = sorter_mgr.rollback_sort_run
 
-    def _cancel_after_first(state, run_id, *, stop_event=None, progress_cb=None):
+    def _cancel_after_first(state, run_id, *, stop_event=None, progress_cb=None, **kwargs):
         def _wrapped_cb(ev):
             if progress_cb is not None:
                 progress_cb(ev)
             if int(ev.get("processed", 0)) >= 1 and stop_event is not None:
                 stop_event.set()
 
-        return real_rb(state, run_id, stop_event=stop_event, progress_cb=_wrapped_cb)
+        return real_rb(state, run_id, stop_event=stop_event, progress_cb=_wrapped_cb, **kwargs)
 
     monkeypatch.setattr(sorter_mgr, "rollback_sort_run", _cancel_after_first)
     rb_mgr.start_rollback(exec_res.run_id)

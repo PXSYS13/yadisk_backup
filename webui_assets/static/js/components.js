@@ -95,7 +95,7 @@
   // ── Спокойная плашка: ничего делать не нужно ──
   App.noticeBanner = (notice) => notice
     ? `<div class="banner notice"><span class="b-icon">${icon(notice.kind === 'storage_down' ? 'server' : 'info')}</span>
-        <div><h3>${esc(notice.title)}</h3><p>${esc(notice.text)}</p></div></div>`
+        <div><h3>${esc(notice.title)}</h3><p>${esc(fmt.nb(notice.text))}</p></div></div>`
     : '';
 
   // ── Тихая строка под главной карточкой: пока не всё скачано, ничего не удалять ──
@@ -213,8 +213,8 @@
   }
   function listedLine(name, src) {
     if (!src.listed_at || src.state === 'listing') return '';
-    const hint = 'Программа сама собирает список заново раз в 6 часов. Нажмите, если ' +
-      (name === 'unlim' ? 'с телефона только что загрузились новые фото' : 'только что добавили файлы на Диск');
+    const hint = `Программа сразу запросит у Яндекса свежий список. Нажмите, если ${
+      name === 'unlim' ? 'с телефона только что загрузились новые фото' : 'только что добавили файлы на Диск'}`;
     const btn = RELIST_STATES.has(src.state)
       ? `<span aria-hidden="true">·</span><button type="button" class="link" data-action="relist" data-source="${name}" title="${esc(hint)}">Обновить список</button>` : '';
     return `<div class="listed"><span>Список собран ${whenText(src.listed_at)}</span>${btn}</div>`;
@@ -511,7 +511,7 @@
     ? Number(amount).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
     : fmt.num(amount)} ${CURRENCY[currency] || currency || '₽'}`);
   App.initials = (name) => String(name || '?').replace(/\./g, '').split(/\s+/).filter(Boolean).slice(0, 2)
-    .map((p) => p.charAt(0).toUpperCase()).join('') || '?';
+    .map((p) => [...p][0].toUpperCase()).join('') || '?';
   App.avatar = (name, i, small = false) =>
     `<span class="avatar t${i % 5}${small ? ' sm' : ''}" aria-hidden="true">${esc(App.initials(name))}</span>`;
   // «сегодня», «вчера», «3 дня назад», «2 недели назад», иначе «12 сентября»
@@ -697,6 +697,9 @@
     },
   };
 
+  // Скачано всё, что есть у человека: и очередь пуста, и Безлимит с фото не остался неподключённым
+  App.allSaved = (sm) => !!(sm && sm.complete && !sm.unlim_left_bytes);
+
   // О чём стоит сообщить в этом состоянии. «Нужно действие» — каждый раз, когда программа снова
   // ждёт человека; «Готово» и «Всё доступное скачано» — один раз за запуск (started_at):
   // отложенные файлы повторяются каждые 30 минут, и сообщение приходило бы всю ночь
@@ -709,8 +712,13 @@
       return { key: 'action', kind: 'action', sticky: true, title: (a && a.title) || 'Нужно ваше действие',
         body: (a && a.text) || 'Откройте программу: на Главной написано, что сделать.' };
     }
+    if (r.auto && (r.state === 'done' || r.state === 'waiting')) {
+      // Автоматическая проверка идёт несколько раз в день: сообщаем, только если скачалось новое
+      return r.state === 'done' && r.auto_new ? { key: `done:${run}`, kind: 'done', once: true, sticky: false,
+        title: `Новые файлы сохранены: ${fmt.num(r.auto_new)}`, body: r.subline || '' } : null;
+    }
     if (r.state === 'done') {
-      const complete = !!(r.summary || {}).complete;
+      const complete = App.allSaved(r.summary);
       return { key: `done:${run}`, kind: 'done', once: true, sticky: true,
         title: complete ? 'Готово: все файлы сохранены' : r.headline || 'Скачано почти всё', body: r.subline || '' };
     }
@@ -827,11 +835,13 @@
         <div class="row"><button type="button" class="primary" data-action="token-save">${icon('check')}Проверить и сохранить</button>
           <span class="small muted" data-field="token-result"></span></div></div>`,
     folder: `<div class="access-form" data-form="folder">
-        <label class="field"><span>Куда сохранять файлы — полный путь к папке</span>
-          <input type="text" data-field="folder-input" spellcheck="false" placeholder="D:\\YandexBackup"></label>
+        <div class="field"><span>Куда сохранять файлы</span>
+          <div class="path-row">
+            <input type="text" data-field="folder-input" aria-label="Куда сохранять файлы" spellcheck="false" placeholder="D:\\YandexBackup">
+            <button type="button" data-action="folder-pick">${icon('folder')}Выбрать папку</button></div></div>
         <p class="tiny">Лучше отдельная папка на диске, где хватит места, — подойдёт и внешний диск, например
-          E:\\Яндекс Диск. Корень диска (C:\\ или E:\\) выбрать нельзя. Если сменить папку посреди скачивания,
-          скачанное останется в старой папке, а остальное докачается в новую — второй раз ничего не качается.</p>
+          E:\\Яндекс Диск. Если сменить папку посреди скачивания, скачанное останется в старой папке,
+          а остальное докачается в новую — второй раз ничего не качается.</p>
         <div class="row" style="margin-top:10px"><button type="button" class="primary" data-action="folder-save">${icon('check')}Сохранить папку</button>
           <span class="small muted" data-field="folder-result"></span></div></div>`,
     cookies: `<div class="access-form" data-form="cookies">
@@ -850,6 +860,7 @@
           <button type="button" class="small" data-action="cookies-pick-file">${icon('upload')}Загрузить из файла</button>
           <span class="small muted" data-field="cookies-result"></span></div></div>`,
   };
+  let picking = false;  // открыто системное окно «Выбрать папку»
   const ROW_TITLES = { token: 'Ключ доступа к Диску', folder: 'Папка для файлов', cookies: 'Доступ к Безлимиту' };
   const ROW_ICON = { token: 'key', folder: 'folder', cookies: 'image' };
 
@@ -928,11 +939,12 @@
         const linksRunning = !!(s.links && s.links.running);
         const dirLocked = running || linksRunning;
         const fWrap = q('[data-wrap="folder"]');
-        if (dirLocked && fWrap && fWrap.classList) fWrap.classList.add('hidden');
+        // В мастере настройки кнопок рядом нет: спрятанную форму было бы нечем открыть снова
+        if (dirLocked && withButtons && fWrap && fWrap.classList) fWrap.classList.add('hidden');
         const fOpen = !!(fWrap && fWrap.classList && !fWrap.classList.contains('hidden'));
-        App.html(q('[data-field="folder-buttons"]'), !withButtons ? '' : dirLocked
+        App.html(q('[data-field="folder-buttons"]'), dirLocked
           ? `<span class="tiny">Сменить папку можно после остановки скачивания${running ? '' : ' по ссылкам'}</span>`
-          : `<button type="button" class="small" data-action="toggle-form" data-form-kind="folder" aria-expanded="${fOpen}">Сменить папку</button>`);
+          : !withButtons ? '' : `<button type="button" class="small" data-action="toggle-form" data-form-kind="folder" aria-expanded="${fOpen}">Сменить папку</button>`);
         const input = q('[data-field="folder-input"]');
         const fSave = q('[data-action="folder-save"]');
         if (input) {
@@ -940,6 +952,8 @@
           if (( !fOpen || !input.value ) && document.activeElement !== input) input.value = cfg.download_dir || '';
         }
         if (fSave) fSave.disabled = dirLocked;
+        const fPick = q('[data-action="folder-pick"]');
+        if (fPick) fPick.disabled = dirLocked || picking;
       }
       if (q('[data-row="cookies"]')) {
         const coo = s.cookies || {};
@@ -990,6 +1004,7 @@
     App.text(out, 'Проверяю…');
     const check = await App.api.post('/api/config/token/check', { token });
     const c = check.data || {};
+    if (!check.ok && c.ok !== false) { App.text(out, ''); return check; }  // сбой самой программы: ключ ни при чём
     if (!c.ok && !c.unreachable && !c.overdraft) {
       App.text(out, '');
       return { ok: false, error: `Ключ не подошёл: ${c.msg || check.error || 'Яндекс его не принял'}. Скопируйте его заново целиком.` };
@@ -1013,8 +1028,7 @@
     }
   });
 
-  App.action('folder-save', (btn) => App.run(btn, async () => {
-    const root = accessRoot(btn);
+  async function saveFolder(root) {
     const dir = field(root, 'folder-input').value.trim();
     if (!dir) return { ok: false, error: 'Укажите папку — например D:\\YandexBackup' };
     const res = await App.api.post('/api/config/download_dir', { download_dir: dir });
@@ -1026,6 +1040,20 @@
       return { ok: true, data: { msg: `Папка сохранена.${fat}` } };
     }
     return res;
+  }
+  App.action('folder-save', (btn) => App.run(btn, () => saveFolder(accessRoot(btn))));
+  // Системное окно выбора открывает сама программа: браузер не сообщает странице полный путь к папке
+  App.action('folder-pick', (btn) => App.run(btn, async () => {
+    const root = accessRoot(btn);
+    const out = field(root, 'folder-result');
+    App.text(out, 'Выберите папку в открывшемся окне…');
+    picking = true;
+    const res = await App.api.post('/api/config/pick_dir').finally(() => { picking = false; });
+    App.text(out, '');
+    if (!res.ok) return res;
+    if (!res.data.picked) return { ok: true, data: {} };
+    field(root, 'folder-input').value = res.data.path;
+    return saveFolder(root);
   }));
 
   App.action('cookies-pick-file', (btn) => {
@@ -1072,6 +1100,11 @@
   };
   App.action('go-access', (btn) => {
     App.pendingAccessFocus = btn.dataset.field;
+    toSettings();
+  });
+  // К отдельной настройке: data-target — id её строки
+  App.action('go-setting', (btn) => {
+    App.pendingSetting = btn.dataset.target;
     toSettings();
   });
   App.action('go-folders', () => {

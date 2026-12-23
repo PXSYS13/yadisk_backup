@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from organize import replay_moves
 from utils import is_safe_dir
 from webapp import paths, rescue as rescue_mod
 from webapp.tasks import SLOT_DISK, SLOT_LINKS, SLOT_ORGANIZE, UNLIM_SLOT_PREFIX, tm
@@ -86,4 +87,7 @@ def organize(payload: OrganizePayload):
 
 @router.post("/api/organize/stop")
 def organize_stop():
-    return _resp(tm.stop(SLOT_ORGANIZE))
+    ok, msg = tm.stop(SLOT_ORGANIZE)
+    if ok:
+        replay_moves(paths.DB_FILE.parent)  # процесс оборван посреди пачки: её новые пути — в базу
+    return _resp((ok, msg))

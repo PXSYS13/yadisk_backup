@@ -6,12 +6,33 @@
 
   let source = 'disk';
   let problems = null;
-  let problemsAt = 0;
   let problemsSeq = 0;
   let lastDetSnap = null;
 
-  async function loadProblems() {
-    problemsAt = Date.now();
+  // Списки этого экрана тяжёлые (на 250 000 файлов — до полусекунды каждый): опрос не просит список, пока
+  // не пришёл прошлый ответ, и во время скачивания — не чаще раза в every мс. После ошибки спрашивает снова
+  const feeds = {};
+  const feedOf = (name) => (feeds[name] = feeds[name] || { at: 0, busy: 0, failed: false, stale: false });
+  const feed = (name, load) => async (...args) => {
+    const f = feedOf(name);
+    f.busy += 1;
+    f.stale = false;
+    try {
+      f.failed = (await load(...args)) === false;
+    } finally {
+      f.busy -= 1;
+      f.at = Date.now();
+    }
+  };
+  function pollFeed(name, load, every, changed, active) {
+    const f = feedOf(name);
+    if (changed) f.stale = true;
+    if (f.busy) return;
+    const old = Date.now() - f.at > every;
+    if ((f.stale && (!active || old)) || ((active || f.failed) && old)) load();
+  }
+
+  const loadProblems = feed('problems', async () => {
     const want = source;
     const seq = ++problemsSeq;
     const res = await App.api.get(`/api/${want}/failed?limit=300${App.demo ? `&demo=${encodeURIComponent(App.demo)}` : ''}`);
@@ -20,7 +41,8 @@
     const error = data ? data.error : res.error || 'Не получилось';
     problems = error ? { items: [], reasons: {}, total: 0, failed: 0, error } : data;
     paintProblems();
-  }
+    return !error;
+  });
 
   function paintProblems() {
     const box = byId('det-problems');
@@ -61,7 +83,7 @@
     App.html(box, `<ul class="reasons">${reasons}</ul>
       ${failed ? `<div class="row" style="margin-bottom:14px"><button type="button" class="primary" data-action="retry-failed" data-source="${source}">${App.icon('refresh')}Повторить не скачавшиеся</button>
         ${bulkIgnore}
-        <span class="tiny">Файлы, которые ждут Яндекса, программа повторяет сама.</span></div>` : ''}
+        <span class="tiny">Файлы, которые ждут Яндекса, программа повторяет сама, пока идёт скачивание.</span></div>` : ''}
       <div class="scroll"><table class="list"><thead><tr><th>Файл</th><th>Размер</th><th>Состояние</th><th>Почему</th><th class="row-act" aria-label="Действие"></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
       ${problems.total > problems.items.length ? `<p class="tiny" style="margin-top:8px">Показаны первые ${problems.items.length} из ${fmt.num(problems.total)}.</p>` : ''}`);
@@ -70,19 +92,18 @@
   // ── «Папки»: какие папки Диска уже скачаны целиком — их можно переносить на другой диск ──
   let fpPath = 'disk:/';
   let folders = null;
-  let foldersAt = 0;
   let foldersSeq = 0;
 
-  async function loadFolders(path) {
+  const loadFolders = feed('folders', async (path) => {
     if (path !== undefined) fpPath = path;
-    foldersAt = Date.now();
     const want = fpPath;
     const seq = ++foldersSeq;
     const res = await App.api.get(`/api/disk/folder_progress?path=${encodeURIComponent(want)}${App.demo ? '&demo=1' : ''}`);
     if (want !== fpPath || seq !== foldersSeq) return; // пока ждали ответа, открыли другую папку
     folders = res.ok ? res.data : { error: res.error || 'Не получилось загрузить папки' };
     paintFolders();
-  }
+    return res.ok;
+  });
 
   function crumbs(path) {
     const parts = path.replace(/^disk:\/*/, '').split('/').filter(Boolean);
@@ -137,7 +158,7 @@
     const box = byId('det-folders');
     if (!box) return;
     if (!folders) { App.html(box, '<p class="muted">Загружаю…</p>'); return; }
-    if (folders.error) { App.html(box, `<p class="muted">${esc(folders.error)}</p>`); return; }
+    if (folders.error) { App.html(box, `${crumbs(fpPath)}<p class="muted">${esc(folders.error)}</p>`); return; }
     const root = (folders.path || fpPath) === 'disk:/';
     const head = crumbs(folders.path || fpPath);
     if (folders.empty) {
@@ -200,7 +221,7 @@
       <p class="tiny">На большой папке это долго: программа читает каждый файл целиком. Скачивание в это время не идёт.</p>`;
   }
 
-  function verifyResult(sum, task) {
+  function verifyResult(sum, task, f = {}) {
     const when = task.finished_at ? `Проверка закончилась в ${fmt.hhmm(task.finished_at)}, заняла ${fmt.duration(sum.seconds)}.` : '';
     // Старые версии в режиме ZIP не записывали, куда сохранили файл, — такие проверить нечем
     const unchecked = sum.unchecked ? ` У ${filesGen(sum.unchecked)} программа старой версии не записала, куда их сохранила, — их проверить нельзя.` : '';
@@ -210,11 +231,16 @@
     const bad = (sum.size || 0) + (sum.md5 || 0);
     const noMd5 = sum.no_md5 ? ` У ${filesGen(sum.no_md5)} Яндекс не сообщил контрольную сумму — у них проверены только наличие и размер.` : '';
     if (!sum.missing && !bad && !sum.unreadable) {
-      const whisper = App.quietWhisper
+      // Проверка смотрит только на скачанное, а человек решает по ней, можно ли чистить Корзину Яндекса
+      const rest = (f.pending || 0) + (f.in_progress || 0) + (f.deferred || 0) + (f.failed || 0) + (f.excluded || 0);
+      const left = rest ? `<p class="safety-note">${App.icon('alert')}<span>Проверено только скачанное. Ещё не скачано: ` +
+        `${esc(fmt.files(rest))} — не удаляйте их с Яндекса и не очищайте Корзину.</span></p>` : '';
+      const whisper = App.quietWhisper && !rest
         ? App.quietWhisper('Все файлы проверены и совпадают с Яндексом.')
         : '';
-      return `<p class="verify-head ok">${App.icon('check')}<span>Проверено ${fmt.files(sum.checked)} — всё в порядке</span></p>
-        <p class="small muted">Все файлы на месте, размер и содержимое совпадают с Яндексом.${esc(noMd5 + unchecked)}</p>
+      return `<p class="verify-head ok">${App.icon('check')}<span>Проверено ${fmt.files(sum.checked)} — ${
+        rest ? 'скачанное в порядке' : 'всё в порядке'}</span></p>${left}
+        <p class="small muted">${rest ? 'Скачанные файлы' : 'Все файлы'} на месте, размер и содержимое совпадают с Яндексом.${esc(noMd5 + unchecked)}</p>
         ${when ? `<p class="tiny verify-when">${esc(when)}</p>` : ''}${whisper}`;
     }
     const parts = [sum.missing ? `не хватает ${filesGen(sum.missing)}` : '', bad ? `повреждено ${fmt.num(bad)}` : '',
@@ -265,7 +291,8 @@
     const off = why ? ' disabled' : '';
     const button = (action, cls, icon, label, extra = '') =>
       `<button type="button"${cls ? ` class="${cls}"` : ''} data-action="${action}" data-source="${name}"${extra}${off}>${App.icon(icon)}${label}</button>`;
-    const done = (((((s.rescue || {}).sources || {})[name] || {}).files) || {}).done || 0;
+    const srcFiles = ((((s.rescue || {}).sources || {})[name] || {}).files) || {};
+    const done = srcFiles.done || 0;
     const sum = task && !task.running ? lastJson(lines, 'verify_summary | ') : null;
     let main;
     let actions = '';
@@ -274,7 +301,7 @@
       main = verifyRunning(lastJson(lines, 'verify_progress | '));
       actions = `<button type="button" data-action="verify-stop" data-source="${name}">${App.icon('stop')}Остановить проверку</button>`;
     } else if (sum) {
-      main = verifyResult(sum, task);
+      main = verifyResult(sum, task, srcFiles);
       list = verifyList(sum);
       const at = String(task.finished_at);
       const back = requeued[name] && requeued[name].at === at ? requeued[name] : null;
@@ -325,11 +352,11 @@
 
   // ── «Список файлов»: скачанные и нескачанные, поиск, пагинация, выгрузка CSV/TXT ──
   const NOT_DONE_SUBS = ['not_downloaded', 'queued', 'deferred', 'failed'];
-  const files = { status: 'not_downloaded', q: '', folder: '', sort: 'default', page: 1, limit: 100, data: null, at: 0, seq: 0 };
+  const files = { status: 'not_downloaded', q: '', folder: '', sort: 'default', page: 1, limit: 100, data: null, shown: '', seq: 0 };
   // Чистка Безлимита: отмеченные файлы (path из списка) живут, пока открыт этот экран, и не
   // сбрасываются при листании; clean — счётчики /api/unlim/clean и почему кнопки сейчас выключены
   const picked = new Set();
-  const clean = { data: null, at: 0, why: '', seen: null, seq: 0 };
+  const clean = { data: null, why: '', seen: null, seq: 0 };
   const canPick = () => source === 'unlim' && files.status === 'downloaded';
   // Скачанное Безлимита по умолчанию плитками: человек смотрит фото, прежде чем убрать их в Корзину
   const VIEW_KEY = 'yadisk-clean-view';
@@ -375,8 +402,7 @@
     if (txt) txt.href = `/api/${source}/files/export?${filesParams({ format: 'txt' })}`;
   }
 
-  async function loadFiles() {
-    files.at = Date.now();
+  const loadFiles = feed('files', async () => {
     const want = source;
     const seq = ++files.seq;
     syncExportLinks();
@@ -386,8 +412,10 @@
     const error = data ? data.error : res.error || 'Не получилось загрузить список';
     if (!error && data && data.page) files.page = data.page;
     files.data = error ? { error, items: [], counts: {}, total: 0, page: 1, pages: 1 } : data;
+    files.shown = files.status;
     paintFiles();
-  }
+    return !error;
+  });
 
   function paintFiles() {
     const d = files.data;
@@ -433,7 +461,13 @@
       if (foldBox && foldBox.classList) foldBox.classList.add('hidden');
     }
 
-    if (!d) { App.html(bodyBox, '<p class="muted">Загружаю…</p>'); App.html(pagerBox, ''); return; }
+    // Ответ на новый фильтр ещё в пути: под «Скачанные» не должны стоять нескачанные файлы с галочками для Корзины
+    if (!d || (!d.error && files.shown !== files.status)) {
+      App.html(bodyBox, '<p class="muted">Загружаю…</p>');
+      App.html(pagerBox, '');
+      paintCleanBar();
+      return;
+    }
     if (d.error) { App.html(bodyBox, `<p class="muted">Не получилось загрузить список: ${esc(d.error)}</p>`); App.html(pagerBox, ''); return; }
     const items = d.items || [];
     if (!items.length) {
@@ -506,6 +540,10 @@
   const CLEAN_SKIPPED = [
     ['missing', 'нет на компьютере'],
     ['size', 'на компьютере другой размер, чем у Яндекса'],
+    ['md5', 'копия на компьютере не совпала с оригиналом'],
+    ['unreadable', 'копию не удалось прочитать: она открыта в другой программе'],
+    ['changed', 'на Яндексе уже другая версия, она скачается заново'],
+    ['not_listed', 'их нет в списке Безлимита этого аккаунта'],
     ['problem', 'проверка нашла проблему, или на их месте лежит другой файл'],
     ['not_downloaded', 'ещё не скачаны'],
     ['trashed', 'уже в Корзине'],
@@ -513,16 +551,16 @@
     ['gone', 'их уже не было на Безлимите — отмечены как убранные'],
   ];
 
-  async function loadClean() {
-    if (source !== 'unlim') return;
-    clean.at = Date.now();
+  const loadClean = feed('clean', async () => {
+    if (source !== 'unlim') return true;
     const want = source;
     const seq = ++clean.seq;
     const res = await App.api.get(`/api/unlim/clean${App.demo ? `?demo=${encodeURIComponent(App.demo)}` : ''}`);
-    if (App.state.route !== 'details' || want !== source || seq !== clean.seq) return;
+    if (App.state.route !== 'details' || want !== source || seq !== clean.seq) return true;
     clean.data = res && res.ok && res.data && res.data.ok !== false ? res.data : null;
     if (App.state.status) paintClean(App.state.status);
-  }
+    return !!clean.data;
+  });
 
   function paintCleanBar() {
     const box = byId('det-clean-bar');
@@ -530,7 +568,7 @@
     box.classList.toggle('hidden', !canPick());
     if (!canPick()) return;
     const off = clean.why ? ' disabled' : '';
-    const free = ((files.data || {}).items || []).filter((x) => !x.trashed);
+    const free = files.shown !== files.status ? [] : ((files.data || {}).items || []).filter((x) => !x.trashed);
     const allHere = free.length && free.every((x) => picked.has(x.path));
     const views = `<span class="seg-tabs view-switch">` +
       `<button type="button" class="seg-tab${view === 'grid' ? ' active' : ''}" aria-pressed="${view === 'grid' ? 'true' : 'false'}" data-action="files-view" data-view="grid">${App.icon('grid')}Плитки</button>` +
@@ -549,6 +587,16 @@
     const skipped = CLEAN_SKIPPED.filter(([k]) => (sum.skipped || {})[k])
       .map(([k, why]) => `<li>${esc(fmt.files(sum.skipped[k]))} — ${esc(why)}</li>`).join('');
     if (skipped) parts.push(`<p class="small muted">Не тронуты, потому что:</p><ul class="reasons">${skipped}</ul>`);
+    // Копии, не совпавшие с оригиналом: чистка их не тронула, а здесь их можно скачать заново
+    const at = `clean-${task.finished_at}`;
+    const back = requeued.unlim && requeued.unlim.at === at ? requeued.unlim : null;
+    const bad = back ? back.left.damaged || 0 : (sum.skipped || {}).md5 || 0;
+    if (back) parts.push(`<p class="small">${esc(fmt.files(back.count))} снова в очереди. Нажмите «Скачать сейчас», и программа скачает их заново.</p>`);
+    if (back || bad) {
+      parts.push('<div class="row">' + (back ? `<button type="button" class="primary" data-action="rescue-start">${App.icon('download')}Скачать сейчас</button>` : '') +
+        (bad ? `<button type="button" data-action="verify-requeue" data-source="unlim" data-what="damaged" data-count="${esc(bad)}" data-at="${esc(at)}"` +
+          `${clean.why ? ' disabled' : ''}>${App.icon('refresh')}Заменить повреждённые (${fmt.num(bad)})</button>` : '') + '</div>');
+    }
     if (sum.failed) {
       const ex = (sum.failed_examples || []).map((x) => `<tr><td class="name">${esc(x.name)}</td><td class="small muted">${esc(x.error)}</td></tr>`).join('');
       parts.push(`<p class="safety-note">${App.icon('alert')}<span>Яндекс не убрал ${esc(fmt.files(sum.failed))} — они остались на Безлимите. Попробуйте ещё раз позже.</span></p>` +
@@ -588,7 +636,9 @@
     let actions = '';
     if (task && task.running) {
       const p = lastJson(lines, 'clean_progress | ');
-      const text = p ? `Убираю в Корзину: ${fmt.num(p.done)} из ${fmt.filesOf(p.total)}` : 'Проверяю, что файлы лежат на компьютере…';
+      const text = !p ? 'Проверяю, что файлы лежат на компьютере…'
+        : p.stage === 'list' ? `Сначала читаю свежий список Безлимита: ${fmt.files(p.found || 0)}`
+          : `Убираю в Корзину: ${fmt.num(p.done)} из ${fmt.filesOf(p.total)}`;
       const pct = p ? fmt.pct(p.done, p.total) : 0;
       main = `<div class="activity live">${App.icon('activity')}<span>${esc(text)}</span></div>
         <div class="bar verify-bar" role="img" aria-label="${esc(text)}"><span class="done" style="width:${pct.toFixed(2)}%"></span></div>`;
@@ -605,7 +655,8 @@
       if (sum && (!warn || sum.trashed || sum.failed)) main += cleanResult(sum, task);
       main += `<p class="small muted">Программа уберёт в Корзину Яндекса оригиналы файлов, которые уже скачаны на компьютер, и
         освободит место на Безлимите. Копии на компьютере останутся. Нескачанные файлы программа не трогает. Перед этим она
-        ещё раз проверит, что каждый файл лежит в папке и совпадает по размеру с Яндексом. Из Корзины файлы можно вернуть
+        заново прочитает список Безлимита и сверит каждую копию с оригиналом, поэтому чистка сотен гигабайт
+        идёт час и больше. Из Корзины файлы можно вернуть
         в веб-версии Диска, пока Корзина не очищена.</p>`;
       if (d.trashed) {
         main += `<p class="tiny">Уже в Корзине: ${esc(fmt.files(d.trashed))} (${fmt.bytes(d.trashed_bytes)}). Вернуть их можно
@@ -679,7 +730,7 @@
           <div class="card hidden" id="det-clean-card">${head('trash', 'err', 'Чистка Безлимита',
             'Скачанные файлы — в Корзину Яндекса: выбранные или все сразу')}
             <div id="det-clean"></div><div class="row verify-actions" id="det-clean-actions"></div></div>
-          <div class="card">${head('alert', 'wait', 'Что не скачалось и почему', 'Файлы, которые ждут Яндекса, программа повторяет сама')}<div id="det-problems"></div></div>
+          <div class="card">${head('alert', 'wait', 'Что не скачалось и почему', 'Файлы, которые ждут Яндекса, программа повторяет сама, пока идёт скачивание')}<div id="det-problems"></div></div>
           <div class="card">${head('check', 'ok', 'Последние скачанные', 'Эти файлы уже лежат в вашей папке')}<div id="det-recent"></div></div>
           <div class="card" id="det-verify-card">${head('shield-check', 'info', 'Проверка скачанных файлов',
             'Все ли файлы на месте и совпадают ли они с теми, что на Яндексе')}
@@ -781,14 +832,15 @@
       const c = (cls, v, l, st) => (st
         ? `<button type="button" class="counter clickable ${cls}" data-action="files-filter" data-status="${st}" data-scroll="1"><div class="v">${fmt.num(v)}</div><div class="l">${l}</div></button>`
         : `<div class="counter ${cls}"><div class="v">${fmt.num(v)}</div><div class="l">${l}</div></div>`);
-      App.html(byId('det-counters'), c('', f.selected, 'выбрано', 'all') + c('ok', f.done, 'скачано', 'downloaded') +
+      // «Выбрано» открывает «Все», только когда это одно и то же: отдельного списка выбранных нет
+      App.html(byId('det-counters'), c('', f.selected, 'выбрано', f.excluded ? '' : 'all') + c('ok', f.done, 'скачано', 'downloaded') +
         c('', (f.pending || 0) + (f.in_progress || 0), 'в очереди', 'queued') + c(f.deferred ? 'wait' : '', f.deferred, 'ждут Яндекса', 'deferred') +
         c(f.failed ? 'err' : '', f.failed, 'не скачались', 'failed') + c('', f.excluded, 'не выбраны', 'excluded') + c('', f.preview_only, 'есть превью'));
       const hosts = src.storage_hosts_down || 0;
       App.text(byId('det-hosts'), hosts
         ? `Файлы, которые ждут Яндекса, лежат на ${fmt.num(hosts)} ${fmt.plural(hosts, 'сервере', 'серверах', 'серверах')} ` +
           `хранения, ${fmt.plural(hosts, 'который сейчас не отвечает', 'которые сейчас не отвечают', 'которые сейчас не отвечают')}. ` +
-          'Программа повторяет их сама.'
+          (r.running ? 'Программа повторяет их сама.' : 'Программа повторит их, когда вы продолжите скачивание.')
         : '');
       const db = (s[source] || {}).db || {};
       const recent = (db.recent || []).filter((x) => x.status === 'downloaded');
@@ -815,7 +867,10 @@
       paintVerify(s);
       paintClean(s);
       const logBox = byId('det-log-box');
-      if (!logBox || logBox.open) App.text(byId('det-log'), taskLog(s));
+      // Журнал выделяют, чтобы скопировать: новая строка сбрасывала бы выделение
+      const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+      const copying = !!(sel && !sel.isCollapsed && byId('det-log').contains && byId('det-log').contains(sel.anchorNode));
+      if ((!logBox || logBox.open) && !copying) App.text(byId('det-log'), taskLog(s));
       if (offline && root && typeof root.querySelectorAll === 'function') {
         for (const b of root.querySelectorAll(mutSel)) {
           if (!b.disabled) {
@@ -839,10 +894,11 @@
       const changed = lastDetSnap !== null && detSnap !== lastDetSnap;
       lastDetSnap = detSnap;
       const active = src.state === 'downloading' || src.state === 'listing' || src.state === 'checking' || !!(slot && slot.running);
-      if (changed || (active && Date.now() - problemsAt > 20000)) loadProblems();
-      if (changed || (active && Date.now() - files.at > 30000)) loadFiles();
-      if (source === 'unlim' && (changed || (active && Date.now() - clean.at > 30000))) loadClean();
-      if (source === 'disk' && (changed || (active && Date.now() - foldersAt > 30000))) loadFolders();
+      pollFeed('problems', loadProblems, 20000, changed, active);
+      // Пока открыт просмотр фото, список не обновляем: иначе снимок пропадал из-под рук
+      if (viewerAt < 0) pollFeed('files', loadFiles, 30000, changed, active);
+      if (source === 'unlim') pollFeed('clean', loadClean, 30000, changed, active);
+      if (source === 'disk') pollFeed('folders', loadFolders, 30000, changed, active);
     },
   };
 
@@ -876,8 +932,12 @@
   App.action('fp-open', (btn) => {
     folders = null;
     fpPath = btn.dataset.path || 'disk:/';
+    const byKeyboard = document.activeElement === btn;
     paintFolders();
-    loadFolders();
+    loadFolders().then(() => {
+      const next = byKeyboard && document.activeElement === document.body && document.querySelector('#det-folders button');
+      if (next) next.focus();
+    });
   });
   App.action('open-disk-folder', (btn) => App.run(btn, () =>
     App.api.post('/api/open_folder', { which: 'disk_folder', path: btn.dataset.path })));

@@ -1,7 +1,9 @@
 """Тесты чистки Безлимита (unlim_clean.py): какие файлы уходят в Корзину и как идут запросы."""
 
 import contextlib
+import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -9,6 +11,8 @@ import pytest
 
 import unlim_clean as ucl
 import unlim_common as uc
+import unlim_download as ud
+import verify
 from utils import EXIT_AUTH, EXIT_OK, EXIT_OUTAGE, EXIT_PARTIAL
 
 
@@ -111,18 +115,27 @@ def test_pick_skips_already_trashed(tmp_path):
 
 
 class FakeApi:
-    """models-v2: bulk-async-delete отвечает списком по операциям, статус — словарём oid → статус."""
+    """models-v2: bulk-async-delete отвечает списком по операциям, статус — словарём oid → статус.
 
-    def __init__(self, delete_answer=None, statuses=None, fail_with=None):
+    cloud — что лежит на Безлимите: путь → (размер, MD5). Не задано — то же, что записано в базе.
+    """
+
+    def __init__(self, delete_answer=None, statuses=None, fail_with=None, cloud=None):
         self.calls = []
         self.delete_answer = delete_answer
         self.statuses = list(statuses or [])
         self.fail_with = fail_with
+        self.cloud = cloud
 
     def __call__(self, s, sk, uid, method, params=None, retries=3):
         self.calls.append((method, params))
         if self.fail_with:
             raise self.fail_with
+        if method == "mpfs/list":
+            page = list(self.cloud.items())[params["offset"]:params["offset"] + ud.LIST_PAGE]
+            return [{"type": "dir", "path": "/photounlim"}] + [
+                {"type": "file", "path": path, "name": path.rsplit("/", 1)[-1], "meta": {"size": size, "md5": md5}}
+                for path, (size, md5) in page]
         if method == "mpfs/bulk-async-delete":
             ops = params["operations"]
             if self.delete_answer is not None:
@@ -199,14 +212,26 @@ def test_trash_rejects_odd_answer_without_marking(tmp_path, monkeypatch):
     assert _trashed(db) == set()
 
 
+def _plug(monkeypatch, api):
+    """Поддельный Яндекс — и чистке, и сбору списка, с которого она начинается."""
+    if api.cloud is None:
+        c = sqlite3.connect(ucl.DB_FILE)
+        api.cloud = {ucl.remote_path(fid): (size, md5)
+                     for fid, size, md5 in c.execute("SELECT file_id, size, md5 FROM unlim_files")}
+        c.close()
+    monkeypatch.setattr(ud, "DB_FILE", ucl.DB_FILE)
+    for module in (ucl, ud):
+        monkeypatch.setattr(module, "api_call", api)
+        monkeypatch.setattr(module, "get_sk_uid", lambda s: ("sk", "uid"))
+    monkeypatch.setattr(ucl, "load_cookies", lambda: {})
+    monkeypatch.setattr(ucl.time, "sleep", lambda s: None)
+
+
 def _run_main(monkeypatch, argv, api, capsys):
     import webapp.paths
     monkeypatch.setattr(ucl, "LOG_DIR", str(webapp.paths.LOG_DIR))  # не создавать logs/ в проекте
-    monkeypatch.setattr(ucl, "api_call", api)
-    monkeypatch.setattr(ucl, "load_cookies", lambda: {})
+    _plug(monkeypatch, api)
     monkeypatch.setattr(ucl, "make_session", lambda cookies: contextlib.nullcontext())
-    monkeypatch.setattr(ucl, "get_sk_uid", lambda s: ("sk", "uid"))
-    monkeypatch.setattr(ucl.time, "sleep", lambda s: None)
     code = ucl.main(argv)
     out = capsys.readouterr().out
     line = next(x for x in out.splitlines() if x.startswith("clean_summary | "))
@@ -451,9 +476,8 @@ def test_run_closes_session_even_on_error(tmp_path, monkeypatch):
             exited.append(1)
             return False
 
-    monkeypatch.setattr(ucl, "load_cookies", lambda: {})
+    _plug(monkeypatch, FakeApi())
     monkeypatch.setattr(ucl, "make_session", lambda cookies: TrackedSession())
-    monkeypatch.setattr(ucl, "get_sk_uid", lambda s: ("sk", "uid"))
     monkeypatch.setattr(ucl, "trash", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
         ucl._run(None, ucl.Result(), ucl.Counter())
@@ -503,3 +527,168 @@ def test_wait_raises_clean_error_on_top_level_error_dict(tmp_path, monkeypatch):
         ucl.trash(None, "sk", "uid", ready, db, say=lambda _: None)
     polls = [p for m, p in api.calls if m == "mpfs/bulk-operation-status"]
     assert len(polls) == 1  # остановился сразу, не крутился до таймаута
+
+
+# ── Копия на компьютере должна быть той же, что на Яндексе ──────────────────
+
+
+def _md5(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def _photos(tmp_path, monkeypatch, on_yandex, on_disk=None):
+    """Скачанные фото: имя → байты оригинала; on_disk — что на самом деле лежит на компьютере."""
+    db = _db(tmp_path, [(f"/photounlim/{name}", "downloaded",
+                         _file(tmp_path, name, (on_disk or {}).get(name, data)), len(data))
+                        for name, data in on_yandex.items()])
+    c = sqlite3.connect(db)
+    c.executemany("UPDATE unlim_files SET md5 = ? WHERE file_id = ?",
+                  [(_md5(data), f"/photounlim/{name}") for name, data in on_yandex.items()])
+    c.commit()
+    c.close()
+    monkeypatch.setattr(ucl, "DB_FILE", db)
+    return db
+
+
+def _sent(api):
+    return [op["src"] for m, p in api.calls if m == "mpfs/bulk-async-delete" for op in p["operations"]]
+
+
+def _rows(db, sql):
+    c = sqlite3.connect(db)
+    try:
+        return c.execute(sql).fetchall()
+    finally:
+        c.close()
+
+
+def _check(db):
+    """То же, что считает «Проверить скачанные файлы» для Безлимита."""
+    items = [verify.Item(*r) for r in _rows(db, "SELECT file_id, local_path, size, md5 FROM unlim_files "
+                                                "WHERE status = 'downloaded'")]
+    return verify.check_files(items, cache=uc.get_unlim_verify_cache(db))
+
+
+def test_photo_replaced_on_yandex_goes_back_to_the_queue_not_to_trash(tmp_path, monkeypatch, capsys):
+    """Список в базе устарел: под тем же путём на Яндексе уже другое фото, а копии его у человека нет."""
+    db = _photos(tmp_path, monkeypatch, {"a.jpg": b"old photo", "b.jpg": b"b"})
+    api = FakeApi(cloud={"/photounlim/a.jpg": (9, _md5(b"NEW photo")), "/photounlim/b.jpg": (1, _md5(b"b"))})
+    code, summary, out = _run_main(monkeypatch, ["--all"], api, capsys)
+    assert code == EXIT_OK and _sent(api) == ["/photounlim/b.jpg"]
+    assert summary["trashed"] == 1 and summary["skipped"] == {"changed": 1}
+    assert _rows(db, "SELECT status, trashed_at FROM unlim_files WHERE name = 'a.jpg'") == [("pending", None)]
+    assert "читаю свежий список Безлимита" in out
+
+
+def test_files_absent_from_the_fresh_list_are_left_alone(tmp_path, monkeypatch, capsys):
+    """Куки от другого аккаунта: строки первого не отправляем и убранными не считаем."""
+    db = _photos(tmp_path, monkeypatch, {"a.jpg": b"a", "b.jpg": b"b"})
+    api = FakeApi(cloud={"/photounlim/b.jpg": (1, _md5(b"b"))})
+    code, summary, _ = _run_main(monkeypatch, ["--all"], api, capsys)
+    assert code == EXIT_OK and _sent(api) == ["/photounlim/b.jpg"]
+    assert summary["skipped"] == {"not_listed": 1}
+    assert _rows(db, "SELECT status, trashed_at FROM unlim_files WHERE name = 'a.jpg'") == [("downloaded", None)]
+
+
+@pytest.mark.parametrize("error,code", [(RuntimeError("HTTP 504"), EXIT_OUTAGE),
+                                        (uc.AuthExpiredError("401"), EXIT_AUTH)])
+def test_list_broken_midway_trashes_nothing(tmp_path, monkeypatch, capsys, error, code):
+    db = _photos(tmp_path, monkeypatch, {"a.jpg": b"a", "b.jpg": b"b"})
+    monkeypatch.setattr(ud, "LIST_PAGE", 1)
+    monkeypatch.setattr(ud, "LIST_PAGE_PAUSES", ())
+
+    class Broken(FakeApi):
+        def __call__(self, s, sk, uid, method, params=None, retries=3):
+            if method == "mpfs/list" and params["offset"]:
+                raise error
+            return super().__call__(s, sk, uid, method, params, retries)
+
+    api = Broken()
+    assert _run_main(monkeypatch, ["--all"], api, capsys)[0] == code
+    assert _sent(api) == [] and _trashed(db) == set()
+
+
+def test_damaged_copy_keeps_its_original_and_shows_up_in_the_check(tmp_path, monkeypatch, capsys):
+    """После сбоя питания на месте фото — нули той же длины: оригинал остаётся, файл можно скачать заново."""
+    photo = b"photo of the wedding"
+    db = _photos(tmp_path, monkeypatch, {"a.jpg": photo, "b.jpg": b"b"}, on_disk={"a.jpg": bytes(len(photo))})
+    uc.save_verify_problems([("/photounlim/old.jpg", "missing")], db)  # итог прошлой проверки не стираем
+    api = FakeApi()
+    code, summary, out = _run_main(monkeypatch, ["--all"], api, capsys)
+    assert code == EXIT_OK and _sent(api) == ["/photounlim/b.jpg"] and _trashed(db) == {"/photounlim/b.jpg"}
+    assert summary["trashed"] == 1 and summary["skipped"] == {"md5": 1}
+    assert sum("Не совпали с оригиналами: 1 файл" in line for line in out.splitlines()) == 1
+    assert _rows(db, "SELECT * FROM unlim_verify_problems ORDER BY file_id") == [
+        ("/photounlim/a.jpg", "md5"), ("/photounlim/old.jpg", "missing")]
+    # Сверенное чисткой проверка второй раз не читает, а повреждённую копию находит сама
+    summary, problems = _check(db)
+    assert summary["cached"] == 1 and problems == [("/photounlim/a.jpg", "md5")]
+    # Кнопка «Заменить повреждённые» видит её сразу
+    assert uc.requeue_verify_problems(db, ("size", "md5"), str(tmp_path))[0] == 1
+    assert _rows(db, "SELECT status FROM unlim_files WHERE name = 'a.jpg'") == [("pending",)]
+
+
+def test_copy_that_cannot_be_read_keeps_its_original(tmp_path, monkeypatch, capsys):
+    db = _photos(tmp_path, monkeypatch, {"a.jpg": b"a"})
+
+    def busy(path, on_chunk):
+        raise PermissionError(13, "файл занят")
+
+    monkeypatch.setattr(ucl, "_md5", busy)
+    api = FakeApi()
+    _code, summary, out = _run_main(monkeypatch, ["--all"], api, capsys)
+    assert _sent(api) == [] and summary["skipped"] == {"unreadable": 1}
+    assert "Не удалось прочитать 1 файл" in out
+    assert _rows(db, "SELECT * FROM unlim_verify_problems") == []  # новая копия его не заменит
+
+
+def test_copy_already_compared_is_not_read_again(tmp_path, monkeypatch):
+    """Сверенное проверкой или прошлой чисткой берём из кэша; изменившийся файл читаем снова."""
+    db = _photos(tmp_path, monkeypatch, {"a.jpg": b"12345", "b.jpg": b"b"})
+    read, real = [], ucl._md5
+    monkeypatch.setattr(ucl, "_md5", lambda p, cb: (read.append(Path(p).name), real(p, cb))[1])
+    monkeypatch.setattr(ucl, "api_call", FakeApi(delete_answer=lambda ops: [{"error": "занято"} for _ in ops]))
+
+    def clean():
+        read.clear()
+        return ucl.trash(None, "sk", "uid", ucl.pick(db, None)[0], db, say=lambda line: None)
+
+    clean()
+    assert read == ["a.jpg", "b.jpg"]
+    clean()
+    assert read == []
+    (tmp_path / "a.jpg").write_bytes(b"54321")
+    os.utime(tmp_path / "a.jpg", (1_000_000_000, 1_000_000_000))
+    assert clean().differs == {"md5": 1} and read == ["a.jpg"]
+
+
+@pytest.mark.parametrize("known_md5", [False, True], ids=["no-md5", "busy-file"])
+def test_shared_copy_with_an_unclear_owner_is_left_alone(tmp_path, monkeypatch, known_md5):
+    """На один файл указывают два фото, а чей он, решить нечем: наугад не убираем ни одного."""
+    path = _file(tmp_path, "IMG_1.JPG", b"BBBBB")
+    db = _db(tmp_path, [("/photounlim/a/IMG_1.JPG", "downloaded", path, 5),
+                        ("/photounlim/b/IMG_1.JPG", "downloaded", path, 5)])
+    if known_md5:
+        c = sqlite3.connect(db)
+        c.executemany("UPDATE unlim_files SET md5 = ? WHERE file_id = ?",
+                      [(_md5(b"AAAAA"), "/photounlim/a/IMG_1.JPG"), (_md5(b"BBBBB"), "/photounlim/b/IMG_1.JPG")])
+        c.commit()
+        c.close()
+
+        def busy(path, on_chunk):
+            raise PermissionError(13, "файл занят")
+
+        monkeypatch.setattr(verify, "_md5", busy)
+    assert ucl.pick(db, None) == ([], {"problem": 2})
+
+
+def test_progress_does_not_stop_while_copies_are_compared(tmp_path, monkeypatch, capsys):
+    """Сверка пачки больших видео идёт минутами: ход виден и в это время, и пока читается список."""
+    _photos(tmp_path, monkeypatch, {f"{i}.jpg": b"%d" % i for i in range(3)})
+    monkeypatch.setattr(ucl, "PROGRESS_EVERY_SEC", 0)
+    _code, _summary, out = _run_main(monkeypatch, ["--all"], FakeApi(), capsys)
+    steps = [json.loads(x.split(" | ", 1)[1]) for x in out.splitlines() if x.startswith("clean_progress | ")]
+    assert steps[0] == {"done": 0, "total": 3, "trashed": 0, "failed": 0, "stage": "list", "found": 3}
+    done = [p["done"] for p in steps[1:]]
+    assert set(done) == {0, 1, 2, 3} and done == sorted(done)
+    assert all(set(p) == {"done", "total", "trashed", "failed"} for p in steps[1:])

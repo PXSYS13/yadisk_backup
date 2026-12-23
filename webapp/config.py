@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from utils import (
     CATEGORY_LABELS,
     MAX_DISK_FOLDERS,
+    atomic_write_bytes,
     decode_disk_folders,
     previews_enabled,
     safe_int,
@@ -85,6 +86,15 @@ def env_flag(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+AUTOCHECK_HOURS = (0, 6, 12, 24)
+
+
+def _autocheck_hours() -> int:
+    """Период автоматической проверки из .env. Чужое число там значит «выключено»."""
+    raw = (os.getenv("BACKUP_AUTOCHECK_HOURS", "") or "").strip()
+    return next((h for h in AUTOCHECK_HOURS if str(h) == raw), 0)
+
+
 def get_settings() -> dict:
     """Что и как качать — живёт в .env, чтобы пережить перезапуск программы."""
     with ENV_LOCK:
@@ -105,6 +115,8 @@ def get_settings() -> dict:
             "resume": env_flag("BACKUP_RESUME_ON_START", True),
             # Автоматически ставить новые версии с GitHub, когда ничего не качается
             "auto_update": env_flag("BACKUP_AUTO_UPDATE", False),
+            # Раз во сколько часов самой проверять новые файлы (webapp.autocheck); 0 — не проверять
+            "autocheck_hours": _autocheck_hours(),
             "category_labels": dict(CATEGORY_LABELS),
         }
 
@@ -181,8 +193,10 @@ def env_set_many_verified(updates: dict[str, str]) -> None:
         except Exception:
             try:
                 if existed and prior_bytes is not None:
-                    paths.ENV_FILE.write_bytes(prior_bytes)
-                    owner_only(paths.ENV_FILE)
+                    # Прежний .env цел — не трогаем. Иначе возвращаем через временный файл: если место
+                    # на диске кончилось, обычная запись оставила бы .env пустым — без ключа и настроек
+                    if not paths.ENV_FILE.exists() or paths.ENV_FILE.read_bytes() != prior_bytes:
+                        atomic_write_bytes(paths.ENV_FILE, prior_bytes, mode=0o600)
                 elif not existed and paths.ENV_FILE.exists():
                     paths.ENV_FILE.unlink()
             except OSError:

@@ -20,18 +20,20 @@ from utils import (
 )
 from webapp import (
     access,
+    autocheck,
     config,
     diagnostics,
     paths,
+    phone,
     rescue as rescue_mod,
     selfupdate,
     updates,
 )
 from webapp.demo import DEMO_STATES, demo_on, demo_rescue
-from webapp.folders import disk_folders_summary
+from webapp.folders import FOLDERS_SUMMARY_SEC, disk_folders_summary
 from webapp.links import demo_links, links_status
 from webapp.local_disk import free_space, local_size
-from webapp.queue_db import disk_db_stats, unlim_db_stats
+from webapp.queue_db import SLOW_COUNT_SEC, status_db_stats
 from webapp.rescue_view import (
     build_rescue_status,
     db_checked_done,
@@ -41,6 +43,29 @@ from webapp.rescue_view import (
 from webapp.tasks import tm
 
 router = APIRouter()
+
+# Сводка папок с прошлых опросов: база → (когда посчитана, сколько считалась, сводка)
+_folders_seen: dict[str, tuple[float, float, dict | None]] = {}
+
+
+def _folders_summary(disk_db: dict, working: bool) -> dict | None:
+    """Сколько папок Диска скачано целиком — для Главной.
+
+    У disk_folders_summary свой кэш на минуту, но он сбрасывается, когда растёт файл базы, а при скачивании
+    тот растёт каждые несколько секунд: большой Диск пересчитывался бы по секунде раз за разом. Поэтому,
+    пока файлы скачиваются, долгую сводку держим здесь. Базу держит другая программа (busy) — не ждём её.
+    """
+    key = str(paths.DB_FILE)
+    if not disk_db.get("total"):
+        _folders_seen.pop(key, None)
+        return None
+    at, took, data = _folders_seen.get(key, (float("-inf"), 0.0, None))
+    start = time.monotonic()
+    if disk_db.get("busy") or (working and took > SLOW_COUNT_SEC and start - at < FOLDERS_SUMMARY_SEC):
+        return data
+    data = disk_folders_summary(paths.DB_FILE)
+    _folders_seen[key] = (start, max(took, time.monotonic() - start), data)
+    return data
 
 
 @router.get("/api/status")
@@ -53,18 +78,22 @@ def api_status(demo: str | None = None):
         "token_masked": config.mask_token(cfg.get("token", "")),
     }
     settings = config.get_settings()
+    # Спасение и задачи — раньше баз: иначе «готово» могло бы встретиться с цифрами, снятыми до конца скачивания
+    pipe_st = rescue_mod.rescue.status()
+    tasks = tm.status()
+    working = {name: bool(source_live(name, tasks, None, None)["tasks_running"]) for name in ("disk", "unlim")}
     demo_data = demo_rescue(demo, cfg) if demo in DEMO_STATES and demo_on(demo) else None
     if demo_data:
         token, cookies = demo_data["token"], demo_data["cookies"]
         disk_db, unlim_db = demo_data["disk_db"], demo_data["unlim_db"]
         free = demo_data["free_space"]
+        settings["autocheck_hours"] = autocheck.demo_view(demo)["hours"]
     else:
         token = access.token_snapshot(cfg["token"])
         cookies = access.check_cookies()
-        disk_db = disk_db_stats()
-        unlim_db = unlim_db_stats()
+        disk_db = status_db_stats("disk", working["disk"])
+        unlim_db = status_db_stats("unlim", working["unlim"])
         free = free_space(cfg["download_dir"])
-    pipe_st = rescue_mod.rescue.status()
     diag = diagnostics.diagnose_tasks()
     unlim_local = local_size(os.path.join(cfg["download_dir"], "_unlim"), sync=False)
     disk_local_base = local_size(cfg["download_dir"], exclude_names=("_unlim",), sync=False)
@@ -76,7 +105,6 @@ def api_status(demo: str | None = None):
             "bytes": int(disk_local_base.get("bytes", 0)) + int(unlim_local.get("bytes", 0)),
             "partial": bool(disk_local_base.get("partial") or unlim_local.get("partial")),
         }
-    tasks = tm.status()
     live = None
     folders = None
     if not demo_data:
@@ -86,7 +114,7 @@ def api_status(demo: str | None = None):
             checked, done = db_checked_done(db)
             rate = progress_meter.sample(name, checked, done)
             live[name] = source_live(name, tasks, (branches.get(name) or {}).get("state"), rate)
-        folders = disk_folders_summary(paths.DB_FILE) if disk_db.get("total") else None
+        folders = _folders_summary(disk_db, working["disk"])
     return {
         "app_version": utils.APP_VERSION,
         "donation_url": DONATION_URL,
@@ -109,10 +137,15 @@ def api_status(demo: str | None = None):
         "pipeline": pipe_st,
         "rescue": demo_data["rescue"] if demo_data else build_rescue_status(
             pipe_st, disk_db, unlim_db, token, cookies, cfg, diag, free, disk_local, unlim_local,
-            live=live, disk_folders=folders, disk_selected="disk" in settings["sources"]),
+            live=live, disk_folders=folders, disk_selected="disk" in settings["sources"],
+            unlim_selected="unlim" in settings["sources"]),
         "settings": settings,
-        "links": demo_links(time.time(), os.path.join(cfg["download_dir"], LINKS_DIRNAME)) if demo_data
-        else links_status(cfg, tasks),
+        # Автоматическая проверка новых файлов: период, когда следующая и чего она ждёт
+        "autocheck": autocheck.demo_view(demo) if demo_data else autocheck.auto.view(settings["autocheck_hours"]),
+        # Страница для телефона: включена ли и когда её открывали (сама ссылка — только в /api/phone)
+        "phone": phone.page.brief(),
+        "links": demo_links(time.time(), os.path.join(cfg["download_dir"], LINKS_DIRNAME), fresh=demo == "setup")
+        if demo_data else links_status(cfg, tasks),
         "demo": demo if demo_data else None,
         "diagnostics": diag,
         "yandex_health": diagnostics.health_snapshot(),

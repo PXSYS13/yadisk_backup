@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from public_download import (
+    SHORT_LIST,
     LinkError,
     PublicApi,
     add_link,
@@ -116,6 +117,9 @@ def build_links_status(rows: list[dict], meta: dict, task: dict | None, now: flo
         # error без error_kind — ссылка исправна, но в этом раунде стоит: причина простыми словами
         # («Яндекс попросил проверку на робота», «Нет связи с Яндексом»)
         note = None if r["error_kind"] else r["error"]
+        # Неполный список скачиванию не мешает — о нём скажем в конце, вместо «все файлы скачаны»
+        short = note if note and note.startswith(SHORT_LIST) else ""
+        note = None if short else note
         if r["error_kind"]:
             state, text = "error", r["error"] or LINK_ERROR_TEXT.get(r["error_kind"], "Ссылка не работает")
         elif r["listed_at"] is None:
@@ -132,7 +136,10 @@ def build_links_status(rows: list[dict], meta: dict, task: dict | None, now: flo
         elif pending:
             state, text = "paused", f"На паузе — осталось {files_text(pending)}"
         elif failed:
-            state, text = "done_partial", f"Готово, не скачались: {files_text(failed)}"
+            state, text = "done_partial", f"Готово, не скачались: {files_text(failed)}" + (f". {short}" if short else "")
+        elif short:
+            state, text = "done_partial", (f"Скачано всё, что было в списке. {short}. "
+                                           f"Нажмите «Проверить новые файлы» позже")
         else:
             state, text = "done", "Готово: все файлы скачаны" if total else "Готово: файлов по ссылке нет"
         items.append({
@@ -160,8 +167,11 @@ def links_status(cfg: dict, tasks: dict) -> dict:
                               os.path.join(cfg["download_dir"], LINKS_DIRNAME))
 
 
-def demo_links(now: float, folder: str) -> dict:
-    """Пример раздела «По ссылке» для демо-режима: все состояния сразу."""
+def demo_links(now: float, folder: str, *, fresh: bool = False) -> dict:
+    """Пример раздела «По ссылке» для демо-режима: все состояния сразу; fresh — ссылок ещё нет."""
+    if fresh:
+        return build_links_status([], {}, {}, now, folder)
+
     def row(i, name, total, done, pending=0, deferred=0, limited=0, failed=0, error_kind=None, limit_until=None,
             listed=True, size=3_500_000):
         return {"id": i, "name": name, "kind": "dir", "error_kind": error_kind,

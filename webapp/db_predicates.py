@@ -32,8 +32,12 @@ def connect_ro(db_file: Path, *, timeout: float = 30) -> sqlite3.Connection:
     """Соединение только на чтение (URI mode=ro) с sqlite3.Row."""
     c = sqlite3.connect(sqlite_ro_uri(db_file), uri=True, timeout=timeout)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA cache_size=-16384")
-    c.execute("PRAGMA temp_store=MEMORY")
+    try:
+        c.execute("PRAGMA cache_size=-16384")
+        c.execute("PRAGMA temp_store=MEMORY")
+    except sqlite3.Error:
+        c.close()  # иначе повреждённый файл остаётся открытым, и «Забыть список файлов» в Windows его не удалит
+        raise
     return c
 
 

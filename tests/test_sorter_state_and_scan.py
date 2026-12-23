@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import calendar
+import contextlib
 import os
+import sqlite3
 import struct
+import threading
 from pathlib import Path
 
-import numpy as np
 import pytest
+
+pytest.importorskip("sorter.webapp.manager")  # нужны библиотеки распознавания лиц (extra people)
+
+import numpy as np
 from PIL import Image
 
 from sorter import paths
@@ -44,6 +50,24 @@ def _make_minimal_mp4(path: Path, unix_ts: int) -> None:
     mvhd = struct.pack(">I4s", 8 + len(mvhd_body), b"mvhd") + mvhd_body
     moov = struct.pack(">I4s", 8 + len(mvhd), b"moov") + mvhd
     path.write_bytes(ftyp + moov)
+
+
+def _add_face(st: SorterState, media_id: int, person_id: int) -> None:
+    vec = np.zeros(512, dtype=np.float32)
+    vec[person_id % 512] = 1.0
+    face_id = st.replace_faces_for_media(
+        media_id,
+        [
+            {
+                "bbox": [0, 0, 50, 50],
+                "kps": [[10, 10]] * 5,
+                "det_score": 0.99,
+                "quality_score": 0.9,
+                "embedding": vec,
+            }
+        ],
+    )[0]
+    st.set_face_assignments([(face_id, 1, person_id, 1.0, "cluster")])
 
 
 def test_embedding_roundtrip_normalized() -> None:
@@ -402,3 +426,166 @@ def test_sorter_mp4_box_loop_capped_at_max_boxes(tmp_path: Path) -> None:
     mp4.write_bytes(ftyp + dummy + moov)
 
     assert _read_mp4_mvhd_time(str(mp4)) is None
+
+
+def test_changed_file_date_alone_keeps_found_faces(tmp_path: Path) -> None:
+    """Откат переноса, копия диска или облако меняют дату файла — имена и объединения остаются."""
+    src = tmp_path / "photos"
+    src.mkdir()
+    photo = src / "family.jpg"
+    _make_jpeg_with_exif(photo)
+    with SorterState(tmp_path / "people.db") as st:
+        scan_directory(str(src), st)
+        mid = int(st.list_media()[0]["id"])
+        person = st.create_person(name="Злата", is_named=True)
+        _add_face(st, mid, person)
+        st.mark_media_scanned(mid)
+        st.update_media_sha256(mid, "ab" * 32)
+
+        os.utime(photo, (1_500_000_000, 1_500_000_000))
+        summary = scan_directory(str(src), st)
+        assert (summary.new_or_changed, summary.unchanged_skipped) == (0, 1)
+        row = st.get_media(mid)
+        assert row is not None and row["scan_status"] == "scanned"
+        assert row["mtime_ns"] == photo.stat().st_mtime_ns
+        assert row["sha256"] == ""  # совпало только начало и конец файла: полную сумму считаем заново
+        assert [int(f["person_id"]) for f in st.list_faces(media_id=mid)] == [person]
+
+        # Другое содержимое того же размера — другое фото, старые лица к нему не относятся
+        content = bytearray(photo.read_bytes())
+        content[-10] ^= 0xFF
+        photo.write_bytes(bytes(content))
+        os.utime(photo, (1_600_000_000, 1_600_000_000))
+        assert scan_directory(str(src), st).new_or_changed == 1
+        assert st.list_faces(media_id=mid) == []
+
+
+def test_scan_reads_photos_under_a_wrong_extension(tmp_path: Path) -> None:
+    """Мессенджеры и iPhone сохраняют WebP, PNG и HEIC под именем .jpg: Pillow их открывает."""
+    src = tmp_path / "photos"
+    src.mkdir()
+    shot = calendar.timegm((2023, 7, 15, 14, 30, 0))
+    for name, fmt in (("webp.jpg", "WEBP"), ("png.jpeg", "PNG"), ("plain.jfif", "JPEG")):
+        img = Image.new("RGB", (64, 64), color=(120, 180, 200))
+        exif = img.getexif()
+        exif[0x0132] = "2023:07:15 14:30:00"
+        img.save(src / name, format=fmt, exif=exif)
+    with SorterState(tmp_path / "people.db") as st:
+        summary = scan_directory(str(src), st)
+        rows = {r["rel_path"]: (r["shot_ts"], r["date_source"]) for r in st.list_media()}
+    assert (summary.photos, summary.unsupported_skipped) == (3, 0)
+    assert rows == dict.fromkeys(("webp.jpg", "png.jpeg", "plain.jfif"), (float(shot), "exif"))
+
+
+def test_scan_counts_photos_it_cannot_read(tmp_path: Path) -> None:
+    """Молча пропущенные RAW и GIF человек счёл бы разложенными."""
+    src = tmp_path / "photos"
+    (src / "sub").mkdir(parents=True)
+    _make_jpeg_with_exif(src / "good.jpg")
+    for name in ("a.gif", "b.GIF", "c.gif", "a.cr2", "sub/b.DNG", "a.avif"):
+        (src / name).write_bytes(b"0123456789")
+    (src / "empty.jpg").write_bytes(b"")
+    (src / "broken.png").write_bytes(b"not a picture")
+    # Служебные файлы macOS, документы и недокачанное — не фото
+    for name in ("._good.jpg", "._a.gif", "notes.txt", "clip.mp4.part"):
+        (src / name).write_bytes(b"0123456789")
+    with SorterState(tmp_path / "people.db") as st:
+        summary = scan_directory(str(src), st)
+        assert (summary.discovered, summary.unsupported_skipped) == (1, 12)
+        assert dict(summary.unreadable) == {"GIF": 3, "RAW": 2, "AVIF": 1, "повреждённые": 2}
+        assert summary.unreadable_text() == (
+            "Не умею читать: 8 файлов (GIF, RAW, повреждённые, AVIF) — останутся на месте"
+        )
+        summary.unreadable.clear()
+        assert summary.unreadable_text() == ""
+        summary.unreadable["GIF"] = 1
+        assert summary.unreadable_text() == "Не умею читать: 1 файл (GIF) — останется на месте"
+
+
+def test_journal_of_an_old_database_is_upgraded(tmp_path: Path) -> None:
+    """Старый журнал остаётся на месте и получает индексы: без них «Сбросить» шёл минутами."""
+    db = tmp_path / "people.db"
+    with SorterState(db) as st:
+        run_id = st.create_sort_run(
+            source_dir="src", target_dir="dst", mode="move", effective_mode="move", options={},
+            ops=[{"op_type": "move", "src_path": "src/a.jpg", "dst_path": "dst/a.jpg"}],
+        )
+    with contextlib.closing(sqlite3.connect(db)) as conn:  # журнал в том виде, в каком его создавали раньше
+        conn.executescript(
+            "CREATE TABLE old_ops AS SELECT * FROM run_operations;"
+            "DROP TABLE run_operations;"
+            "CREATE TABLE run_operations (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " run_id INTEGER NOT NULL REFERENCES sort_runs(id) ON DELETE CASCADE,"
+            " media_id INTEGER REFERENCES media_files(id) ON DELETE SET NULL,"
+            " person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,"
+            " op_type TEXT NOT NULL, src_path TEXT NOT NULL, dst_path TEXT NOT NULL,"
+            " src_size INTEGER NOT NULL DEFAULT 0, src_sha256 TEXT NOT NULL DEFAULT '',"
+            " dst_inode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',"
+            " error TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL);"
+            "INSERT INTO run_operations(id, run_id, op_type, src_path, dst_path, status, updated_at)"
+            " SELECT id, run_id, op_type, src_path, dst_path, status, updated_at FROM old_ops;"
+            "DROP TABLE old_ops;"
+        )
+    for _ in range(2):  # второй запуск ничего не ломает
+        with SorterState(db) as st:
+            ops = st.list_run_operations(run_id)
+            assert [(op["src_path"], op["status"], op["src_mtime_ns"]) for op in ops] == [
+                ("src/a.jpg", "pending", 0)
+            ]
+            for column in ("media_id", "person_id"):
+                steps = st._get_conn().execute(
+                    f"EXPLAIN QUERY PLAN SELECT id FROM run_operations WHERE {column} = 1"
+                ).fetchall()
+                assert any("USING" in str(s["detail"]) and "INDEX" in str(s["detail"]) for s in steps), column
+
+
+def test_new_database_is_opened_by_several_requests_at_once(tmp_path: Path) -> None:
+    """Вкладка открывается несколькими запросами разом: первый из них создаёт базу, остальные его ждут."""
+    errors: list[str] = []
+    for n in range(20):
+        start = threading.Barrier(6)
+
+        def visit(db: Path = tmp_path / f"people{n}.db", start: threading.Barrier = start) -> None:
+            start.wait()
+            try:
+                with SorterState(db) as st:
+                    st.get_stats()
+            except sqlite3.Error as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=visit) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert errors == []
+
+
+def test_database_busy_in_another_window_is_waited_for(tmp_path: Path) -> None:
+    db = tmp_path / "people.db"
+    other = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+    other.execute("CREATE TABLE t(x)")
+    other.execute("BEGIN EXCLUSIVE")
+    release = threading.Timer(0.3, lambda: other.execute("COMMIT"))
+    release.start()
+    try:
+        with SorterState(db) as st:
+            assert st.get_stats()["persons_total"] == 0
+    finally:
+        release.join()
+        other.close()
+
+
+def test_faces_are_counted_only_inside_the_folder(tmp_path: Path) -> None:
+    with SorterState(tmp_path / "people.db") as st:
+        people = [st.create_person(name=name, is_named=True) for name in ("Злата", "Мама", "Папа")]
+        for rel, person in (("src/a.jpg", 0), ("src/sub/b.jpg", 1), ("src/c.jpg", 1), ("src2/d.jpg", 2)):
+            mid, _changed = st.upsert_media_file(
+                local_path=str(tmp_path / rel), rel_path=rel, source_root=str(tmp_path), media_kind="photo",
+                size=1, mtime_ns=1,
+            )
+            _add_face(st, mid, people[person])
+        st.set_face_rejected(int(st.list_faces()[0]["id"]))
+        assert st.count_faces_in_folder(str(tmp_path / "src")) == (2, 1)
+        assert st.count_faces_in_folder(str(tmp_path / "src2")) == (1, 1)
+        assert st.count_faces_in_folder(str(tmp_path)) == (3, 2)

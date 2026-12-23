@@ -289,14 +289,14 @@ def test_organize_returns_partial_on_file_error_and_aborts_on_fatal_disk_error(t
     (root / "sub").mkdir(parents=True)
     (root / "sub" / "a.txt").write_bytes(b"a")
     (root / "sub" / "b.txt").write_bytes(b"bb")
-    real_move = organize.shutil.move
+    real_move = organize.move_file
 
     def file_err_move(src, dst):
         if src.endswith("a.txt"):
             raise OSError(errno.ENAMETOOLONG, "Name too long")
         return real_move(src, dst)
 
-    monkeypatch.setattr(organize.shutil, "move", file_err_move)
+    monkeypatch.setattr(organize, "move_file", file_err_move)
     monkeypatch.setattr(sys, "argv", ["organize.py", "--input", str(root), "--action", "move"])
     assert organize.main() == EXIT_PARTIAL
     out = capsys.readouterr().out
@@ -314,7 +314,7 @@ def test_organize_returns_partial_on_file_error_and_aborts_on_fatal_disk_error(t
         attempts.append(src)
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(organize.shutil, "move", disk_full_move)
+    monkeypatch.setattr(organize, "move_file", disk_full_move)
     monkeypatch.setattr(sys, "argv", ["organize.py", "--input", str(root2), "--action", "move"])
     assert organize.main() == EXIT_DISK_FULL
     assert len(attempts) == 1  # цикл прервался на первой же фатальной ошибке диска

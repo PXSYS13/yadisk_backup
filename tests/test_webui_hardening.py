@@ -3,6 +3,7 @@
 import os
 import stat
 import threading
+import time
 import zipfile
 
 import pytest
@@ -224,13 +225,10 @@ def test_support_scrub_and_info_hide_secrets_home_and_create_no_dbs(monkeypatch)
     from pathlib import Path
 
     home = str(Path.home())
-    with webapp.access._token_cache_lock:
-        webapp.access._token_check_cache["token"] = "y0_1234567890"
-        webapp.access._token_check_cache["ts"] = 9999999999.0
-        webapp.access._token_check_cache["data"] = {
-            "ok": True,
-            "account": {"login": "alice_secret_login", "used": 10, "total": 100},
-        }
+    checked = {"token": "y0_1234567890", "at": time.time(),
+               "data": {"ok": True, "account": {"login": "alice_secret_login", "used": 10, "total": 100}}}
+    for key, value in checked.items():  # проверено только что: иначе программа перепроверила бы ключ у Яндекса
+        monkeypatch.setitem(webapp.access._token_check_cache, key, value)
     sample = (
         f"token=AQAA1234567890 sessguard=SG_VAL yandex_login=bob_user L=L_COOKIE_VAL\n"
         f"Cookie: Session_id=abc; foo=bar\n"

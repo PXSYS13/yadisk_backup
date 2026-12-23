@@ -45,7 +45,7 @@
          <div class="row"><button type="button" class="primary big" data-action="setup-start">${App.icon('download')}Сохранить мои файлы</button>
            <button type="button" class="ghost big" data-action="create-shortcut">${App.icon('external')}Ярлык на рабочий стол</button></div>`
       : `<h2>Шаг ${step + 1}. ${st.title}</h2><p class="lead">${st.text}</p><div id="setup-access"></div>
-         <div class="row" style="margin-top:16px">
+         <div class="row step-nav">
            ${step > 0 ? `<button type="button" data-action="setup-back">${App.icon('back')}Назад</button>` : ''}
            <span class="spacer"></span>
            ${skipOk ? `<button type="button" class="link" id="setup-skip-btn" data-action="setup-next">${st.skip}</button>` : ''}
@@ -57,6 +57,8 @@
     }
     paintStepper(App.state.status);
   }
+
+  let waitingStatus = false;
 
   function paintStepper(s) {
     const html = STEPS.map((st, i) => {
@@ -98,12 +100,14 @@
       // Открываем первый ещё не сделанный шаг
       const s = App.state.status;
       finished = false;
+      waitingStatus = !s;  // открыли сразу по адресу или нажали F5: что уже сделано, скажет первый статус
       const first = STEPS.findIndex((st) => !isDone(st.kind, s));
       step = first === -1 ? 0 : first;
       finished = first === -1 && !!s;
       render();
     },
     update(s) {
+      if (waitingStatus) { App.screens.setup.show(); return; }
       paintStepper(s);
       if (!finished) {
         const st = STEPS[step];

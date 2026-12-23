@@ -7,8 +7,9 @@ import os
 import re
 import struct
 import threading
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from PIL import Image
@@ -17,9 +18,11 @@ from sorter.state import SorterState
 from sorter.utils import (
     CancelledError,
     compute_partial_hash,
+    files_text,
     is_symlink_or_junction,
     path_key,
     plausible_ts,
+    plural,
     to_long_path,
     validate_dir_safe,
 )
@@ -38,11 +41,11 @@ except Exception as exc:  # noqa: BLE001
         exc,
     )
 
+JPEG_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif")
+
 PHOTO_EXTS = frozenset(
     {
-        ".jpg",
-        ".jpeg",
-        ".jpe",
+        *JPEG_EXTS,
         ".png",
         ".heic",
         ".heif",
@@ -71,6 +74,23 @@ VIDEO_EXTS = frozenset(
         ".flv",
     }
 )
+
+# Фото и видео, которые программа не разбирает: молча пропускать их нельзя, человек решит, что разложено всё
+_RAW_EXTS = (
+    ".3fr .arw .cr2 .cr3 .crw .dcr .dng .erf .fff .iiq .kdc .mef .mos .mrw .nef .nrw .orf .pef "
+    ".raf .raw .rw2 .rwl .sr2 .srf .srw .x3f"
+).split()
+UNREADABLE_EXTS: dict[str, str] = {
+    ".gif": "GIF",
+    ".avif": "AVIF",
+    ".jxl": "JPEG XL",
+    ".jp2": "JPEG 2000",
+    ".j2k": "JPEG 2000",
+    ".psd": "PSD",
+    **dict.fromkeys(_RAW_EXTS, "RAW"),
+    **{ext: ext[1:].upper() for ext in (".vob", ".ogv", ".asf", ".divx", ".m2v", ".mxf", ".rmvb", ".f4v")},
+}
+DAMAGED = "повреждённые"
 
 SKIP_DIR_NAMES = frozenset(
     {
@@ -118,6 +138,7 @@ class MediaVerdict:
     media_kind: str | None  # 'photo' | 'video' | None
     reason: str | None = None
     io_error: bool = False
+    unreadable: str = ""  # что это за фото или видео, если разобрать его нельзя: «GIF», «RAW», «повреждённые»
 
 
 @dataclass
@@ -130,6 +151,17 @@ class ScanSummary:
     unchanged_skipped: int = 0
     unsupported_skipped: int = 0
     io_errors: int = 0
+    unreadable: Counter[str] = field(default_factory=Counter)
+
+    def unreadable_text(self) -> str:
+        """«Не умею читать: 14 файлов (GIF, RAW) — останутся на месте» или пустая строка."""
+        total = sum(self.unreadable.values())
+        if not total:
+            return ""
+        kinds = [kind for kind, _n in self.unreadable.most_common()]
+        listed = ", ".join(kinds[:4]) + ("…" if len(kinds) > 4 else "")
+        stay = plural(total, "останется", "останутся", "останутся")
+        return f"Не умею читать: {files_text(total)} ({listed}) — {stay} на месте"
 
 
 def should_skip_dir(name: str) -> bool:
@@ -139,7 +171,7 @@ def should_skip_dir(name: str) -> bool:
 def _has_valid_signature(ext: str, header: bytes) -> bool:
     if len(header) < 4:
         return False
-    if ext in (".jpg", ".jpeg", ".jpe"):
+    if ext in JPEG_EXTS:
         return header[:3] == b"\xff\xd8\xff"
     if ext == ".png":
         return header[:8] == b"\x89PNG\r\n\x1a\n"
@@ -180,14 +212,21 @@ def classify_media_file(local_path: str, size: int, *, verify_magic: bool = True
     if low_name.endswith(SKIP_SUFFIXES):
         return MediaVerdict(False, None, "временный или служебный файл")
     ext = os.path.splitext(low_name)[1]
+    apple_double = low_name.startswith("._")  # служебный спутник, который macOS кладёт на флешки рядом с фото
     if ext in PHOTO_EXTS:
         kind = "photo"
     elif ext in VIDEO_EXTS:
         kind = "video"
     else:
-        return MediaVerdict(False, None, f"не фото и не видео ({ext or 'без расширения'})")
+        return MediaVerdict(
+            False,
+            None,
+            f"не фото и не видео ({ext or 'без расширения'})",
+            unreadable="" if apple_double else UNREADABLE_EXTS.get(ext, ""),
+        )
+    damaged = "" if apple_double else DAMAGED
     if size <= 0:
-        return MediaVerdict(False, None, "пустой файл (0 байт)")
+        return MediaVerdict(False, None, "пустой файл (0 байт)", unreadable=damaged)
     if verify_magic:
         try:
             with open(to_long_path(local_path), "rb") as f:
@@ -196,8 +235,14 @@ def classify_media_file(local_path: str, size: int, *, verify_magic: bool = True
             return MediaVerdict(
                 False, kind, f"не удалось прочитать файл: {e.strerror or e}", io_error=True
             )
-        if not _has_valid_signature(ext, head):
-            return MediaVerdict(False, None, f"повреждён или не соответствует формату {ext}")
+        # «.jpg» из мессенджеров и с iPhone внутри бывает WebP, PNG или HEIC: Pillow их открывает
+        if not _has_valid_signature(ext, head) and not (
+            kind == "photo"
+            and any(_has_valid_signature(e, head) for e in (".jpg", ".png", ".webp", ".heic", ".bmp", ".tif"))
+        ):
+            return MediaVerdict(
+                False, None, f"повреждён или не соответствует формату {ext}", unreadable=damaged
+            )
     return MediaVerdict(True, kind, None)
 
 
@@ -298,6 +343,14 @@ def _read_jpeg_exif_time(local_path: str) -> float | None:
         log.debug("EXIF JPEG read failed for %s: %s", local_path, e)
         return None
     return None
+
+
+def _is_jpeg(local_path: str) -> bool:
+    try:
+        with open(to_long_path(local_path), "rb") as f:
+            return _has_valid_signature(".jpg", f.read(4))
+    except OSError:
+        return True  # не прочитать — пробовать другим способом незачем
 
 
 def _read_pillow_exif_time(local_path: str) -> float | None:
@@ -432,8 +485,10 @@ def extract_shot_time_with_source(
     """Возвращает (timestamp, источник): exif / mvhd / filename / mtime / unknown."""
     ext = os.path.splitext(local_path)[1].lower()
     if media_kind == "photo":
-        if ext in (".jpg", ".jpeg", ".jpe"):
+        if ext in JPEG_EXTS:
             ts = _read_jpeg_exif_time(local_path)
+            if ts is None and not _is_jpeg(local_path):
+                ts = _read_pillow_exif_time(local_path)  # HEIC, PNG или WebP под именем .jpg
             if ts is not None:
                 return ts, "exif"
         elif ext in (".tif", ".tiff"):
@@ -560,6 +615,8 @@ def scan_directory(
                     summary.io_errors += 1
                 else:
                     summary.unsupported_skipped += 1
+                    if verdict.unreadable:
+                        summary.unreadable[verdict.unreadable] += 1
                 continue
 
             summary.discovered += 1

@@ -25,8 +25,8 @@ body:
     id: version
     attributes:
       label: Версия программы
-      description: Указана в левом верхнем углу окна программы (например, 3.6.1).
-      placeholder: "3.6.1"
+      description: Указана в левом верхнем углу окна программы (например, 3.7.0).
+      placeholder: "3.7.0"
     validations:
       required: true
 

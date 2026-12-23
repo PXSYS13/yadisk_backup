@@ -18,6 +18,7 @@ import time
 import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from utils import (
@@ -369,6 +370,49 @@ def compute_partial_hash(local_path: str, size: int | None = None) -> str:
     return h.hexdigest()
 
 
+def same_inode(st_a: os.stat_result, st_b: os.stat_result) -> bool:
+    """Два пути ведут к одному файлу. Некоторые сетевые диски отдают номер 0 всем файлам подряд."""
+    return bool(st_a.st_ino) and (st_a.st_dev, st_a.st_ino) == (st_b.st_dev, st_b.st_ino)
+
+
+def same_content(
+    path_a: str, path_b: str, *, stop_event: threading.Event | None = None
+) -> bool:
+    """Побайтово сравнивает два файла (read-only)."""
+    chunk = 1024 * 1024
+    with open(to_long_path(path_a), "rb") as fa, open(to_long_path(path_b), "rb") as fb:
+        if os.fstat(fa.fileno()).st_size != os.fstat(fb.fileno()).st_size:
+            return False
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise CancelledError("Остановлено пользователем во время сравнения файлов")
+            block = fa.read(chunk)
+            if block != fb.read(chunk):
+                return False
+            if not block:
+                return True
+
+
+def wall_clock_ts(ts: float | None, date_source: str) -> float | None:
+    """Местное время съёмки «как UTC» — для папок год/месяц. EXIF и имя файла уже такие, mvhd и mtime — настоящее UTC."""
+    if ts is None or date_source not in ("mvhd", "mtime"):
+        return ts
+    try:
+        return datetime.fromtimestamp(ts).replace(tzinfo=timezone.utc).timestamp()
+    except (OverflowError, OSError, ValueError):
+        return ts
+
+
+def real_ts(ts: float | None, date_source: str) -> float | None:
+    """Настоящий момент съёмки — для даты файла: местное время EXIF и имени файла переводится в UTC."""
+    if ts is None or date_source not in ("exif", "filename"):
+        return ts
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None).timestamp()
+    except (OverflowError, OSError, ValueError):
+        return ts
+
+
 def plausible_ts(ts: float | int | None, now: float | None = None) -> float | None:
     """Возвращает timestamp, если дата между 1980 и (сейчас + 1 сутки), иначе None."""
     if ts is None:
@@ -419,6 +463,19 @@ def is_sqlite_disk_error(exc: BaseException) -> bool:
             "database disk image is malformed",
             "not a database",
         )
+    )
+
+
+DB_DAMAGED_TEXT = (
+    "База сортировки по людям повреждена. Нажмите «Сбросить индекс» на шаге 1: программа отложит её "
+    "и начнёт новую. Фото и видео не пострадают, но людей придётся назвать заново."
+)
+
+
+def is_damaged_db(exc: BaseException) -> bool:
+    """Файл базы испорчен: сама она больше не откроется (в отличие от занятой базы и полного диска)."""
+    return isinstance(exc, sqlite3.DatabaseError) and any(
+        t in str(exc).lower() for t in ("not a database", "malformed")
     )
 
 

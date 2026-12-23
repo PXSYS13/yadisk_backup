@@ -306,6 +306,50 @@ def test_auto_update_setting_and_maybe_auto_install(github, monkeypatch):
     assert len(started) == 1
 
 
+def test_auto_update_waits_for_the_download_to_finish(github, monkeypatch):
+    """Версия вышла, пока шло скачивание: ставим её вскоре после его конца. Раньше попытка была только
+    в момент ответа GitHub, а он раз в 6 часов: кто качает подолгу, мог не обновиться никогда."""
+    import webapp.selfupdate as su
+
+    answers, calls = github
+    monkeypatch.setattr(utils, "APP_VERSION", "3.6.1")
+    monkeypatch.setenv("BACKUP_AUTO_UPDATE", "1")
+    monkeypatch.setattr(su, "AUTO_EVERY_SEC", 0.01)
+    busy = {"why": su.STOP_FIRST}
+    looked, started = threading.Semaphore(0), threading.Event()
+
+    def install_info(cfg=None):
+        looked.release()
+        return {"ok": True, "why": None, "busy": busy["why"], "restart": "auto", "launcher": "webui.bat"}
+
+    monkeypatch.setattr(su, "install_info", install_info)
+    monkeypatch.setattr(su, "start_install", lambda: (started.set() or True, "ok"))
+    answers.append({"version": "3.7.0", "url": PAGE})
+    su.start_auto_install()  # страница закрыта: GitHub спрашивает сам этот поток
+    try:
+        for _ in range(3):
+            assert looked.acquire(timeout=5)
+        assert len(calls) == 1 and not started.is_set()
+        busy["why"] = None
+        assert started.wait(5)
+    finally:
+        su.stop_auto_install()
+
+
+def test_auto_update_that_could_not_start_is_tried_again(github, monkeypatch):
+    """Между «свободна» и «ставлю» началось скачивание: эта версия не считается уже опробованной."""
+    import webapp.selfupdate as su
+
+    monkeypatch.setattr(utils, "APP_VERSION", "3.6.1")
+    monkeypatch.setenv("BACKUP_AUTO_UPDATE", "1")
+    monkeypatch.setattr(su, "install_info", lambda cfg=None: {"ok": True, "busy": None, "restart": "auto"})
+    monkeypatch.setitem(updates._state, "latest", {"version": "3.7.0", "url": PAGE})
+    results = [(False, su.STOP_FIRST), (True, "ok"), (True, "ok")]
+    monkeypatch.setattr(su, "start_install", lambda: results.pop(0))
+    assert [su.maybe_auto_install() for _ in range(3)] == [False, True, False]
+    assert len(results) == 1  # поставить пробуем один раз
+
+
 def test_disk_clear_respects_frozen_and_verify(monkeypatch):
     import webapp.control
     import webapp.tasks

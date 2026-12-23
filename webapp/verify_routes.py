@@ -8,6 +8,7 @@ import sqlite3
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from organize import replay_moves
 from state import State
 from unlim_common import requeue_verify_problems
 from utils import SET_ASIDE_DIRNAME, files_text
@@ -79,6 +80,9 @@ def api_verify_start(p: VerifyPayload):
         return {"ok": False, "msg": "Сейчас собирается список файлов — проверьте файлы, когда он соберётся"}
     if not (paths.DB_FILE if p.source == "disk" else paths.UNLIM_DB_FILE).exists():
         return {"ok": False, "msg": "Проверять пока нечего: программа ещё ничего не скачала"}
+    # Сортировку могли оборвать (погас свет, закрыли программу): без её последних переносов проверка
+    # сочла бы файлы пропавшими
+    replay_moves(paths.DB_FILE.parent)
     ok, msg = tm.start(slot, script, args)
     return {"ok": ok, "msg": "Проверяю скачанные файлы" if ok else msg}
 

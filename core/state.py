@@ -11,6 +11,7 @@ retry-failed, фильтр категорий и Web UI работали как 
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -18,18 +19,25 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from file_dates import DateRow
+from file_dates import DateRow, untouched_copy
 from utils import (
     MAX_NAME_LEN,
+    file_size_safe,
     legacy_local_path,
+    move_file,
     name_len,
+    name_with_tag,
     path_key,
+    remote_parts,
     remote_path_is_clean,
     resolve_local_path,
     set_aside,
+    short_hash,
     sqlite_tx,
     to_long_path,
 )
+
+log = logging.getLogger("yadisk_backup")
 
 
 def _utc_now() -> str:
@@ -49,6 +57,17 @@ def _never_writable(path: str) -> bool:
            for part in os.path.normpath(path).split(os.sep)):
         return False
     return not os.path.lexists(to_long_path(path))
+
+
+def _folders_of(keys: Iterable[str]) -> set[str]:
+    """Папки этих файлов и все папки над ними. Файлы и папки — ключами path_key."""
+    out: set[str] = set()
+    for key in keys:
+        folder = key.rpartition(os.sep)[0]
+        while folder and folder not in out:
+            out.add(folder)
+            folder = folder.rpartition(os.sep)[0]
+    return out
 
 
 SCHEMA = """
@@ -115,6 +134,16 @@ FOLDER_SKIP_MARKER = "not in selected folders"
 USER_SKIP_MARKER = "ignored by user"
 SELECTION_MARKERS = (CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER)
 EXCLUDED_MARKERS = (CATEGORY_SKIP_MARKER, FOLDER_SKIP_MARKER, USER_SKIP_MARKER)
+
+# Когда сбор списка меняет строку, которая уже есть в базе (mark_pending_batch)
+_NEW_MD5 = "excluded.md5 IS NOT NULL AND files.md5 IS NOT NULL AND excluded.md5 <> files.md5"
+# Дубль (dedupe.py) с новым содержимым — уже другой файл, и его копии ни у кого нет
+_CHANGED_TWIN = f"(files.status = 'skipped' AND files.error LIKE 'duplicate (%' AND {_NEW_MD5})"
+# Снова в очередь: у скачанного новая версия; у упавшего ошибка устарела — файл опять есть на
+# Диске (вернули из корзины) или стал другим
+_REQUEUE = (f"((files.status IN ('downloaded', 'skipped') AND files.error IS NULL AND {_NEW_MD5}) "
+            f"OR (files.status = 'failed' AND (files.error LIKE 'PathNotFound%' OR files.error LIKE 'gone |%' "
+            f"OR excluded.size <> files.size OR ({_NEW_MD5}))) OR {_CHANGED_TWIN})")
 
 
 class State:
@@ -239,10 +268,11 @@ class State:
 
         Уже скачанный файл, у которого на Диске изменился MD5, возвращается в pending:
         бэкап должен догнать новую версию. Найденный в папке при докачке (skipped без
-        ошибки) — тоже: это такая же скачанная копия. Статус остальных пропущенных не
-        трогаем — это выбор пользователя (категории, папки) или дубликат. У снятых выбором
-        обновляем размер и MD5: файл мог измениться, пока его папка была не выбрана,
-        и после возврата в очередь проверка скачанного сравнит его со старыми данными.
+        ошибки) — тоже: это такая же скачанная копия. Упавшего с «файла больше нет» или с тех
+        пор изменившегося ждёт одна новая попытка, как после «Повторить». Снятого выбором
+        человека (категории, папки, «забыть») в очередь не возвращаем, но размер и MD5 обновляем:
+        файл мог измениться, пока его папка была не выбрана, и после возврата в очередь проверка
+        скачанного сравнит его со старыми данными. Дубль пропущен, пока его содержимое прежнее.
 
         items — (remote_path, size, md5), (..., modified) или (..., modified, created).
         """
@@ -264,14 +294,13 @@ class State:
                     md5 = COALESCE(excluded.md5, files.md5),
                     modified = COALESCE(excluded.modified, files.modified),
                     created = COALESCE(excluded.created, files.created),
-                    status = CASE
-                        WHEN files.status IN ('downloaded', 'skipped') AND files.error IS NULL
-                             AND excluded.md5 IS NOT NULL AND files.md5 IS NOT NULL
-                             AND excluded.md5 <> files.md5
-                        THEN 'pending'
-                        ELSE files.status
-                    END
+                    status = CASE WHEN {_REQUEUE} THEN 'pending' ELSE files.status END,
+                    -- Отложенный с новым содержимым — тоже новая попытка: старый сервер ему не указ
+                    error = CASE WHEN {_REQUEUE} OR (files.status = 'pending' AND {_NEW_MD5})
+                                 THEN NULL ELSE files.error END,
+                    storage_host = CASE WHEN {_NEW_MD5} THEN NULL ELSE files.storage_host END
                 WHERE files.status <> 'skipped' OR files.error IS NULL OR files.error IN ({marks})
+                      OR {_CHANGED_TWIN}
                 """,
                 items_list,
             )
@@ -426,7 +455,7 @@ class State:
             chunk = ids[start:start + PENDING_CHUNK]
             rows = {r["rowid"]: r for r in conn.execute(
                 "SELECT rowid, remote_path, size, md5, local_path, error, storage_host, preview_path, "
-                "modified, created, downloaded_at "
+                "modified, created, downloaded_at, dated "
                 f"FROM files WHERE status='pending' AND rowid IN ({','.join('?' * len(chunk))})",
                 chunk,
             )}
@@ -555,8 +584,9 @@ class State:
         пересчитываются — иначе остаток очереди молча уехал бы в прежнюю папку.
         Пересчитываются и пути версий до 2.8 с именем длиннее, чем принимает файловая
         система (_never_writable): такой файл ни разу не записался и падал при каждом запуске.
-        Остальные назначенные пути внутри папки не пересчитываются; новые строки получают
-        имена по правилу 2.3.1 (см. resolve_local_path).
+        И назначения на место папки: «проект» рядом с папкой «Проект» на Windows и macOS — одно
+        имя, и вся папка не создалась бы. Остальные назначенные пути внутри папки не
+        пересчитываются; новые строки получают имена по правилу 2.3.1 (см. resolve_local_path).
         """
         root = path_key(os.path.abspath(download_dir)).rstrip("\\/")
 
@@ -567,7 +597,7 @@ class State:
         # Читаем состояние и считаем новые пути ВНЕ write-транзакции: на 300k файлов и
         # медленном диске файловые проверки не должны держать BEGIN IMMEDIATE для Web UI
         conn = self._conn()
-        existing_paths: set[str] = {
+        on_place: set[str] = {
             path_key(r["local_path"])
             for r in conn.execute(
                 "SELECT local_path FROM files "
@@ -583,16 +613,37 @@ class State:
 
         # Сначала регистрируем те, чьи назначения остаются в силе,
         # потом считаем новые — чтобы новые не столкнулись со старыми.
+        kept: dict[str, str] = {}
         to_assign: list[str] = []
         for r in rows:
             lp = r["local_path"]
-            if lp and under_root(lp) and not _never_writable(lp):
-                existing_paths.add(path_key(lp))
+            # Путь занят копией другого файла (его переложила сюда сортировка) — назначаем новый
+            if lp and under_root(lp) and not _never_writable(lp) and (key := path_key(lp)) not in on_place:
+                kept[r["remote_path"]] = key
             else:
                 to_assign.append(r["remote_path"])
+        folders = _folders_of(on_place) | _folders_of(kept.values())
+        if clash := {rp: key for rp, key in kept.items() if key in folders}:
+            renamed = self._rename_files_in_place_of_folders(set(clash.values()))
+            for rp in clash:
+                if rp in renamed:
+                    kept[rp] = path_key(renamed[rp])
+                else:
+                    del kept[rp]
+                    to_assign.append(rp)
 
-        if not to_assign:
-            return
+        assigned: list[str] = []
+        if to_assign:
+            assigned = self._assign_new_paths(download_dir, to_assign, on_place.union(kept.values()))
+        # Папка нужна файлам из очереди, а её имя занял файл, скачанный раньше
+        if blocked := on_place & (_folders_of(kept.values()) | _folders_of(map(path_key, assigned))):
+            self._rename_files_in_place_of_folders(blocked)
+
+    def _assign_new_paths(self, download_dir: str, to_assign: list[str], existing_paths: set[str]) -> list[str]:
+        """Считает и записывает local_path файлов to_assign. existing_paths — занятые пути (path_key)."""
+        # Имя папки файл не займёт: рядом с папкой «проект» файл «Проект» получит хеш
+        for folder in self.unique_parent_folders():
+            existing_paths.add(path_key(os.path.join(download_dir, *remote_parts(folder)[1])))
 
         # Сначала пути, которые не пришлось чистить: «a_b/x.txt» получит чистое имя,
         # а «a:b/x.txt» (после чистки тоже a_b/x.txt) — хеш. Сортировка устойчивая:
@@ -622,6 +673,55 @@ class State:
                     "UPDATE files SET local_path = ? WHERE remote_path = ?",
                     updates[start:start + chunk_size],
                 )
+        return [local for local, _rp in updates]
+
+    def _rename_files_in_place_of_folders(self, blocked: set[str]) -> dict[str, str]:
+        """Скачанный раньше файл занимает имя папки, которая теперь нужна, — даёт ему имя с хешем.
+
+        Так складывали прежние версии: файл «проект» ложился на место папки «Проект», и все
+        файлы этой папки потом падали при каждом запуске. blocked — занятые места (path_key).
+        Переименовывается только нетронутая копия, которую скачала сама программа: тот же размер
+        и та же дата. Всё остальное решает человек — что сделать, скажет текст ошибки.
+        Возвращает переименованное: {remote_path: новый путь}.
+        """
+        renamed: dict[str, str] = {}
+        rows = self._conn().execute(
+            "SELECT remote_path, local_path, status, size, modified, dated, downloaded_at FROM files "
+            "WHERE downloaded_at IS NOT NULL AND local_path IS NOT NULL AND local_path != ''"
+        ).fetchall()
+        for r in rows:
+            old = r["local_path"]
+            if path_key(old) not in blocked:
+                continue
+            folder, name = os.path.split(old)
+            new = os.path.join(folder, name_with_tag(name, f"_{short_hash(r['remote_path'])}"))
+            here, there = to_long_path(old), to_long_path(new)
+            if os.path.isfile(here) and not os.path.islink(here):
+                if r["status"] == "pending":
+                    # Ждёт новой версии: размер и дата в базе уже новые, копию узнаём по прежней дате
+                    ours = r["dated"] is not None and untouched_copy(old, r["dated"], None)
+                else:
+                    ours = r["size"] == file_size_safe(old) and (
+                        untouched_copy(old, r["dated"], r["downloaded_at"]) or untouched_copy(old, r["modified"], None))
+                if not ours or os.path.lexists(there):
+                    continue
+                try:
+                    move_file(here, there)
+                except OSError as e:
+                    log.warning("Файл %s занимает имя папки, переименовать не вышло: %s", old, e)
+                    continue
+            elif os.path.lexists(here) and not os.path.isdir(here):
+                continue  # ссылка — не наша
+            elif r["size"] is None or file_size_safe(new) != r["size"]:
+                # Файла на месте нет: значит, он уже переименован, а записать это в базу не успели, —
+                # но только если рядом лежит файл с хешем и тем же размером
+                continue
+            with self._tx() as conn:
+                conn.execute("UPDATE files SET local_path = ? WHERE remote_path = ? AND local_path = ?",
+                             (new, r["remote_path"], old))
+            renamed[r["remote_path"]] = new
+            log.info("Файл %s занимал имя папки и теперь называется %s", old, os.path.basename(new))
+        return renamed
 
     def part_named_paths(self) -> tuple[set[str], set[str]]:
         """Пути «….part», занятые файлами Диска: (ключи path_key их local_path, remote_path
@@ -755,6 +855,8 @@ class State:
         return len(back), moved, kept
 
     def get_stats(self) -> dict[str, int]:
+        """Счётчики по статусам и объёмы. bytes_downloaded — только то, что лежит в папке:
+        скачанное и найденное при докачке. Снятые выбором и дубли (skipped с пометкой) не в счёт."""
         rows = self._conn().execute(
             "SELECT status, COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM files GROUP BY status"
         ).fetchall()
@@ -773,6 +875,10 @@ class State:
             stats["bytes_total"] += r["bytes"] or 0
             if r["status"] in ("downloaded", "skipped"):
                 stats["bytes_downloaded"] += r["bytes"] or 0
+        not_saved = self._conn().execute(
+            "SELECT COALESCE(SUM(size), 0) FROM files WHERE status = 'skipped' AND error IS NOT NULL"
+        ).fetchone()[0]
+        stats["bytes_downloaded"] -= not_saved
         return stats
 
     def get_deferred_stats(self) -> dict[str, int]:

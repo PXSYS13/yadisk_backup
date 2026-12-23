@@ -221,7 +221,8 @@ def fetch_remote(url: str | None = None) -> dict | None:
 def get_supporters(now: float | None = None, *, force: bool = False) -> dict:
     """Список для «Нас поддерживают»: с GitHub, иначе последний полученный, иначе копия из программы.
 
-    source: github | local — откуда список (для журнала и тестов).
+    source: github | local — откуда список. stale — GitHub на последний запрос не ответил, список
+    прежний; received_at — когда он получен с GitHub (None — копия из программы).
     force=True позволяет обновить с GitHub вручную (не чаще раза в FORCE_COOLDOWN_SEC).
     """
     global _cache
@@ -235,12 +236,13 @@ def get_supporters(now: float | None = None, *, force: bool = False) -> dict:
         stale = _cache["result"] if _cache and _cache["result"]["source"] == "github" else None
     remote = fetch_remote()
     if remote is not None:
-        result, until = {**remote, "source": "github"}, now + CACHE_SEC
+        result = {**remote, "source": "github", "stale": False, "received_at": int(time.time())}
+        until = now + CACHE_SEC
     elif stale is not None:
-        result, until = stale, now + RETRY_SEC
+        result, until = {**stale, "stale": True}, now + RETRY_SEC
     else:
         local = load_local() or {"updated": None, "supporters": []}
-        result, until = {**local, "source": "local"}, now + RETRY_SEC
+        result, until = {**local, "source": "local", "stale": True, "received_at": None}, now + RETRY_SEC
     with _lock:
         _cache = {"fetched_at": now, "until": until, "result": result}
     return result

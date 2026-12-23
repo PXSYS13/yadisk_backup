@@ -23,8 +23,9 @@ from uploader.cookies import (
     UnlimApiError,
     YandexUnavailableError,
 )
+from uploader.engine import DAMAGED_QUEUE_TEXT
 from uploader.state import UploadState
-from uploader.utils import validate_source_dir_safe
+from uploader.utils import is_damaged_db, validate_source_dir_safe
 from uploader.webapp import config as up_cfg, manager as up_mgr
 from utils import csv_safe, to_long_path
 from webapp.db_predicates import connect_ro
@@ -226,22 +227,30 @@ def api_upload_files(
         return {"items": [], "total": 0, "offset": offset, "limit": limit}
     try:
         state = UploadState(up_paths.DB_FILE)
+        # Счётчики на экране — по папке, которую проверяли последней: список тоже по ней
         items, total = state.list_files(
-            status=status, search=search.strip() or None, offset=offset, limit=limit
+            status=status,
+            search=search.strip() or None,
+            offset=offset,
+            limit=limit,
+            root=state.get_meta("source_dir"),
         )
     except sqlite3.Error as e:
-        raise HTTPException(status_code=503, detail=f"База очереди загрузки занята: {e}") from e
+        detail = DAMAGED_QUEUE_TEXT if is_damaged_db(e) else f"База очереди загрузки занята: {e}"
+        raise HTTPException(status_code=503, detail=detail) from e
     return {"items": items, "total": total, "offset": offset, "limit": limit}
 
 
 @router.get("/export.csv")
 def api_upload_export_csv(status: Annotated[FileStatusFilter, Query()] = "all"):
     state: UploadState | None = None
+    root: str | None = None
     if up_paths.DB_FILE.exists():
         try:
             with connect_ro(up_paths.DB_FILE) as probe_conn:
                 probe_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             state = UploadState(up_paths.DB_FILE)
+            root = state.get_meta("source_dir")
         except sqlite3.Error as e:
             log.exception("Не удалось открыть базу очереди загрузки для экспорта CSV")
             raise HTTPException(
@@ -268,7 +277,7 @@ def api_upload_export_csv(status: Annotated[FileStatusFilter, Query()] = "all"):
         if state is None:
             return
         try:
-            for row in state.iter_files_for_csv(status=status, batch_size=1000):
+            for row in state.iter_files_for_csv(status=status, batch_size=1000, root=root):
                 writer.writerow(
                     [
                         csv_safe(row.get("rel_path") or ""),

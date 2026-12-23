@@ -76,9 +76,11 @@ def redact_urls(text: str) -> str:
 
 
 _EXT_DRIVE_RE = re.compile(r"^\\\\\?\\[A-Za-z]:\\")
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
-def _project_root_dir() -> Path:
+def project_root_dir() -> Path:
+    """Папка самой программы."""
     try:
         from webapp import paths as _app_paths
 
@@ -97,7 +99,7 @@ def _key_is_strictly_inside(child_key: str, root_key: str) -> bool:
 
 
 def _reject_project_dirs(abs_path: str) -> None:
-    proj = _project_root_dir()
+    proj = project_root_dir()
     proj_abs = path_key(os.path.abspath(str(proj)))
     try:
         proj_real = path_key(os.path.realpath(to_long_path(str(proj))))
@@ -132,6 +134,23 @@ def _reject_project_dirs(abs_path: str) -> None:
                     "Нельзя использовать служебную папку программы — "
                     "выберите папку вне каталога программы или подпапку downloads"
                 )
+
+
+def _is_on_mapped_drive(entered: str, resolved: str) -> bool:
+    """Сетевая папка, подключённая как диск: Z:\\Фото ведёт на \\\\nas\\photo\\Фото — туда же, куда и сам диск Z.
+
+    Ссылка с обычного диска на чужой сервер сюда не подходит: у диска C: сетевого адреса нет.
+    """
+    if not _DRIVE_PATH_RE.match(entered):
+        return False
+    try:
+        drive_root = path_key(os.path.realpath(entered[:2] + "\\"))
+    except OSError:
+        return False
+    target = path_key(resolved)
+    return drive_root.startswith("\\\\") and (
+        target == drive_root or target.startswith(drive_root.rstrip("\\") + "\\")
+    )
 
 
 def validate_source_dir_safe(
@@ -174,9 +193,10 @@ def validate_source_dir_safe(
             resolved = abs_path
         res_slash = resolved.replace("/", "\\")
         res_upper = res_slash.upper()
-        if res_upper.startswith(("\\\\.\\", "\\\\??\\", "\\\\?\\UNC\\")) or (
-            res_slash.startswith("\\\\") and not _EXT_DRIVE_RE.match(res_slash)
-        ):
+        if (
+            res_upper.startswith(("\\\\.\\", "\\\\??\\", "\\\\?\\UNC\\"))
+            or (res_slash.startswith("\\\\") and not _EXT_DRIVE_RE.match(res_slash))
+        ) and not _is_on_mapped_drive(abs_path, resolved):
             raise ValueError(
                 "Сетевые UNC-пути и пути устройств отключены из соображений безопасности"
             )
@@ -195,11 +215,19 @@ def strip_long_prefix(path: str) -> str:
 
 
 def to_long_path(path: str) -> str:
-    """Добавляет \\\\?\\ на Windows для длинных путей, чтобы os.stat/open не падали с ENOENT."""
+    """Добавляет \\\\?\\ на Windows для длинных путей, чтобы os.stat/open не падали с ENOENT.
+
+    Имя с пробелом или точкой в конце («Отпуск ») Windows без этой приставки молча обрезает и не
+    находит; такие папки приходят с телефонов и сетевых хранилищ.
+    """
     if not IS_WINDOWS or not path:
         return path
     if path.startswith("\\\\?\\"):
         return path
+    if (path[-1] in " ." or " \\" in path or ".\\" in path) and _DRIVE_PATH_RE.match(path):
+        plain = os.path.normpath(path)
+        if any(part[-1:] in (" ", ".") for part in plain.split("\\")):
+            return "\\\\?\\" + plain
     abs_p = os.path.abspath(path)
     if len(abs_p) < WIN_LONG_PATH_THRESHOLD:
         return abs_p
@@ -259,6 +287,18 @@ def name_with_tag(filename: str, tag: str, max_bytes: int = MAX_REMOTE_NAME_BYTE
     stem, ext = os.path.splitext(filename)
     ext_and_tag = tag + ext
     return truncate_utf8_name(stem, ext_and_tag, max_bytes)
+
+
+def contains_text(text: str | None, needle: str) -> bool:
+    """Поиск без учёта регистра и для русских букв: LIKE в SQLite не различает регистр только у латиницы.
+
+    Имена с Mac хранят «й» двумя знаками — приводим к одному виду. needle — уже search_key(…).
+    """
+    return bool(text) and needle in search_key(text)
+
+
+def search_key(text: str) -> str:
+    return unicodedata.normalize("NFC", text).casefold()
 
 
 class CancelledError(Exception):
@@ -331,6 +371,14 @@ def is_sqlite_disk_error(exc: BaseException) -> bool:
             "database disk image is malformed",
             "not a database",
         )
+    )
+
+
+def is_damaged_db(exc: BaseException) -> bool:
+    """Файл базы испорчен (сбой питания, полный диск): повторы не помогут, нужна новая база."""
+    low = str(exc).lower()
+    return isinstance(exc, sqlite3.DatabaseError) and (
+        "malformed" in low or "not a database" in low
     )
 
 

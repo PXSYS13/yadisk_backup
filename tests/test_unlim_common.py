@@ -175,6 +175,24 @@ def test_collect_via_list_pages_through_photounlim(unlim_db, monkeypatch, capsys
     assert "Найдено: 3 файлов" in capsys.readouterr().out  # строку читает Web UI
 
 
+def test_collect_tells_rescue_about_folders_inside_unlim(unlim_db, monkeypatch, capsys):
+    """Файлы во вложенных папках не собираются: Главная узнаёт об этом из строки nested_folders."""
+    ud = unlim_db
+    monkeypatch.setattr(ud, "LIST_PAGE", 3)
+    root = {"type": "dir", "path": "/photounlim"}
+    folders = [{"type": "dir", "path": f"/photounlim/{name}"} for name in ("Отпуск", "Дача", "Море", "Кот")]
+    pages = {0: [root, *folders[:2], _unlim_item("a.jpg", 10)], 3: [root, *folders[2:]]}
+    monkeypatch.setattr(ud, "api_call", lambda s, sk, uid, method, params=None, retries=3: pages[params["offset"]])
+    assert ud.collect_via_list(None, "sk", "uid") == 1
+    lines = [x for x in capsys.readouterr().out.splitlines() if x.startswith("nested_folders | ")]
+    assert [json.loads(x.partition(" | ")[2]) for x in lines] == [
+        {"count": 4, "examples": ["/photounlim/Отпуск", "/photounlim/Дача", "/photounlim/Море"]}]
+
+    pages[0], pages[3] = [root, _unlim_item("a.jpg", 10)], []
+    ud.collect_via_list(None, "sk", "uid")
+    assert "nested_folders" not in capsys.readouterr().out
+
+
 def test_collect_via_list_stops_when_yandex_repeats_pages(unlim_db, monkeypatch, capsys):
     """Яндекс отдаёт ту же страницу снова и снова: сбор не крутится бесконечно, «Найдено» не растёт."""
     ud = unlim_db
@@ -364,6 +382,28 @@ def test_changed_photo_goes_back_to_the_queue(unlim_db):
     ud.save_listed_files([changed])
     row = ud.db().execute("SELECT status, size, md5 FROM unlim_files").fetchone()
     assert tuple(row) == ("pending", 12, "b" * 32)
+
+
+def test_relisting_writes_only_the_rows_that_changed(unlim_db):
+    """Повторный сбор большого Безлимита почти ничего не меняет и не должен переписывать всю базу."""
+    ud = unlim_db
+    items = [dict(_unlim_item(f"{i}.jpg", 10), mtime=1_628_085_980) for i in range(20)]
+
+    def written():
+        before = ud.db().total_changes
+        ud.save_listed_files(items)
+        return ud.db().total_changes - before
+
+    assert written() == 20 and written() == 0
+    ud.db().execute("UPDATE unlim_files SET trashed_at = 1 WHERE name = '5.jpg'")  # вернули из Корзины
+    items[3] = dict(items[3], meta=dict(items[3]["meta"], size=12))
+    items[4] = dict(items[4], mtime=1_628_085_981)
+    del items[6]["mtime"], items[7]["meta"]["md5"]  # Яндекс промолчал — прежнее не стираем
+    assert written() == 3 and written() == 0
+    rows = {r["name"]: r for r in ud.db().execute("SELECT * FROM unlim_files")}
+    assert rows["3.jpg"]["size"] == 12 and rows["4.jpg"]["file_time"] == 1_628_085_981
+    assert rows["5.jpg"]["trashed_at"] is None
+    assert rows["6.jpg"]["file_time"] == 1_628_085_980 and rows["7.jpg"]["md5"] == "a" * 32
 
 
 def test_listing_keeps_the_date_the_copy_will_get(unlim_db):

@@ -20,6 +20,12 @@ import threading
 import time
 from pathlib import Path
 
+if __name__ == "__main__":
+    # Раньше остальных импортов: если обновление прервалось на середине, файлы сейчас от двух версий
+    from webapp.update_recovery import finish_interrupted_update
+
+    finish_interrupted_update(Path(__file__).resolve().parent)
+
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
@@ -39,6 +45,8 @@ from webapp import paths  # noqa: E402 — первым: читает .env, в �
 # isort: split
 from webapp import (  # noqa: E402
     access,
+    autocheck,
+    autostart,
     clean_routes,
     config,
     control,
@@ -52,6 +60,7 @@ from webapp import (  # noqa: E402
     organize_routes,
     pages,
     people,
+    phone,
     ports,
     selfupdate,
     shortcut,
@@ -88,8 +97,10 @@ for _module in (
     logs,
     guide,
     pages,
+    phone,
     selfupdate,
     shortcut,
+    autostart,
 ):
     app.include_router(_module.router)
 
@@ -176,6 +187,9 @@ def _print_banner(url: str, port: int, wanted: int, kept: bool, neighbour: dict 
         print()
     if reopened:
         print(f"  Работает новая версия {APP_VERSION}. Страница в браузере обновится сама.")
+    elif os.getenv("YADISK_NO_BROWSER") == "1":
+        print("  Программа работает. Чтобы открыть её, запустите её ещё раз ярлыком")
+        print("  или откройте адрес выше в браузере.")
     else:
         print("  Сервер запускается, браузер откроется автоматически.")
     print("  Чтобы остановить — закрой это окно или нажми Ctrl+C.")
@@ -194,6 +208,9 @@ def _shutdown_subsystems() -> None:
         tm,
     )
 
+    autocheck.auto.stop()
+    phone.page.stop()
+    selfupdate.stop_auto_install()
     if diagnostics.health_monitor is not None:
         diagnostics.health_monitor.stop()
     if rescue_mod.rescue.is_running():
@@ -215,7 +232,7 @@ def _shutdown_subsystems() -> None:
         + tm.stop_matching(SLOT_ORGANIZE)
     )
     selfupdate.wait_for_files()
-    selfupdate.cancel_timers()
+    selfupdate.cancel_timers(keep_exit=selfupdate.exit_code is not None)
 
 
 def main():
@@ -263,6 +280,10 @@ def main():
         threading.Thread(target=ports.open_browser_when_ready, args=(ports.HOST, port), daemon=True).start()
     # Скачивание шло, когда программу закрыли (окно, перезагрузка, пропал свет), — продолжаем без кнопки
     threading.Thread(target=control.resume_after_restart, daemon=True).start()
+    # Раз в несколько часов сама проверяет новые файлы — если это включили в «Настройках»
+    autocheck.auto.start()
+    # «Следить с телефона» — страница в домашней сети, если её включили в «Настройках»
+    threading.Thread(target=phone.page.start, daemon=True).start()
 
     # Порт уже занят нами в choose_port: uvicorn получает готовый сокет, и между
     # проверкой и запуском его никто не перехватит
@@ -272,6 +293,7 @@ def main():
                                            log_config=None, timeout_graceful_shutdown=5))
     # Обновление останавливает сервер и выходит с кодом 75 — лаунчер запускает новую версию
     selfupdate.set_restart_hook(lambda: setattr(server, "should_exit", True), port)
+    selfupdate.start_auto_install()
     try:
         server.run(sockets=[sock])
     except KeyboardInterrupt:

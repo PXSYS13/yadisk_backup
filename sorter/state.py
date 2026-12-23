@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS run_operations (
     dst_path TEXT NOT NULL,
     src_size INTEGER NOT NULL DEFAULT 0,
     src_sha256 TEXT NOT NULL DEFAULT '',
+    src_mtime_ns INTEGER NOT NULL DEFAULT 0,
     dst_inode TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     error TEXT NOT NULL DEFAULT '',
@@ -179,6 +180,24 @@ CREATE TABLE IF NOT EXISTS run_operations (
 );
 CREATE INDEX IF NOT EXISTS idx_ops_run ON run_operations(run_id, status);
 """
+
+
+# Новую базу первое открытие переводит в режим WAL. Соседей SQLite в этот момент не ждёт, а сразу отвечает
+# «database is locked», а вкладка «По людям» открывается несколькими запросами разом — пускаем их по одному
+_OPEN_LOCK = threading.Lock()
+_OPEN_WAIT_SEC = 15.0  # другое окно программы держит базу: столько ждём его
+
+
+def _switch_to_wal(conn: sqlite3.Connection) -> None:
+    deadline = time.monotonic() + _OPEN_WAIT_SEC
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -194,7 +213,8 @@ class SorterState:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         try:
-            self._init_schema()
+            with _OPEN_LOCK:
+                self._init_schema()
         except BaseException:
             self.close()
             raise
@@ -209,7 +229,7 @@ class SorterState:
             )
             try:
                 conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA journal_mode=WAL")
+                _switch_to_wal(conn)
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA busy_timeout=15000")
@@ -239,15 +259,29 @@ class SorterState:
                         "CREATE INDEX IF NOT EXISTS idx_faces_person_quality ON faces("
                         "person_id, is_rejected, quality_score DESC, det_score DESC, id ASC)"
                     )
+                    self._upgrade_journal(conn)
                     return
             except sqlite3.OperationalError:
                 pass
             conn.executescript(_SCHEMA_SQL)
+            self._upgrade_journal(conn)
             with sqlite_tx(conn):
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                     (str(SCHEMA_VERSION),),
                 )
+
+    @staticmethod
+    def _upgrade_journal(conn: sqlite3.Connection) -> None:
+        """Дополняет журнал сортировок в базах прошлых версий."""
+        columns = {str(r["name"]) for r in conn.execute("PRAGMA table_info(run_operations)")}
+        if "src_mtime_ns" not in columns:
+            conn.execute(
+                "ALTER TABLE run_operations ADD COLUMN src_mtime_ns INTEGER NOT NULL DEFAULT 0"
+            )
+        # Внешние ключи ON DELETE SET NULL: без индексов удаление каждого профиля и файла читает весь журнал
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_run_ops_media ON run_operations(media_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_run_ops_person ON run_operations(person_id)")
 
     def close(self) -> None:
         with self._lock:
@@ -318,6 +352,20 @@ class SorterState:
                     or int(existing["mtime_ns"]) != int(mtime_ns)
                 )
                 hash_changed = bool(partial_hash) and existing["partial_hash"] != partial_hash
+                if (
+                    stat_changed
+                    and bool(partial_hash)
+                    and not hash_changed
+                    and int(existing["size"]) == int(size)
+                    and existing["scan_status"] == "scanned"
+                ):
+                    # Сменилась только дата файла (откат переноса, копия диска, восстановление дат)
+                    with sqlite_tx(conn):
+                        conn.execute(
+                            "UPDATE media_files SET mtime_ns = ?, sha256 = '' WHERE id = ?",
+                            (int(mtime_ns), media_id),
+                        )
+                    stat_changed = False
                 unchanged = not stat_changed and not hash_changed
                 if unchanged and existing["scan_status"] == "scanned":
                     # Обновим только метаданные пути/даты, не сбрасывая найденные лица
@@ -1296,6 +1344,7 @@ class SorterState:
         status: str,
         *,
         src_sha256: str | None = None,
+        src_mtime_ns: int | None = None,
         dst_inode: str | None = None,
         error: str = "",
     ) -> None:
@@ -1306,9 +1355,10 @@ class SorterState:
                 conn.execute(
                     "UPDATE run_operations SET status = ?, "
                     "src_sha256 = COALESCE(?, src_sha256), "
+                    "src_mtime_ns = COALESCE(?, src_mtime_ns), "
                     "dst_inode = COALESCE(?, dst_inode), "
                     "error = ?, updated_at = ? WHERE id = ?",
-                    (status, src_sha256, dst_inode, error[:500], now, int(op_id)),
+                    (status, src_sha256, src_mtime_ns, dst_inode, error[:500], now, int(op_id)),
                 )
 
     def refresh_sort_run_counts(
@@ -1404,6 +1454,18 @@ class SorterState:
                 "persons_ignored": int(p_row["ignored"] or 0),
                 "sort_runs": int(r_count["c"] or 0),
             }
+
+    def count_faces_in_folder(self, folder: str) -> tuple[int, int]:
+        """(лиц, профилей) в файлах папки и её подпапок."""
+        prefix = path_key(folder).rstrip(os.sep) + os.sep
+        with self._lock:
+            row = self._get_conn().execute(
+                "SELECT COUNT(f.id), COUNT(DISTINCT f.person_id) FROM media_files m "
+                "JOIN faces f ON f.media_id = m.id AND f.is_rejected = 0 "
+                "WHERE m.path_key >= ? AND m.path_key < ?",
+                (prefix, prefix[:-1] + chr(ord(os.sep) + 1)),
+            ).fetchone()
+            return int(row[0]), int(row[1])
 
     def clear_all(self) -> None:
         """Очищает индексированные медиафайлы, лица, людей и прототипы (журнал sort_runs оставляет)."""

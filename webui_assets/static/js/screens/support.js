@@ -591,13 +591,25 @@
     visible = PAGE;
     paintSupportersList(true);
   });
+  // GitHub не ответил — честно говорим, какой список на экране и насколько он старый
+  function listOrigin(sp) {
+    if (sp.source === 'local') {
+      return `показан список из программы${sp.updated ? `, обновлён ${App.dayAgo(sp.updated)}` : ''}`;
+    }
+    const age = sp.received_at ? fmt.duration(Date.now() / 1000 - sp.received_at) : '';
+    return `показан прежний список${age ? `, получен ${age} назад` : ''}`;
+  }
+
   App.action('supporters-refresh', async () => {
     if (isRefreshing) return;
     isRefreshing = true;
     paintSupportersList(true);
     try {
       const ok = await App.loadSupporters(true);
-      App.toast(ok ? 'Список поддерживающих обновлён' : 'Не удалось обновить список', ok ? 'ok' : 'err');
+      const sp = App.supporters || {};
+      if (!ok) App.toast('Не удалось обновить список', 'err');
+      else if (sp.stale) App.toast(`GitHub не ответил — ${listOrigin(sp)}`, 'warn', 7000);
+      else App.toast('Список поддержавших обновлён', 'ok');
     } finally {
       isRefreshing = false;
       paintSupportersList(true);

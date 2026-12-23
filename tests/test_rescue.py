@@ -302,6 +302,10 @@ def test_rescue_waits_for_a_branch_restarted_by_relist(rescue, monkeypatch):
 
 
 def test_events_tell_the_story_in_plain_words(rescue, monkeypatch):
+    for add, db, table in ((_disk_rows, webapp.paths.DB_FILE, "files"),
+                           (_unlim_rows, webapp.paths.UNLIM_DB_FILE, "unlim_files")):
+        add("a.jpg")
+        _download_everything(db, table)
     Script(monkeypatch, rescue, {"disk": [0, EXIT_DEFERRED, 0], "unlim_collect": [0]})
     rescue._run()
     events = rescue.status()["events"]
@@ -829,3 +833,342 @@ def test_rescue_log_event_thread_safety_and_halt_clears_wait_state(rescue, tmp_p
     assert b.state == "needs_action" and b.action == "free_space"
     assert b.next_retry_at is None and b.wait_kind is None
 
+
+# ── Список собран не весь ──
+
+
+class DiskScript(Script):
+    """Сборы списка Диска по очереди: scan_codes — чем кончились, scan_adds — какие файлы принесли."""
+
+    def __init__(self, monkeypatch, rescue, scan_codes, scan_adds=()):
+        super().__init__(monkeypatch, rescue, {"disk": [0]})
+        self.scan_codes, self.scan_adds = list(scan_codes), list(scan_adds)
+
+    def _wait(self, slot, on_finish_msg=""):
+        if self.started[-1][2][0] == "download":
+            return self.download()
+        if self.scan_adds:
+            _disk_rows(*self.scan_adds.pop(0))
+        return self._next(self.scan_codes)
+
+    def download(self):
+        _download_everything(webapp.paths.DB_FILE, "files")
+        return 0
+
+    def order(self):
+        return [step for _, step in self.steps("disk")]
+
+
+class UnlimScript(Script):
+    """Воркеры скачивают всю очередь Безлимита."""
+
+    def _wait_workers(self, ids):
+        _download_everything(webapp.paths.UNLIM_DB_FILE, "unlim_files")
+        return super()._wait_workers(ids)
+
+
+def _home(r, token_ok=True, cookies_ok=True, **kw):
+    """Что человек видит на Главной."""
+    return webapp.rescue_view.build_rescue_status(
+        r.status(), webapp.queue_db.disk_db_stats(), webapp.queue_db.unlim_db_stats(),
+        {"ok": token_ok}, {"ok": cookies_ok}, {"download_dir": "D:\\Backup"}, **kw)
+
+
+def _wait_for(cond, timeout=5):
+    end = time.time() + timeout
+    while not cond() and time.time() < end:
+        time.sleep(0.005)
+    assert cond()
+
+
+def _texts(r):
+    return [e["text"] for e in r.events]
+
+
+def test_incomplete_list_is_collected_again_before_done(rescue, monkeypatch):
+    """Яндекс не отдал одну папку: качаем, что есть, и собираем список ещё раз. Раньше на этом было
+    «Готово: все файлы сохранены», хотя файлов той папки программа и не видела."""
+    rescue.skip_unlim = True
+    sc = DiskScript(monkeypatch, rescue, [EXIT_OUTAGE, 0], [["a.jpg"], ["docs.pdf"]])
+    rescue._run()
+    assert sc.order() == ["scan", "download", "scan", "download"]
+    assert rescue.state == "done" and webapp.listing.read_listing("disk")
+    texts = _texts(rescue)
+    said = next(i for i, t in enumerate(texts) if t.startswith("Список файлов пока собран не весь"))
+    assert "Соберу его ещё раз после" in texts[said]
+    assert texts.index("Готово: все файлы сохранены") > said
+
+
+def test_incomplete_unlim_list_is_collected_again_before_done(rescue, monkeypatch):
+    rescue.skip_disk = True
+    adds = [["a.jpg"], ["b.jpg"]]
+    sc = UnlimScript(monkeypatch, rescue, {"unlim_collect": [EXIT_OUTAGE, 0]})
+    wait = sc._wait
+    monkeypatch.setattr(rescue, "_wait_task", lambda slot, m="": _unlim_rows(*adds.pop(0)) or wait(slot, m))
+    rescue._run()
+    assert [s for s, _ in sc.steps()] == ["unlim_collect", "unlim_w1", "unlim_collect", "unlim_w1"]
+    assert rescue.state == "done"
+    assert any(t.startswith("Список фото и видео пока собран не весь") for t in _texts(rescue))
+
+
+def test_pauses_between_broken_lists_grow_until_the_person_asks(rescue, monkeypatch):
+    """Папка, которую Яндекс не отдаёт никогда, не должна заставлять перечислять большой Диск каждые полчаса."""
+    rescue.skip_unlim = True
+    rescue.retry_every = 1800
+    _disk_rows("a.jpg")
+    _old_listing("disk")
+    DiskScript(monkeypatch, rescue, [EXIT_OUTAGE] * 9 + [0])
+    pauses = []
+
+    def time_passes(b, deferred, **kw):
+        assert kw["kind"] == "list"
+        pauses.append(round(kw["delay"] / 3600, 1))
+        b.list_next = 0.0
+        if len(pauses) == 7:  # «Попробовать сейчас»
+            b.state = "waiting"
+            assert rescue._wake_waiting()
+        return True
+
+    monkeypatch.setattr(rescue, "_wait_round", time_passes)
+    rescue._run()
+    assert pauses == [0.5, 1, 2, 4, 6, 6, 6, 0.5, 1]
+    b = rescue.branches["disk"]
+    assert rescue.state == "done" and b.list_fails == 0 and not b.list_partial
+
+
+def test_buttons_while_waiting_for_the_rest_of_the_list(rescue, monkeypatch):
+    """Качать нечего, список собран не весь: Главная говорит об этом, а «Обновить список» и «Попробовать
+    сейчас» собирают его один раз. Раньше после кнопки сбор шёл за сбором без всякой паузы."""
+    rescue.skip_unlim = True
+    rescue.retry_every = 3600
+    _disk_rows("a.jpg")
+    _old_listing("disk")
+    sc = DiskScript(monkeypatch, rescue, [EXIT_OUTAGE])
+    b = rescue.branches["disk"]
+    rescue._thread = threading.Thread(target=rescue._run, daemon=True)
+    rescue.started_at = time.time()
+    rescue._thread.start()
+    _wait_for(lambda: b.state == "waiting")
+    home = _home(rescue, cookies_ok=False)
+    assert home["state"] == "waiting" and home["headline"] == "Список файлов пока собран не весь"
+    assert home["sources"]["disk"]["list_incomplete"] and not home["summary"]["complete"]
+    for press in (lambda: rescue.relist("disk"), rescue.retry_now):
+        n = sc.order().count("scan")
+        assert press()[0] is True
+        _wait_for(lambda n=n: sc.order().count("scan") > n and b.state == "waiting")
+        time.sleep(0.1)
+        assert sc.order().count("scan") == n + 1
+        assert 3500 < b.next_retry_at - time.time() < 3700  # человек попросил — пауза снова самая короткая
+    rescue._stop_evt.set()
+    b.wake.set()
+    rescue._thread.join(5)
+    assert rescue.state == "stopped"
+
+
+def test_downloading_goes_on_while_the_list_fails(rescue, monkeypatch):
+    """Есть файлы, которые ждут Яндекса, а список не обновляется: раньше качать их программа переставала."""
+    rescue.skip_unlim = True
+    _disk_rows("a.jpg")
+    _old_listing("disk")
+
+    class Deferring(DiskScript):
+        def download(self):
+            if self.order().count("download") == 3:
+                return super().download()
+            con = sqlite3.connect(webapp.paths.DB_FILE)
+            con.execute("UPDATE files SET error='storage_down | молчит'")
+            con.commit()
+            con.close()
+            return EXIT_DEFERRED
+
+    sc = Deferring(monkeypatch, rescue, [EXIT_OUTAGE] * 3 + [0])
+    waits, wait_round = [], rescue._wait_round
+    monkeypatch.setattr(rescue, "_wait_round",
+                        lambda b, deferred, **kw: waits.append(kw.get("kind")) or wait_round(b, deferred, **kw))
+    rescue._run()
+    assert sc.order()[:3] == ["download", "scan", "download"] and rescue.state == "done"
+    assert waits[0] is None  # ждём повтора файлов (раз в полчаса), а не следующего сбора списка
+
+
+def test_relist_pressed_while_the_queue_is_prepared_is_not_lost(rescue, monkeypatch):
+    """«Обновить список» нажали, пока программа раскладывала очередь по выбору: список соберётся после шага."""
+    rescue.skip_unlim = True
+    _disk_rows("a.jpg")
+    webapp.listing.write_listing("disk", {"at": time.time(), "whole": True, "folders": []})
+    sc = DiskScript(monkeypatch, rescue, [0])
+    apply_selection = rescue._apply_disk_selection
+    answers = []
+
+    def pressed_meanwhile():
+        if not answers:
+            answers.append(rescue.relist("disk"))
+        apply_selection()
+
+    monkeypatch.setattr(rescue, "_apply_disk_selection", pressed_meanwhile)
+    monkeypatch.setattr(rescue, "is_running", lambda: True)
+    rescue._run()
+    assert answers[0][0] is True
+    assert sc.order() == ["download", "scan"] and not rescue._relist_asked
+
+
+# ── «Все файлы сохранены» — только когда это правда ──
+
+
+def test_rejected_key_at_start_asks_for_a_new_one(rescue, monkeypatch):
+    """Ключ отклонён, а Безлимит качается. Раньше Диск считался «не подключённым», и всё кончалось
+    словами «Все файлы сохранены» при полной очереди Диска."""
+    _disk_rows("a.jpg")
+    _unlim_rows("u.jpg")
+    webapp.config.env_set_verified("YA_DISK_TOKEN", "y0_" + "A" * 40)
+    key = {"ok": False, "msg": "ключ не подошёл"}
+    monkeypatch.setattr(webapp.access, "check_token", lambda tok: dict(key, used=1))
+    new_key_saved = threading.Event()
+
+    class Both(DiskScript):
+        def _wait(self, slot, on_finish_msg=""):
+            return super()._wait(slot) if slot == "disk" else 0
+
+        def _wait_workers(self, ids):
+            new_key_saved.wait(5)
+            _download_everything(webapp.paths.UNLIM_DB_FILE, "unlim_files")
+            return [0 for _ in ids]
+
+    sc = Both(monkeypatch, rescue, [0])
+    rescue.start(workers=1, batch=1)
+    _wait_for(lambda: rescue.branches["unlim"].state == "downloading")
+    home = _home(rescue, token_ok=False)
+    assert home["state"] == "needs_action" and home["action"]["id"] == "token" and not sc.steps("disk")
+    # Новый ключ ввели, пока качается Безлимит, — Диск продолжает сам
+    key["ok"] = True
+    assert rescue.resume_access("disk") is True
+    new_key_saved.set()
+    rescue._thread.join(10)
+    assert rescue.state == "done" and "download" in sc.order()
+    # А если ключ так и не заменили, запуск кончается просьбой, а не «Готово»
+    _disk_rows("b.jpg")
+    key["ok"] = False
+    rescue.start(workers=1, batch=1)
+    rescue._thread.join(10)
+    home = _home(rescue, token_ok=False)
+    assert home["action"]["id"] == "token" and not home["summary"]["complete"]
+
+
+@pytest.mark.parametrize("added", ["disk", "unlim"])
+def test_access_added_after_the_run_offers_to_continue(rescue, monkeypatch, added):
+    """Скачали только Безлимит, а потом добавили ключ Диска (или наоборот): всё ещё не сохранено."""
+    _disk_rows("a.jpg")
+    _unlim_rows("u.jpg")
+    webapp.config.env_set_verified("YA_DISK_TOKEN", "AQAAA_paste_your_token_here")  # образец из .env.example
+    monkeypatch.setattr(webapp.access, "check_token", lambda tok: {"ok": added != "disk", "msg": "x", "used": 1})
+    monkeypatch.setattr(webapp.access, "check_cookies", lambda: {"ok": added != "unlim", "msg": "x"})
+    sc = DiskScript(monkeypatch, rescue, [0])
+    monkeypatch.setattr(rescue, "_wait_task", lambda slot, m="": sc._wait(slot) if slot == "disk" else 0)
+    monkeypatch.setattr(rescue, "_wait_workers",
+                        lambda ids: _download_everything(webapp.paths.UNLIM_DB_FILE, "unlim_files") or [0])
+    rescue.started_at = time.time()
+    rescue._run()
+    before = _home(rescue, token_ok=added != "disk", cookies_ok=added != "unlim")
+    assert before["state"] == "done" and before["summary"]["complete"]
+    after = _home(rescue)
+    assert after["state"] == "stopped" and not after["summary"]["complete"]
+    assert after["headline"] == webapp.rescue_view.CONNECTED_TEXT[added]
+    # Эту часть не выбирали в «Настройках» — значит, всё и правда готово
+    assert _home(rescue, **{f"{added}_selected": False})["state"] == "done"
+
+
+def test_nothing_to_download_is_not_called_saved(rescue, monkeypatch):
+    """Пустой список от Яндекса и выбор, который не включает ни одного файла, — разные вещи."""
+    rescue.skip_unlim = True
+    rescue.started_at = time.time()
+    Script(monkeypatch, rescue, {"disk": [0]})
+    rescue._run()
+    home = _home(rescue, cookies_ok=False)
+    assert home["headline"] == "Файлов для скачивания не нашлось" and not home["summary"]["complete"]
+    assert "Скачивать нечего: Яндекс вернул пустой список" in _texts(rescue)
+
+    _disk_rows("a.mp4")
+    again = webapp.rescue.Rescue()
+    again.workers, again.skip_unlim, again.disk_categories, again.started_at = 1, True, ["photos"], time.time()
+    Script(monkeypatch, again, {"disk": [0]})
+    again._run()
+    home = _home(again, cookies_ok=False)
+    assert home["headline"] == "По вашему выбору скачивать нечего" and not home["summary"]["complete"]
+    assert "«Настройках» → «Что скачивать»" in home["subline"] and "Забытые" not in home["subline"]
+    assert "Скачивать нечего: ваш выбор не включает ни одного файла" in _texts(again)
+
+
+def test_folders_inside_unlim_are_not_called_saved(rescue, monkeypatch):
+    """Файлы из папок внутри Безлимита сборщик не берёт: об этом сказано в ленте и в итоге."""
+    rescue.skip_disk = True
+    rescue.started_at = time.time()
+    _unlim_rows("a.jpg")
+    webapp.listing.note_outside_list_failed(None)
+    UnlimScript(monkeypatch, rescue, {"unlim_collect": [0]})
+    line = '[collect] nested_folders | {"count": 4, "examples": ["/photounlim/Отпуск", "Дача"]}'
+    monkeypatch.setattr(rescue, "_task_lines", lambda slot: [line] if slot == "unlim_collect" else [])
+    rescue._run()
+    warn = next(e["text"] for e in rescue.events if e["kind"] == "warn")
+    assert "В Безлимите есть 4 папки: «Отпуск», «Дача» и другие. Файлы внутри них" in warn
+    assert "Готово: все файлы сохранены" not in _texts(rescue)
+    home = _home(rescue, token_ok=False)
+    assert home["sources"]["unlim"]["nested_folders"] == 4 and not home["summary"]["complete"]
+    assert home["headline"] == "Скачано почти всё" and "Не скачались" not in home["subline"]
+    # Папки разобрали, и новый полный список их больше не видит
+    webapp.listing.write_listing("unlim", {"at": time.time(), "whole": True, "folders": [], "nested": 0})
+    assert _home(rescue, token_ok=False)["summary"]["complete"]
+
+
+def test_a_file_that_does_not_fit_is_a_full_disk(rescue, monkeypatch):
+    """Свободно 3 ГБ, а в очереди видео на 10 ГБ: это «закончилось место», а не «папка недоступна»."""
+    rescue.skip_disk = True
+    rescue.started_at = time.time()
+    _unlim_rows("v.mp4")
+    con = sqlite3.connect(webapp.paths.UNLIM_DB_FILE)
+    con.execute("UPDATE unlim_files SET size = ?", (10 * 1024**3,))
+    con.commit()
+    con.close()
+    free = {"free": 3 * 1024**3}
+    monkeypatch.setattr(webapp.rescue, "free_space", lambda p, fresh=False: free)
+    monkeypatch.setattr(webapp.tasks.tm, "stop_matching", lambda prefix: [])
+    Script(monkeypatch, rescue, {"unlim_collect": [0]}, worker_codes=[EXIT_DISK_FULL])
+    rescue._run()
+    assert rescue.branches["unlim"].reason == "На диске закончилось место"
+    action = _home(rescue, token_ok=False, free_space=free)["action"]
+    assert action["variant"] is None and action["text"].startswith("Свободно 3")
+
+
+def test_stop_does_not_touch_the_run_started_after_it(rescue, monkeypatch):
+    """«Остановить» ещё ждёт конца процессов, а человек уже нажал «Продолжить»: раньше остановка забирала
+    у нового запуска файлы «в работе», и он качал их второй раз."""
+    _unlim_rows("a.jpg", "b.jpg")
+    monkeypatch.setattr(webapp.tasks.tm, "start", lambda slot, script, args: (True, "ok"))
+    monkeypatch.setattr(webapp.tasks.tm, "stop_matching", lambda prefix: [])
+    monkeypatch.setattr(rescue, "_wait_task", lambda slot, m="": 0)
+    busy = []
+
+    def workers(ids):  # воркер взял файлы и качает, пока не остановят
+        con = sqlite3.connect(webapp.paths.UNLIM_DB_FILE)
+        con.execute("UPDATE unlim_files SET status='in_progress', worker_id=1")
+        con.commit()
+        con.close()
+        busy.append(1)
+        return None if rescue._stop_evt.wait(5) else [0]
+
+    monkeypatch.setattr(rescue, "_wait_workers", workers)
+    rescue.start(workers=1, batch=1, do_disk=False)
+    _wait_for(lambda: len(busy) == 1)
+    first = rescue._thread
+
+    def slow_stop(tasks):
+        _wait_for(lambda: not first.is_alive())
+        assert rescue.start(workers=1, batch=1, do_disk=False)[0]
+        _wait_for(lambda: len(busy) == 2)
+
+    monkeypatch.setattr(webapp.rescue, "stop_and_wait", slow_stop)
+    try:
+        assert rescue.stop() == (True, "Остановлено")
+        assert webapp.queue_db.unlim_db_stats()["in_progress"] == 2 and rescue.is_running()
+        assert "Скачивание остановлено. Всё скачанное сохранено" not in _texts(rescue)
+    finally:
+        monkeypatch.setattr(webapp.rescue, "stop_and_wait", lambda tasks: None)
+        rescue.stop()

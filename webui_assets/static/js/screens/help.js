@@ -64,7 +64,7 @@
             <button type="button" data-action="help-log-show">Показать</button></div>
           <div class="console" id="help-log"></div></div></details></div>
       </div>`;
-      byId('help-logs-box').addEventListener('toggle', (e) => { if (e.target.open && !logsLoaded) loadLogs(); });
+      byId('help-logs-box').addEventListener('toggle', (e) => { if (e.target.open) loadLogs(); });
     },
     update(s) {
       // Новая версия может уже исправлять то, с чем пришли в «Помощь», — поэтому первой строкой

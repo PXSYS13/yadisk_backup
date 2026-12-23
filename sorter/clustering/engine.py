@@ -81,7 +81,7 @@ def _find_mutual_knn_edges(
                     cand_sims[(a, b)] = val
     else:
         # Блочный путь для больших архивов (> max_cluster_merge_batch)
-        step = max(256, min(batch_size, n))
+        step = max(64, min(batch_size, 8_000_000 // n))  # блок сходств не больше ~100 МБ вместе с индексами
         for start in range(0, n, step):
             end = min(n, start + step)
             block = embeddings[start:end] @ embeddings.T
@@ -262,21 +262,22 @@ def _constrained_agglomerative_cluster(
     # Проход 2: дослияние плотных кластеров (если mutual_knn_k < размера большого кластера)
     # Использует те же жёсткие критерии cannot_link + avg_sim >= merge_threshold + min/p05 >= min_link_threshold
     active_roots = sorted(members.keys())
-    if 2 <= len(active_roots) <= 2000:
+    if len(active_roots) >= 2:
         cent_list: list[np.ndarray] = []
         for root in active_roots:
             sv = sum_vecs[root]
             norm = float(np.linalg.norm(sv))
             cent_list.append(sv / norm if norm > 1e-12 else sv)
         cent_mat = np.stack(cent_list, axis=0).astype(np.float32, copy=False)
-        c_sims = cent_mat @ cent_mat.T
-        np.fill_diagonal(c_sims, -2.0)
-
-        rows, cols = np.where(np.triu(c_sims, k=1) >= config.merge_threshold)
-        cand_pairs = [
-            (float(c_sims[r, c]), active_roots[int(r)], active_roots[int(c)])
-            for r, c in zip(rows, cols, strict=True)
-        ]
+        cand_pairs = []
+        for start in range(0, len(active_roots), 1024):
+            sims = cent_mat[start : start + 1024] @ cent_mat[start:].T
+            rows, cols = np.where(sims >= config.merge_threshold)
+            for r, c in zip(rows, cols, strict=True):
+                if c > r:
+                    cand_pairs.append(
+                        (float(sims[r, c]), active_roots[start + int(r)], active_roots[start + int(c)])
+                    )
         cand_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
         for _csim, ra, rb in cand_pairs:
             try_merge(ra, rb)
@@ -318,7 +319,7 @@ def run_initial_clustering(
         pid = int(p["id"])
         is_named = int(p.get("is_named", 0)) != 0
         is_ignored = int(p.get("is_ignored", 0)) != 0
-        if is_named or is_ignored or pid in constrained_person_ids:
+        if is_named or is_ignored or p.get("birth_year") is not None or pid in constrained_person_ids:
             preserved_person_ids.add(pid)
         if is_named and not is_ignored:
             named_active_person_ids.add(pid)

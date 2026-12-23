@@ -1,5 +1,7 @@
 """Тесты воркера безлимита: распаковка ZIP и учёт того, что реально приехало."""
 
+import argparse
+import contextlib
 import errno
 import hashlib
 import io
@@ -187,6 +189,28 @@ def test_split_exact_match_wins_over_renamed():
     assert res.paths == {"1": "/dst/a.jpg"}
 
 
+def test_split_trusts_md5_more_than_name_and_size():
+    """Одноимённые фото одного размера и фото, которое Яндекс назвал в архиве по-своему: чьё какое,
+    видно только по MD5. Раньше файл доставался первой строке с тем же размером."""
+    a, b, c, d, twin = (x * 32 for x in "abcd0")
+    batch = [
+        {"file_id": "0", "name": "IMG.jpg", "size": 100, "md5": None},  # из старого фотосреза
+        {"file_id": "1", "name": "IMG.jpg", "size": 100, "md5": a.upper()},
+        {"file_id": "2", "name": "IMG.jpg", "size": 100, "md5": b},
+        {"file_id": "3", "name": "replaced.jpg", "size": 100, "md5": c},
+        {"file_id": "4", "name": "d.jpg", "size": 100, "md5": d},
+        {"file_id": "5", "name": "twin.jpg", "size": 100, "md5": twin},  # одно фото, загруженное дважды:
+        {"file_id": "6", "name": "twin_1.jpg", "size": 100, "md5": twin},  # имена (и даты) не меняются местами
+    ]
+    extracted = [uw.ExtractedItem(name, 100, name, md5) for name, md5 in (
+        ("photo (1).jpg", d), ("IMG.jpg", b), ("IMG (1).jpg", a), ("IMG (2).jpg", "e" * 32),
+        ("replaced.jpg", "f" * 32), ("twin_1.jpg", twin), ("twin.jpg", twin))]
+    res = uw.split_by_extracted(batch, extracted)
+    assert res.paths == {"0": "IMG (2).jpg", "1": "IMG (1).jpg", "2": "IMG.jpg", "4": "photo (1).jpg",
+                         "5": "twin.jpg", "6": "twin_1.jpg"}
+    assert res.missing == ["3"]
+
+
 def test_clean_stem():
     assert uw._clean_stem("photo (1).jpg") == ("photo", ".jpg")
     assert uw._clean_stem("photo_2.jpg") == ("photo", ".jpg")
@@ -333,6 +357,34 @@ def test_take_batch_returns_names_and_sizes(db):
     assert uw.take_batch(worker_id=2, size=10) == []
 
 
+def test_take_batch_reads_the_queue_in_index_order(db, monkeypatch):
+    """Пачка берётся под блокировкой записи: сортировка всей очереди держала остальных воркеров."""
+    uw.ensure_attempts_column()
+    plan = []
+    real = uw._tx
+
+    class Spy:
+        def __init__(self, c):
+            self._c = c
+
+        def __getattr__(self, name):
+            return getattr(self._c, name)
+
+        def execute(self, sql, params=()):
+            if "status='pending'" in sql:
+                plan.extend(r[3] for r in self._c.execute("EXPLAIN QUERY PLAN " + sql, params))
+            return self._c.execute(sql, params)
+
+    @contextlib.contextmanager
+    def spied():
+        with real() as c:
+            yield Spy(c)
+
+    monkeypatch.setattr(uw, "_tx", spied)
+    assert len(uw.take_batch(1, size=10)) == 2
+    assert any("idx_unlim_pending" in step for step in plan) and not any("TEMP B-TREE" in step for step in plan), plan
+
+
 def test_release_to_pending_keeps_attempts(db):
     """Возврат в очередь без вины файла не сжигает попытку."""
     uw.ensure_attempts_column()
@@ -374,6 +426,18 @@ def test_heartbeat_keeps_batch_alive(db):
     assert uw.recover_stuck(timeout_sec=600) == 1
     assert status_of(db, "1") == ("in_progress", 0)
     assert status_of(db, "2") == ("pending", 0)
+
+
+def test_recover_stuck_takes_back_files_marked_in_the_future(db):
+    """Часы компьютера перевели назад: занятый файл не должен ждать, пока они снова дойдут до отметки."""
+    uw.ensure_attempts_column()
+    uw.take_batch(worker_id=2, size=10)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE unlim_files SET assigned_at = datetime('now', '+3 hours') WHERE file_id = '1'")
+    con.commit()
+    con.close()
+    assert uw.recover_stuck() == 1
+    assert status_of(db, "1") == ("pending", 0) and status_of(db, "2") == ("in_progress", 0)
 
 
 def test_mark_pending_counts_attempts_then_fails(db):
@@ -774,6 +838,18 @@ def test_outage_gives_up_after_an_hour(db, quiet_worker):
     assert status_of(db, item["file_id"]) == ("pending", 0)
 
 
+@pytest.mark.parametrize("under_ui", [False, True], ids=["console", "web-ui"])
+def test_files_held_by_another_window_are_not_called_done(db, quiet_worker, monkeypatch, capsys, under_ui):
+    """Соседнее окно закрыли посреди файла: в консоли это не «нет работы» и не код 0.
+    Под Web UI код прежний: занятые файлы там считает Rescue."""
+    monkeypatch.setenv("YADISK_WEBUI", "1" if under_ui else "")
+    uw.take_batch(2, size=10)
+    assert quiet_worker.run() == (0 if under_ui else uw.EXIT_DEFERRED)
+    out = capsys.readouterr().out
+    assert ("нет работы" in out) is under_ui
+    assert ("Ещё не скачано: 2 файла" in out) is not under_ui
+
+
 def test_on_downloaded_marks_only_arrived_files(db, quiet_worker, tmp_path):
     batch = uw.take_batch(1, size=10)  # a.jpg (10 байт) и b.jpg (20 байт), владелец — w1
     extracted = [uw.ExtractedItem("a.jpg", 10, str(tmp_path / "a.jpg"))]
@@ -970,6 +1046,52 @@ def test_zip_member_that_cannot_be_written_fails_alone(db, sleeps, tmp_path, mon
     assert not list((tmp_path / "extract").glob("*.part"))
 
 
+def test_zip_photo_with_another_md5_is_not_kept_under_that_name(db, sleeps, dirs):
+    """Имя и размер те же, а фото другое (на Яндексе его заменили): скачанным не считаем и в папке
+    под этим именем не оставляем. Что лежало там до архива, не трогаем."""
+    uw.ensure_attempts_column()
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO unlim_files (file_id, name, size) VALUES ('3', 'c.jpg', 5)")
+    con.executemany("UPDATE unlim_files SET md5 = ? WHERE file_id = ?", [
+        (hashlib.md5(data).hexdigest(), fid) for fid, data in (("1", b"a" * 10), ("2", b"b" * 20), ("3", b"c" * 5))])
+    con.commit()
+    con.close()
+    dirs.mkdir()
+    (dirs / "c.jpg").write_bytes(b"other")
+    batch = uw.take_batch(1, size=10)
+    data = _zip_bytes({"a.jpg": b"X" * 10, "b.jpg": b"b" * 20, "c.jpg": b"other"})
+    result = uw.download_and_extract(_session_with(_FakeStream(data)), "http://x", 1, 1)
+    uw.Worker(worker_id=1, batch_size=10, mode="zip")._on_downloaded(batch, result, dur=1.0)
+
+    assert [status_of(db, fid) for fid in "123"] == [("pending", 1), ("downloaded", 0), ("pending", 1)]
+    assert {p.name: p.read_bytes() for p in dirs.iterdir()} == {"b.jpg": b"b" * 20, "c.jpg": b"other"}
+
+
+@pytest.mark.parametrize("mode", ["direct", "zip"])
+def test_two_windows_with_one_worker_id_do_not_share_temp_files(dirs, monkeypatch, mode):
+    """Web UI и консоль с одним номером воркера писали в один временный файл: фото портились."""
+    def body(name):
+        photo = name[0].encode() * 1000
+        return _zip_bytes({name: photo}) if mode == "zip" else photo
+
+    def get(name, stream):
+        if mode == "zip":
+            return uw.download_and_extract(_session_with(stream), "http://x", 1, 1).failure
+        return uw.download_file(_session_with(stream), "http://x", str(dirs / name), 1000, 1)[1]
+
+    class Slow(_FakeStream):
+        def iter_content(self, chunk_size):
+            yield self._data[:50]
+            with monkeypatch.context() as m:  # второе окно тем временем качает своё фото целиком
+                m.setattr(uw.os, "getpid", lambda: 2)
+                assert get("b.jpg", _FakeStream(body("b.jpg"))) is None
+            yield self._data[50:]
+
+    assert get("a.jpg", Slow(body("a.jpg"))) is None
+    assert {p.name: p.read_bytes() for p in dirs.iterdir()} == {"a.jpg": b"a" * 1000, "b.jpg": b"b" * 1000}
+    assert not os.listdir(uw.ZIP_TMP_DIR)
+
+
 def test_two_workers_unpacking_namesakes_do_not_mix_bytes(tmp_path, monkeypatch):
     """Два воркера одновременно распаковывают одноимённые фото из разных архивов. Временный файл
     был общим (имя только по месту назначения): байты смешивались, одно фото терялось."""
@@ -1119,7 +1241,7 @@ def test_stale_temp_file_linked_to_a_photo_is_never_written_through(dirs, tmp_pa
     photo = dirs / "old.jpg"
     photo.write_bytes(b"old photo")
     (tmp_path / "tmp").mkdir()
-    os.link(photo, tmp_path / "tmp" / "w1_file.part")
+    os.link(photo, tmp_path / "tmp" / f"w1_{os.getpid()}_file.part")
     path, failure = uw.download_file(_session_with(_FakeStream(b"0123456789")), "http://x",
                                      str(dirs / "new.jpg"), 10, 1)
     assert failure is None and Path(path).read_bytes() == b"0123456789"
@@ -1132,6 +1254,32 @@ def test_stale_temp_file_linked_to_a_photo_is_never_written_through(dirs, tmp_pa
     res = uw.download_and_extract(_session_with(_FakeStream(data)), "http://x", 1, 1)
     assert res.failure is None and (dirs / "new2.jpg").read_bytes() == b"fresh"
     assert photo.read_bytes() == b"old photo"
+
+
+def test_start_removes_only_its_own_abandoned_temp_files(db, dirs, tmp_path, monkeypatch, capsys):
+    """Остановленный посреди файла воркер бросает временный файл, и перезаписать его некому: в имени
+    номер процесса. Свежие (их качает другое окно) и чужие файлы не трогаем."""
+    dirs.mkdir()
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    photo = dirs / "old.jpg"
+    photo.write_bytes(b"old photo")
+    os.link(photo, tmp / "w4_77_file.part")  # перенос прервали: это второе имя готового фото
+    for name in ("w1_file.part", "w1_b3.zip", "w2_4321_file.part", "w2_4321_b7.zip", "w2_4321_b7.zip.part"):
+        (tmp / name).write_bytes(b"half")
+    kept = ["IMG_w1_file.part", "photo.jpg", "w1_b3.zip.txt", "w1_file.part.bak", "w3_5_file.part", "w5_6_file.part"]
+    for name in kept[:-1]:
+        (tmp / name).write_bytes(b"half")
+    (tmp / kept[-1]).mkdir()
+    for p in tmp.iterdir():
+        if p.name != "w3_5_file.part":  # этот качают прямо сейчас
+            os.utime(p, (1_000_000_000, 1_000_000_000))
+    monkeypatch.setattr(uw.Worker, "authorize", lambda self: None)
+    monkeypatch.setattr(uw.Worker, "run", lambda self: 0)
+    assert uw._main_run(uw.Worker(2, 1), argparse.Namespace(retry_failed=False, wait=False)) == 0
+    assert sorted(p.name for p in tmp.iterdir()) == kept
+    assert photo.read_bytes() == b"old photo"
+    assert "недокачанные файлы прошлых запусков: 6" in capsys.readouterr().out
 
 
 def test_download_file_size_mismatch_is_not_saved(dirs):
@@ -1310,7 +1458,7 @@ def test_wait_rounds_return_dates_after_every_round(monkeypatch):
     monkeypatch.setattr(uw.Worker, "authorize", lambda self: None)
     monkeypatch.setattr(uw.Worker, "run", lambda self: next(codes))
     monkeypatch.setattr(uw, "_restore_dates", lambda worker, code: seen.append(code))
-    monkeypatch.setattr(uw, "count_deferred", lambda db: 0)
+    monkeypatch.setattr(uw, "count_deferred", lambda db: 1)
     monkeypatch.setattr(uw, "clear_dead_hosts", lambda db: 0)
     monkeypatch.setattr(uw, "recover_stuck", lambda worker_id=None: 0)
     monkeypatch.setattr(uw, "retry_every_sec", lambda: 0)

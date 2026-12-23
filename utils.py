@@ -9,8 +9,10 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import time
 import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -35,8 +37,10 @@ from fs_helpers import (  # noqa: E402, F401 — общие ОС-примити�
     atomic_write_json,
     atomic_write_text,
     close_logger_handlers,
+    file_lock,
     is_symlink_or_junction,
     pick_folder_dialog,
+    repair_env_file,
     replace_with_retry,
 )
 from text_fmt import (  # noqa: E402, F401 — реэкспорт чистых форматтеров
@@ -70,7 +74,7 @@ CASE_INSENSITIVE_PATHS = IS_WINDOWS or sys.platform == "darwin"
 # Порог, после которого включаем префикс \\?\ для длинных путей
 WIN_LONG_PATH_THRESHOLD = 240
 
-APP_VERSION = "3.6.1"
+APP_VERSION = "3.7.0"
 
 # ── Общие лимиты (единое место для CLI, Web UI и pipeline) ──────────────────
 
@@ -116,6 +120,21 @@ def preview_path_for(download_dir: str, original_path: str) -> str:
     return os.path.join(base_dir, PREVIEW_DIRNAME, sub_dir, fname) if sub_dir else os.path.join(base_dir, PREVIEW_DIRNAME, fname)
 
 
+def move_file(src: str, dst: str) -> None:
+    """Переносит файл в пределах диска переименованием.
+
+    shutil.move, не сумев переименовать открытый в другой программе файл (Windows), копирует его
+    и только потом спотыкается об удаление: рядом остаётся лишняя копия, и так при каждой попытке.
+    Копирование — только между разными дисками.
+    """
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV and getattr(e, "winerror", None) != 17:  # ERROR_NOT_SAME_DEVICE
+            raise
+        shutil.move(src, dst)
+
+
 def set_aside(download_dir: str, path: str) -> str | None:
     """Перекладывает файл в <папка скачивания>/_заменённые/<тот же путь>; занятое имя получает « (2)».
 
@@ -138,7 +157,7 @@ def set_aside(download_dir: str, path: str) -> str | None:
     while os.path.lexists(to_long_path(cand)):
         n += 1
         cand = os.path.join(folder, name_with_tag(fname, f" ({n})", MAX_NAME_LEN))
-    shutil.move(to_long_path(src), to_long_path(cand))
+    move_file(to_long_path(src), to_long_path(cand))
     return cand
 
 
@@ -565,7 +584,9 @@ def to_long_path(path: str | os.PathLike[str]) -> str:
         # Всегда строка, как и на Windows: с Path вызывающий код падал на .startswith (миниатюры — ошибка 500)
         return os.fspath(path)
     abs_path = os.path.abspath(path)
-    if len(abs_path) < WIN_LONG_PATH_THRESHOLD:
+    # Windows считает длину в UTF-16: эмодзи — две единицы, а len() Python — одна
+    extra = 0 if abs_path.isascii() or max(abs_path) <= "\uffff" else sum(c > "\uffff" for c in abs_path)
+    if len(abs_path) + extra < WIN_LONG_PATH_THRESHOLD:
         return abs_path
     if abs_path.startswith("\\\\?\\"):
         return abs_path
@@ -652,6 +673,28 @@ def part_path_for(local_path: str) -> str:
     «видео.mp4.part») и затирало его, а к длинному имени хвост «.part» добавлял лишние знаки.
     """
     return os.path.join(os.path.dirname(local_path), f".yadisk-{_short_hash(local_path, 16)}.part")
+
+
+_PART_NAME_RE = re.compile(r"\.yadisk-[0-9a-f]{16}\.part")
+# Временный файл, который столько времени никто не трогал, брошен сбоем или выключением
+STALE_PART_SEC = 86_400.0
+
+
+def is_stale_part(entry: os.DirEntry[str]) -> bool:
+    """Наш временный файл (точное имя part_path_for), брошенный больше суток назад: его можно убрать.
+
+    Скачивание убирает остаток само, когда снова берётся за тот же файл. Если файл исчез с Диска
+    или лёг под другим именем, убрать остаток больше некому, а весит он бывает гигабайты.
+    Чужие «.part» (недокачанное браузером) — не наши, их не трогаем.
+    """
+    if not _PART_NAME_RE.fullmatch(entry.name):
+        return False
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    # Дату с Яндекса временный файл получает ещё до переименования: одного mtime мало
+    return stat.S_ISREG(st.st_mode) and time.time() - max(st.st_mtime, st.st_ctime) > STALE_PART_SEC
 
 
 def safe_int(val: object, default: int = 4, min_val: int = 1, max_val: int = 16) -> int:

@@ -87,7 +87,9 @@
           paintUpload();
           if (prevRunning && !wasRunning) {
             const phase = (upStatus.live && upStatus.live.phase) || upStatus.mode || 'done';
-            if (phase === 'error' || (upStatus.exit_code && upStatus.exit_code !== 0 && upStatus.exit_code !== 130)) {
+            if (phase === 'done' && upStatus.exit_code === 1) {
+              App.toast(upStatus.message || 'Загружено не всё', 'warn');
+            } else if (phase === 'error' || (upStatus.exit_code && upStatus.exit_code !== 0 && upStatus.exit_code !== 130)) {
               App.toast(upStatus.message || 'Операция завершилась с ошибкой', 'err');
             } else if (phase === 'stopped' || upStatus.exit_code === 130) {
               App.toast(upStatus.message || 'Операция остановлена', 'warn');
@@ -158,7 +160,7 @@
     }
     App.html(tbody, items.map((row) => `<tr>
       <td class="name">${esc(row.rel_path || '')}</td>
-      <td>${row.media_kind === 'video' ? 'Видео' : 'Фото'}</td>
+      <td>${row.media_kind === 'video' ? 'Видео' : row.media_kind === 'photo' ? 'Фото' : '—'}</td>
       <td>${esc(fmt.bytes(row.size || 0))}</td>
       <td>${statusPill(row.status)}</td>
       <td class="tiny">${esc(row.error || row.remote_id || '')}</td>
@@ -250,6 +252,7 @@
     // Прогресс и счётчики
     const phaseMap = {
       idle: 'Ожидание',
+      preflight: 'Проверка доступа к Безлимиту',
       scanning: 'Сканирование папки',
       indexing: 'Сверка с облаком (/photounlim)',
       uploading: 'Загрузка в Безлимит',
@@ -259,23 +262,26 @@
       error: 'Ошибка',
     };
     const phaseLabel = phaseMap[live.phase || st.mode || 'idle'] || (live.phase || 'Ожидание');
-    App.text(byId('up-phase-text'), st.message || phaseLabel);
+    const pause = Number(live.cooldown_sec || 0);
+    const runningText = pause > 0 ? `Пауза ${pause} с — Яндекс просит подождать` : phaseLabel;
+    App.text(byId('up-phase-text'), running ? runningText : (st.message || phaseLabel));
     const mediaTotal = Number(stats.media_files != null ? stats.media_files : (stats.total_files || 0));
     const totalBytes = Number(stats.media_bytes || 0);
     const skippedMedia = Number(stats.skipped_remote || 0) + Number(stats.skipped_dup_local || 0);
-    const skippedAll = skippedMedia + Number(stats.skipped_unsupported || 0);
+    const notSuitable = Number(stats.skipped_unsupported || 0);
     const doneCount = Number(stats.uploaded || 0) + skippedMedia;
-    const pct = mediaTotal > 0 ? Math.min(100, Math.round((doneCount / mediaTotal) * 100)) : 0;
+    // 100% — только когда не осталось ни одного файла: округление показывало бы «всё» раньше времени
+    const pct = mediaTotal > 0 ? (doneCount >= mediaTotal ? 100 : Math.floor((doneCount / mediaTotal) * 100)) : 0;
     const bar = byId('up-progress');
     bar.max = 100;
     bar.value = pct;
-    App.text(byId('up-progress-pct'), `${pct}%`);
+    App.text(byId('up-progress-pct'), mediaTotal > 0 ? fmt.pctText(Math.min(doneCount, mediaTotal), mediaTotal) : '0%');
 
     App.html(byId('up-kpis'), `
       <div class="stat"><span class="stat-label">Фото и видео</span><b>${fmt.num(mediaTotal)}</b><span class="tiny">${esc(fmt.bytes(totalBytes))}</span></div>
       <div class="stat"><span class="stat-label">Загружено</span><b class="ok-text">${fmt.num(stats.uploaded || 0)}</b><span class="tiny">${esc(fmt.bytes(stats.uploaded_bytes || 0))}</span></div>
       <div class="stat"><span class="stat-label">В очереди</span><b>${fmt.num(stats.pending || 0)}</b><span class="tiny">${esc(fmt.bytes(stats.pending_bytes || 0))}</span></div>
-      <div class="stat"><span class="stat-label">Уже в облаке / пропуск</span><b>${fmt.num(skippedAll)}</b><span class="tiny">без дубликатов</span></div>
+      <div class="stat"><span class="stat-label">Уже в Безлимите</span><b>${fmt.num(skippedMedia)}</b><span class="tiny">${notSuitable ? `не подошло: ${fmt.num(notSuitable)}` : 'повторно не загружаются'}</span></div>
       <div class="stat"><span class="stat-label">Ошибок</span><b class="${stats.failed ? 'err-text' : ''}">${fmt.num(stats.failed || 0)}</b><span class="tiny">можно повторить</span></div>
     `);
 
@@ -296,7 +302,8 @@
     }
   }
 
-  App.uploadRunning = () => !!(upStatus && upStatus.running);
+  // Вне экрана «Загрузить» статус загрузки не спрашиваем — прошлый ответ не держит частый опрос вечно
+  App.uploadRunning = () => App.state.route === 'upload' && !!(upStatus && upStatus.running);
 
   App.uploadPrefillDir = (dirPath) => {
     prefillPath = String(dirPath || '').trim();
@@ -358,7 +365,7 @@
               <div class="grow"><h2>Прогресс загрузки</h2><p class="tiny" id="up-phase-text">Ожидание</p></div>
               <b id="up-progress-pct">0%</b>
             </div>
-            <progress id="up-progress" class="bar-native" value="0" max="100"></progress>
+            <progress id="up-progress" aria-label="Прогресс загрузки" class="bar-native" value="0" max="100"></progress>
             <div class="stats-grid" id="up-kpis" style="margin-top:14px"></div>
             <div class="feed-box" id="up-events" style="margin-top:14px"></div>
             <div id="up-whisper"></div>

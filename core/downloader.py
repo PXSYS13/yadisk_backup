@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import sqlite3
@@ -68,7 +69,7 @@ from disk_api import (  # noqa: F401 — реэкспорт для обратн�
     overdraft_message,
     scan_exit_code,
 )
-from file_dates import apply_folder_dates, restore_all, set_file_time
+from file_dates import apply_folder_dates, restore_all, set_file_time, untouched_copy
 from state import DEFERRED_MARKER, State
 from storage_fetch import (
     DeadHosts,
@@ -103,6 +104,7 @@ from utils import (
     remove_quiet,
     resolve_local_path,
     scrub_urls,
+    set_aside,
     short_hash,
     to_disk_path,
     to_long_path,
@@ -117,6 +119,12 @@ SCAN_PAGE_SIZE = 200
 # плоский список повторяет присланное, и сбор переходит на обход папок
 SCAN_STALE_PAGES = 5
 SCAN_MIN_FRESH_SHARE = 0.1
+# Столько последних файлов прошлой страницы просим ещё раз: по ним видно, что список не сдвинулся
+SCAN_OVERLAP = 5
+# Сколько раз за сбор можно отступить назад, прежде чем обходить папки: столько и ещё по разу на
+# каждые SCAN_PAGES_PER_STEP страниц с новыми файлами — на большом Диске и сдвигов больше
+SCAN_STEPS_BACK = 50
+SCAN_PAGES_PER_STEP = 4
 # Как часто печатать строку прогресса, когда вывод не терминал (Web UI)
 PLAIN_PROGRESS_EVERY_SEC = 5.0
 # Сколько раз берём свежую ссылку, если сервер хранения оборвал файл или ответил 50x
@@ -461,12 +469,26 @@ def _iter_files(
     из других кусков сбор у человека шёл 70 часов и «нашёл» 10 млн файлов. Страницы, где новых
     почти нет, SCAN_STALE_PAGES раз подряд — тоже RepeatedPages: по файлу за запрос до конца шли
     бы сутками. scan_tree после RepeatedPages обходит Диск по папкам.
+
+    Пока идёт сбор, с Диска удаляют файлы: список сдвигается, и на стыке страниц пропадает столько
+    же ещё не присланных. Поэтому страница начинается на SCAN_OVERLAP файлов раньше и обязана
+    открыться уже известным файлом. Не открылась — между страницами дыра: отступаем назад, пока не
+    сойдётся. Сбор всегда кончается: страниц, где новых заметная доля, не больше, чем позволяет
+    число файлов, а отступлений и страниц после них — не больше, чем разрешили такие страницы.
     """
     known = set() if known is None else known
+    overlap = min(SCAN_OVERLAP, page_size // 2)
     offset = 0
-    stale = 0
+    stale = back = useful = 0
+    stepped = False  # прошлый шаг был назад: в этой странице новых файлов может и не быть
     while True:
         page = _get_files_page(client, media_type, offset, page_size)
+        if offset and overlap and (not page or page[0].path not in known):
+            back += 1
+            if back > SCAN_STEPS_BACK + useful // SCAN_PAGES_PER_STEP:
+                raise RepeatedPages(offset)
+            offset, stepped = max(0, offset - page_size), True
+            continue
         if not page:
             return
         fresh = []
@@ -478,10 +500,15 @@ def _iter_files(
         yield from fresh
         if len(page) < page_size:
             return
-        stale = stale + 1 if len(fresh) < page_size * SCAN_MIN_FRESH_SHARE else 0
-        if not fresh or stale >= SCAN_STALE_PAGES:
-            raise RepeatedPages(offset)
-        offset += page_size
+        if len(fresh) >= page_size * SCAN_MIN_FRESH_SHARE:
+            useful += 1
+            stale = 0
+        elif not stepped:
+            stale += 1
+            if not fresh or stale >= SCAN_STALE_PAGES:
+                raise RepeatedPages(offset)
+        stepped = False
+        offset += page_size - overlap
 
 
 def _scan_flat(
@@ -574,6 +601,7 @@ class DownloadJob:
     modified: float | None = None     # когда файл менялся на Диске — это время получит копия
     created: float | None = None      # когда файл создан на Диске — CreationTime / birthtime
     downloaded_at: str | None = None  # когда файл скачивали раньше: значит, на его месте — наша копия
+    dated: float | None = None        # дата, которую получила прежняя копия: другая — файл меняли
     legacy_part: str | None = None    # «<файл>.part» версий до 2.8: путь не занят файлом Диска, можно убрать
 
 
@@ -592,8 +620,28 @@ class DownloadResult:
 
 def _ensure_local_dirs(local_path: str) -> None:
     parent = os.path.dirname(local_path)
-    if parent:
+    if not parent:
+        return
+    try:
         ensure_dir(to_long_path(parent))
+    except OSError:
+        # Системы отвечают на это по-разному, а Windows для вложенной папки — «путь не найден»,
+        # как про отключённый диск. Называем сам файл, который мешает
+        if blocker := _file_in_place_of_folder(parent):
+            raise FileExistsError(errno.EEXIST, "на месте папки лежит файл", blocker) from None
+        raise
+
+
+def _file_in_place_of_folder(folder: str) -> str | None:
+    """Файл, из-за которого не создать папку: на её месте или на месте одной из папок над ней."""
+    while folder:
+        if os.path.lexists(to_long_path(folder)):
+            return None if os.path.isdir(to_long_path(folder)) else folder
+        up = os.path.dirname(folder)
+        if up == folder:
+            return None
+        folder = up
+    return None
 
 
 @_retry
@@ -755,6 +803,10 @@ def _describe_download_error(e: BaseException) -> str:
     """Текст ошибки для БД и логов. Префикс до ' | ' — категория, её читает диагностика Web UI."""
     name = type(e).__name__
     api = api_error_details(e)
+    if isinstance(e, (FileExistsError, NotADirectoryError)):
+        # Занято одно место, а не весь диск: десять таких подряд не повод останавливать остальные
+        # файлы. По началу строки webapp.queue_db.REASON_TEXT объясняет человеку, что сделать
+        return f"local_file | на месте папки лежит файл: {e.filename or e}"
     if is_local_disk_error(e):
         # Проверяем ПЕРВЫМ: текст OSError содержит путь, а в пути бывает «500» или «notfound»
         if local_error_kind(e) == "local_file":
@@ -850,6 +902,15 @@ def _named_for(local_path: str, remote_path: str) -> bool:
     """В имени файла — хеш его пути на Диске: так его назвала сама программа (правило до 2.3.1,
     занятое имя, копия «рядом»). Файл по такому пути — наша копия этого же файла Диска."""
     return f"_{short_hash(remote_path)}" in os.path.basename(local_path)
+
+
+def _size_and_time(path: str) -> tuple[int, int] | None:
+    """Размер и время изменения: по ним видно, не подменили ли файл за это время."""
+    try:
+        st = os.stat(to_long_path(path))
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
 
 
 def _is_leftover(existing: str, fresh: str) -> bool:
@@ -950,8 +1011,8 @@ def _download_one(
         if _already_downloaded(job, local_path):
             return finish("skipped", local_path)
         beside = ""
-        if (not job.downloaded_at and not _named_for(local_path, job.remote_path)
-                and os.path.lexists(to_long_path(local_path))):
+        was_there = os.path.lexists(to_long_path(local_path))
+        if was_there and not job.downloaded_at and not _named_for(local_path, job.remote_path):
             # На этом месте лежит файл, который программа туда не записывала: его мог положить
             # человек или переложить сортировка. Затираем его, только если это оборванное начало
             # этого же файла (решится после скачивания), иначе наш файл ляжет рядом
@@ -966,9 +1027,20 @@ def _download_one(
         part_path = to_long_path(part_path_for(local_path))
         remove_quiet(part_path)
         _download_with_retry(client, job.remote_path, part_path, job)
-        if beside and not _is_leftover(local_path, part_path):
-            local_path = _free_beside(local_path, job.remote_path, dir_cache=dir_cache)
-        fs_helpers.replace_with_retry(part_path, to_long_path(local_path))
+        # Сравнение читает файлы целиком, а они бывают по нескольку гигабайт: под замком его
+        # ждали бы все потоки. Что файл с тех пор не подменили, под замком скажут размер и время
+        seen = _size_and_time(local_path) if beside else None
+        leftover = bool(beside) and _is_leftover(local_path, part_path)
+        with _place_lock:
+            if os.path.lexists(to_long_path(local_path)):
+                ours = not beside or (leftover and _size_and_time(local_path) == seen)
+                if not was_there or not ours or os.path.isdir(to_long_path(local_path)):
+                    # not was_there: пока файл качался, имя занял другой поток — для диска «IMG.JPG» и
+                    # «img.jpg» бывают одним файлом, даже когда path_key их различает (exFAT на Linux)
+                    local_path = _free_beside(local_path, job.remote_path, dir_cache=dir_cache)
+                elif job.downloaded_at and not untouched_copy(local_path, job.dated, job.downloaded_at):
+                    set_aside(download_dir, local_path)
+            fs_helpers.replace_with_retry(part_path, to_long_path(local_path))
         # Копии — дата изменения (и создания) файла на Диске, а не время скачивания: так его видят
         # проводник, Finder и сортировка по датам. Не получилось — не беда, файл на месте
         dated = set_file_time(local_path, job.modified, created=job.created)
@@ -995,6 +1067,8 @@ def _download_one(
 
 # Каждому потоку — свой клиент. Шарить yadisk.Client между потоками небезопасно.
 _thread_local = threading.local()
+# Проверка «имя свободно» и переименование — одним шагом для всех потоков
+_place_lock = threading.Lock()
 _REAL_DOWNLOAD_ONE = _download_one
 # Реестр всех созданных клиентов — чтобы закрыть сокеты после остановки пула
 _all_clients: list = []
@@ -1061,6 +1135,7 @@ def _jobs_from_state(state: State) -> Iterator[DownloadJob]:
             modified=row["modified"] if "modified" in keys else None,
             created=row["created"] if "created" in keys else None,
             downloaded_at=row["downloaded_at"] if "downloaded_at" in keys else None,
+            dated=row["dated"] if "dated" in keys else None,
             legacy_part=_legacy_part(row["remote_path"], local_path, taken),
         )
 

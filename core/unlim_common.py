@@ -21,11 +21,12 @@ import requests
 from dotenv import load_dotenv
 
 from storage_fetch import response_trace  # noqa: F401 — заодно реэкспорт для воркера и тестов
-from utils import path_key, scrub_urls, set_aside, sqlite_tx
+from utils import path_key, repair_env_file, scrub_urls, set_aside, sqlite_tx
 
 log = logging.getLogger("unlim")
 
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+repair_env_file(os.path.join(PROJECT, ".env"))
 load_dotenv(os.path.join(PROJECT, ".env"))
 
 COOKIES_FILE = os.path.join(PROJECT, "cookies.json")
@@ -914,6 +915,18 @@ def count_deferred(db_path: str | None = None) -> int:
         c.close()
 
 
+def count_in_progress(db_path: str | None = None) -> int:
+    """Сколько файлов сейчас держат воркеры — работающие или прерванные посреди файла."""
+    db_path = db_path or UNLIM_DB_FILE
+    if not os.path.exists(db_path):
+        return 0
+    c = connect_unlim_db(db_path)
+    try:
+        return c.execute("SELECT COUNT(*) FROM unlim_files WHERE status='in_progress'").fetchone()[0]
+    finally:
+        c.close()
+
+
 def count_failed(db_path: str | None = None) -> int:
     """Сколько файлов так и не скачались (status='failed')."""
     db_path = db_path or UNLIM_DB_FILE
@@ -932,6 +945,16 @@ def save_verify_problems(problems: list[tuple[str, str]], db_path: str | None = 
     ensure_unlim_schema(db_path)
     with unlim_tx(db_path) as c:
         c.execute("DELETE FROM unlim_verify_problems")
+        c.executemany("INSERT OR REPLACE INTO unlim_verify_problems (file_id, kind) VALUES (?, ?)", problems)
+
+
+def add_verify_problems(problems: list[tuple[str, str]], db_path: str | None = None) -> None:
+    """Дописывает к итогу проверки файлы, о которых узнала не она: чистка сверяет копии сама."""
+    if not problems:
+        return
+    db_path = db_path or UNLIM_DB_FILE
+    ensure_unlim_schema(db_path)
+    with unlim_tx(db_path) as c:
         c.executemany("INSERT OR REPLACE INTO unlim_verify_problems (file_id, kind) VALUES (?, ?)", problems)
 
 

@@ -187,6 +187,45 @@ def test_known_dead_host_is_skipped_without_asking_yandex(tmp_path, net, monkeyp
     st.close()
 
 
+def test_vanished_file_gets_one_try_per_listing(tmp_path, net, monkeypatch):
+    """Файл есть в списке, а на скачивание Яндекс отвечает «нет такого файла»: одна попытка на
+    каждый новый список, а не бесконечные повторы."""
+    st = _state_with(tmp_path, [("disk:/a.jpg", 5)])
+    cli = _Client({}, fail_with=yadisk.exceptions.PathNotFoundError("404"))
+    monkeypatch.setattr(downloader, "_get_thread_client", lambda token: cli)
+
+    def tries():
+        downloader.download_all("t", st, str(tmp_path / "dl"), workers=1)
+        return len(cli.calls)
+
+    assert (tries(), tries()) == (1, 1)
+    st.mark_pending_batch([("disk:/a.jpg", 5, None)])  # «Проверить новые файлы»
+    assert (tries(), tries()) == (2, 2)
+    assert _status(st, "disk:/a.jpg")[0] == "failed"
+    st.close()
+
+
+def test_photos_of_a_folder_whose_name_our_file_took_download(tmp_path, net, monkeypatch):
+    """База от прежней версии: файл «a_b» лежит на месте папки, и её фото падали при каждом запуске.
+    Теперь они скачиваются сами, а файл остаётся рядом под именем с хешем."""
+    dl = tmp_path / "dl"
+    dl.mkdir()
+    (dl / "a_b").write_bytes(b"notes")
+    photos = [f"disk:/a:b/{i}.jpg" for i in range(12)]
+    st = _state_with(tmp_path, [("disk:/a_b", 5), *((p, 5) for p in photos)])
+    st.mark_downloaded("disk:/a_b", str(dl / "a_b"))
+    monkeypatch.setattr(downloader, "_get_thread_client", lambda token: _Client(dict.fromkeys(photos, ALIVE)))
+
+    counters = downloader.download_all("t", st, str(dl), workers=2)
+
+    assert (counters["downloaded"], counters["failed"]) == (12, 0)
+    assert len(list((dl / "a_b").iterdir())) == 12
+    kept = [p for p in dl.iterdir() if p.is_file()]
+    assert [p.read_bytes() for p in kept] == [b"notes"]
+    assert {r["local_path"] for r in st.get_all_downloaded() if r["remote_path"] == "disk:/a_b"} == {str(kept[0])}
+    st.close()
+
+
 def test_full_disk_stops_the_queue(tmp_path, net, monkeypatch):
     rows = [(f"disk:/f{i}.jpg", 5) for i in range(15)]
     st = _state_with(tmp_path, rows)

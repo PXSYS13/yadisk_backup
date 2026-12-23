@@ -325,7 +325,7 @@ def test_listing_on_a_full_disk_is_not_followed_by_a_download(monkeypatch, tmp_p
     r._run()
     assert steps.steps == ["scan"]
     texts = [e["text"] for e in r.status()["events"]]
-    assert not any("Список не обновился" in t for t in texts)
+    assert not any("пока собран не весь" in t for t in texts)
     assert r.status()["branches"]["disk"]["action"] == "overdraft"
 
 

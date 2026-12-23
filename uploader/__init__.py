@@ -6,6 +6,7 @@
   cookies         парсер cookies.json (6 форматов), сессия disk.yandex.*, получение sk/uid, вызовы models-v2
   media           фильтр фото/видео (без RAW/DNG), проверка сигнатур (magic bytes), чтение EXIF и MP4 mvhd
   state           SQLite WAL база upload_state.db: очередь, локальная и облачная дедупликация, статусы
+  stoppable_http  запросы, которые кнопка «Остановить» прерывает, не дожидаясь ответа Яндекса
   remote_index    индексация текущего содержимого /photounlim через mpfs/list
   quota_guard     проверка квоты (mpfs/space, mpfs/get-user-info), лимит размера файла, защита used_space
   transport_base  единый контракт транспорта загрузки

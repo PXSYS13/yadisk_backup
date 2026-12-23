@@ -10,7 +10,9 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,19 +23,26 @@ from sorter.organizer.planner import (
     _nearest_existing_dir,
     _validate_source_and_target,
     check_hardlink_support,
+    confirm_hardlinks,
     is_path_inside_real,
+    links_unsupported,
+    not_enough_space_text,
 )
 from sorter.state import SorterState
 from sorter.utils import (
+    IS_WINDOWS,
     CancelledError,
     apply_folder_dates,
     compute_sha256,
     human_bytes,
     is_fatal_storage_error,
+    is_path_inside,
     is_symlink_or_junction,
     keep_awake,
     path_key,
     plausible_ts,
+    real_ts,
+    same_inode,
     set_file_time,
     to_long_path,
 )
@@ -42,19 +51,10 @@ from utils import replace_with_retry
 log = logging.getLogger("photo_sorter.organizer.executor")
 
 _COPY_CHUNK_SIZE = 1024 * 1024  # 1 МиБ
+_PART_PREFIX, _PART_SUFFIX = ".sorter.", ".part"
 
-_HARDLINK_FALLBACK_ERRNOS: frozenset[int] = frozenset(
-    e
-    for e in (
-        errno.EXDEV,
-        errno.EPERM,
-        errno.EOPNOTSUPP,
-        errno.EMLINK,
-        getattr(errno, "ENOTSUP", None),
-    )
-    if e is not None
-)
-_HARDLINK_FALLBACK_WINERRORS: frozenset[int] = frozenset({1, 17, 50, 1142})
+# Получает пары (прежнее место, новое место); True — записал
+MovedCallback = Callable[[list[tuple[str, str]]], bool]
 
 
 @dataclass
@@ -87,21 +87,54 @@ class ExecutionResult:
         }
 
 
+class MovedPairs:
+    """Порциями сообщает, куда переехали файлы: сбой теряет последние секунды, а не весь список."""
+
+    MIN_PAUSE_SEC = 2.0
+
+    def __init__(self, send: MovedCallback | None) -> None:
+        self._send = send
+        self._pairs: list[tuple[str, str]] = []
+        self._next_at = 0.0
+
+    def add(self, old_path: str, new_path: str) -> None:
+        if self._send is None:
+            return
+        self._pairs.append((old_path, new_path))
+        if time.monotonic() >= self._next_at:
+            self.flush()
+
+    def flush(self) -> str | None:
+        """Отдаёт накопленное. Если записать не вышло, хранит его до следующего раза и возвращает предупреждение."""
+        if self._send is None or not self._pairs:
+            return None
+        started = time.monotonic()
+        try:
+            saved = self._send(list(self._pairs))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Новые места файлов не записались: %s", exc)
+            saved = False
+        # Каждая запись читает базу скачивания целиком: пусть занимает не больше 5% времени переноса
+        now = time.monotonic()
+        self._next_at = now + max(self.MIN_PAUSE_SEC, 20 * (now - started))
+        if saved:
+            self._pairs.clear()
+            return None
+        return (
+            f"Не удалось записать в базу скачивания новые места файлов ({len(self._pairs)}). "
+            "Сами файлы целы, но «Проверка скачанных файлов» может назвать их пропавшими"
+        )
+
+
 def _should_fallback_hardlink_to_copy(
     exc: OSError,
     *,
     source_dir: str = "",
     target_dir: str = "",
 ) -> bool:
-    winerr = getattr(exc, "winerror", None)
-    if winerr is not None and int(winerr) in _HARDLINK_FALLBACK_WINERRORS:
+    if links_unsupported(exc):
         return True
-    err_no = getattr(exc, "errno", None)
-    if err_no is not None and int(err_no) in _HARDLINK_FALLBACK_ERRNOS:
-        return True
-    is_access_denied = (winerr is not None and int(winerr) == 5) or (
-        err_no is not None and int(err_no) == errno.EACCES
-    )
+    is_access_denied = getattr(exc, "winerror", None) == 5 or exc.errno == errno.EACCES
     if is_access_denied and source_dir and target_dir:
         supported, _reason = check_hardlink_support(source_dir, target_dir)
         return not supported
@@ -115,6 +148,33 @@ def _remove_part_quietly(part_path: str) -> None:
             os.unlink(lp)
     except OSError as exc:
         log.debug("Failed to cleanup temp file %s: %s", part_path, exc)
+
+
+def remove_stale_parts(file_path: str, root: str) -> None:
+    """Убирает рядом с файлом недописанные копии: программа закрылась на нём, а исходник цел."""
+    folder = os.path.dirname(file_path)
+    if not is_path_inside(folder, root):
+        return
+    try:
+        with os.scandir(to_long_path(folder)) as entries:
+            parts = [
+                e.path
+                for e in entries
+                if e.name.startswith(_PART_PREFIX) and e.name.endswith(_PART_SUFFIX)
+            ]
+    except OSError:
+        return
+    for part_path in parts:
+        _remove_part_quietly(part_path)
+
+
+def _keep_mode_and_date(src_lp: str, part_lp: str) -> None:
+    """mkstemp создаёт файл «только для владельца» и с сегодняшней датой, а копия должна быть как исходник."""
+    with suppress(OSError, OverflowError, ValueError):
+        st = os.stat(src_lp)
+        os.utime(part_lp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        if not IS_WINDOWS:  # на Windows режим — это «только чтение», такую копию потом не удалить
+            os.chmod(part_lp, (stat.S_IMODE(st.st_mode) & 0o777) | 0o600)
 
 
 def _atomic_copy_and_hash(
@@ -131,8 +191,8 @@ def _atomic_copy_and_hash(
 
     fd, part_path = tempfile.mkstemp(
         dir=to_long_path(dst_parent),
-        prefix=".sorter.",
-        suffix=".part",
+        prefix=_PART_PREFIX,
+        suffix=_PART_SUFFIX,
     )
     part_lp = to_long_path(part_path)
     hasher = hashlib.sha256()
@@ -148,6 +208,8 @@ def _atomic_copy_and_hash(
                 hasher.update(chunk)
                 wf.write(chunk)
             wf.flush()
+            if expected_sha256 is not None:
+                os.fsync(wf.fileno())  # перенос: исходник удалим, копия обязана быть уже на диске
 
         copied_sha = hasher.hexdigest()
         if expected_sha256 is not None:
@@ -163,6 +225,7 @@ def _atomic_copy_and_hash(
                     f"{src_path} -> {dst_path}"
                 )
 
+        _keep_mode_and_date(src_lp, part_lp)
         replace_with_retry(part_lp, dst_lp)
         return copied_sha
     except BaseException:
@@ -228,7 +291,10 @@ def _build_media_lookup(
             "size": int(row.get("size") or 0),
             "mtime_ns": int(row.get("mtime_ns") or 0),
             "sha256": str(row.get("sha256") or ""),
-            "shot_ts": float(row["shot_ts"]) if row.get("shot_ts") is not None else None,
+            "shot_ts": real_ts(
+                float(row["shot_ts"]) if row.get("shot_ts") is not None else None,
+                str(row.get("date_source") or ""),
+            ),
         }
     if extra_shot_ts:
         for mid, ts in extra_shot_ts.items():
@@ -303,6 +369,11 @@ def _move_file_safely(
     try:
         os.unlink(src_lp)
     except BaseException:
+        if not os.path.lexists(src_lp):
+            # Ошибка удаления, но исходника уже нет (сетевой диск, другая программа): копия — единственная
+            if os.path.isdir(to_long_path(os.path.dirname(src_path))):
+                return
+            raise
         try:
             os.unlink(dst_lp)
         except OSError as cleanup_exc:
@@ -313,6 +384,43 @@ def _move_file_safely(
                 cleanup_exc,
             )
         raise
+
+
+def moved_before_crash(op: dict[str, Any]) -> bool:
+    """Перенос прошёл, но программа не успела записать done: исходника нет, в целевой папке тот же файл."""
+    sha = str(op.get("src_sha256") or "")
+    dst_path = str(op["dst_path"])
+    if not sha or os.path.lexists(to_long_path(str(op["src_path"]))):
+        return False
+    try:
+        st = os.lstat(to_long_path(dst_path))
+        return (
+            stat.S_ISREG(st.st_mode)
+            and not is_symlink_or_junction(dst_path, st)
+            and compute_sha256(dst_path) == sha
+        )
+    except OSError:
+        return False
+
+
+def copied_before_crash(op: dict[str, Any]) -> str:
+    """Копия готова, но программа не успела это записать: SHA-256, если в целевой папке такой же файл, иначе ''."""
+    src_path, dst_path = str(op["src_path"]), str(op["dst_path"])
+    try:
+        src_st = os.lstat(to_long_path(src_path))
+        dst_st = os.lstat(to_long_path(dst_path))
+        if (
+            not stat.S_ISREG(src_st.st_mode)
+            or not stat.S_ISREG(dst_st.st_mode)
+            or is_symlink_or_junction(dst_path, dst_st)
+            or same_inode(src_st, dst_st)
+            or src_st.st_size != dst_st.st_size
+        ):
+            return ""
+        sha = compute_sha256(dst_path)
+        return sha if compute_sha256(src_path) == sha else ""
+    except OSError:
+        return ""
 
 
 def _check_free_space_for_ops(
@@ -358,8 +466,10 @@ def _execute_run_operations(
     run_id: int,
     *,
     extra_shot_ts: dict[int, float | None] | None = None,
+    resumed: bool = False,
     stop_event: threading.Event | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    moved_cb: MovedCallback | None = None,
 ) -> ExecutionResult:
     run = state.get_sort_run(run_id)
     if run is None:
@@ -375,10 +485,11 @@ def _execute_run_operations(
     all_ops = state.list_run_operations(run_id)
     total_ops = len(all_ops)
     pending_ops = [op for op in all_ops if op["status"] == "pending"]
-    failed_media_ids: set[int] = {
-        int(op["media_id"])
-        for op in all_ops
-        if op["status"] == "failed" and op.get("media_id") is not None
+    # Операции идут по порядку: на первой из оставшихся программа и закрылась в прошлый раз
+    interrupted_id = int(pending_ops[0]["id"]) if resumed and pending_ops else None
+    # По пути, а не по media_id: «Сбросить индекс» обнуляет media_id в журнале
+    failed_sources: set[str] = {
+        path_key(str(op["src_path"])) for op in all_ops if op["status"] == "failed"
     }
     errors: list[str] = [
         str(op["error"]) for op in all_ops if op["status"] == "failed" and op.get("error")
@@ -419,6 +530,37 @@ def _execute_run_operations(
     source_real = path_key(os.path.realpath(to_long_path(source_dir)))
     target_real = path_key(os.path.realpath(to_long_path(target_dir)))
 
+    moved = MovedPairs(moved_cb)
+    if resumed and moved_cb is not None:
+        # Последняя порция переездов могла пропасть при сбое: сообщаем о перенесённых ещё раз
+        for op in all_ops:
+            if op["status"] == "done" and op["op_type"] == "move":
+                if not os.path.lexists(to_long_path(str(op["src_path"]))):
+                    moved.add(str(op["src_path"]), str(op["dst_path"]))
+
+    def _apply_dates(dst_path: str, shot_ts: float | None, *, own_file: bool = True) -> None:
+        """Дата съёмки — файлу (жёсткой ссылке нельзя: изменится и исходник) и папкам над ним."""
+        if not preserve_dates or shot_ts is None:
+            return
+        if own_file:
+            set_file_time(dst_path, shot_ts, created=shot_ts)
+        _record_folder_dates(
+            folder_bounds,
+            dst_path,
+            target_dir,
+            source_dir,
+            shot_ts,
+            target_real=target_real,
+            source_real=source_real,
+            target_key=target_key,
+            source_key=source_key,
+        )
+
+    def _record_move(op_id: int, src_path: str, dst_path: str, shot_ts: float | None) -> None:
+        _apply_dates(dst_path, shot_ts)
+        state.update_operation_status(op_id, "done", dst_inode=_stat_inode_str(dst_path))
+        moved.add(src_path, dst_path)
+
     try:
         with keep_awake():
             for op in pending_ops:
@@ -447,7 +589,7 @@ def _execute_run_operations(
                             f"Исходный путь выходит за пределы исходной папки: {src_path}"
                         )
 
-                    if op_type == "move" and media_id is not None and media_id in failed_media_ids:
+                    if op_type == "move" and path_key(src_path) in failed_sources:
                         raise RuntimeError(
                             "Перемещение пропущено из-за ошибки предыдущей операции для этого файла"
                         )
@@ -456,6 +598,12 @@ def _execute_run_operations(
                     try:
                         src_st = os.lstat(src_lp)
                     except FileNotFoundError as exc:
+                        if op_type == "move" and moved_before_crash(op):
+                            _record_move(op_id, src_path, dst_path, shot_ts)
+                            done_live += 1
+                            processed += 1
+                            _emit_progress(op_type, dst_path)
+                            continue
                         raise FileNotFoundError(f"Исходный файл не найден: {src_path}") from exc
                     if is_symlink_or_junction(src_path, src_st) or not stat.S_ISREG(src_st.st_mode):
                         raise OSError(
@@ -466,50 +614,23 @@ def _execute_run_operations(
                     os.makedirs(to_long_path(dst_parent), exist_ok=True)
                     dst_lp = to_long_path(dst_path)
 
-                    if op_type == "hardlink":
-                        src_sha = _get_or_compute_sha256(
-                            state,
-                            media_id,
-                            src_path,
-                            src_st,
-                            sha_cache,
-                            media_lookup,
-                            stop_event=stop_event,
-                        )
-                        fallback_note = ""
-                        fell_back_to_copy = False
-                        if os.path.lexists(dst_lp):
-                            existing_st = os.lstat(dst_lp)
-                            if (
-                                not is_symlink_or_junction(dst_path, existing_st)
-                                and stat.S_ISREG(existing_st.st_mode)
-                                and existing_st.st_dev == src_st.st_dev
-                                and existing_st.st_ino == src_st.st_ino
-                            ):
-                                dst_inode = f"{existing_st.st_dev}:{existing_st.st_ino}"
-                                if preserve_dates and shot_ts is not None:
-                                    _record_folder_dates(
-                                        folder_bounds,
-                                        dst_path,
-                                        target_dir,
-                                        source_dir,
-                                        shot_ts,
-                                        target_real=target_real,
-                                        source_real=source_real,
-                                        target_key=target_key,
-                                        source_key=source_key,
-                                    )
-                                state.update_operation_status(
-                                    op_id, "done", src_sha256=src_sha, dst_inode=dst_inode
-                                )
-                                done_live += 1
-                                processed += 1
-                                _emit_progress(op_type, dst_path)
-                                continue
-                            raise FileExistsError(f"Целевой файл уже существует: {dst_path}")
+                    already_there = os.path.lexists(dst_lp)
+                    # Готовая копия, которую прошлый запуск не успел записать в журнал
+                    crash_sha = copied_before_crash(op) if already_there and op_id == interrupted_id else ""
+                    if (
+                        already_there
+                        and not crash_sha
+                        and not (op_type == "hardlink" and same_inode(os.lstat(dst_lp), src_st))
+                    ):
+                        raise FileExistsError(f"Целевой файл уже существует: {dst_path}")
 
+                    if op_type == "hardlink":
+                        # Ссылка — тот же файл: читать его ради контрольной суммы незачем
+                        copied_sha = crash_sha
+                        fallback_note = "fallback:copy" if crash_sha else ""
                         try:
-                            os.link(src_lp, dst_lp)
+                            if not already_there:
+                                os.link(src_lp, dst_lp)
                         except OSError as link_exc:
                             if not _should_fallback_hardlink_to_copy(
                                 link_exc, source_dir=source_dir, target_dir=target_dir
@@ -540,67 +661,35 @@ def _execute_run_operations(
                             copied_sha = _atomic_copy_and_hash(
                                 src_path, dst_path, stop_event=stop_event
                             )
-                            src_sha = copied_sha
                             if media_id is not None:
                                 sha_cache[media_id] = copied_sha
                                 state.update_media_sha256(media_id, copied_sha)
-                            fell_back_to_copy = True
                             fallback_note = f"fallback:copy ({link_exc.strerror or link_exc})"
 
-                        if preserve_dates and shot_ts is not None:
-                            if fell_back_to_copy:
-                                set_file_time(dst_path, shot_ts, created=shot_ts)
-                            _record_folder_dates(
-                                folder_bounds,
-                                dst_path,
-                                target_dir,
-                                source_dir,
-                                shot_ts,
-                                target_real=target_real,
-                                source_real=source_real,
-                                target_key=target_key,
-                                source_key=source_key,
-                            )
-
-                        dst_inode = _stat_inode_str(dst_path)
+                        _apply_dates(dst_path, shot_ts, own_file=bool(fallback_note))
                         state.update_operation_status(
                             op_id,
                             "done",
-                            src_sha256=src_sha,
-                            dst_inode=dst_inode,
+                            src_sha256=copied_sha,
+                            dst_inode=_stat_inode_str(dst_path),
                             error=fallback_note,
                         )
 
                     elif op_type == "copy":
-                        if os.path.lexists(dst_lp):
-                            raise FileExistsError(f"Целевой файл уже существует: {dst_path}")
-                        copied_sha = _atomic_copy_and_hash(
+                        copied_sha = crash_sha or _atomic_copy_and_hash(
                             src_path, dst_path, stop_event=stop_event
                         )
                         if media_id is not None:
                             sha_cache[media_id] = copied_sha
                             state.update_media_sha256(media_id, copied_sha)
-                        if preserve_dates and shot_ts is not None:
-                            set_file_time(dst_path, shot_ts, created=shot_ts)
-                            _record_folder_dates(
-                                folder_bounds,
-                                dst_path,
-                                target_dir,
-                                source_dir,
-                                shot_ts,
-                                target_real=target_real,
-                                source_real=source_real,
-                                target_key=target_key,
-                                source_key=source_key,
-                            )
-                        dst_inode = _stat_inode_str(dst_path)
+                        _apply_dates(dst_path, shot_ts)
                         state.update_operation_status(
-                            op_id, "done", src_sha256=copied_sha, dst_inode=dst_inode
+                            op_id, "done", src_sha256=copied_sha, dst_inode=_stat_inode_str(dst_path)
                         )
 
                     elif op_type == "move":
-                        if os.path.lexists(dst_lp):
-                            raise FileExistsError(f"Целевой файл уже существует: {dst_path}")
+                        if crash_sha:
+                            os.unlink(dst_lp)  # сбой между копией и удалением исходника: переносим заново
                         src_sha = _get_or_compute_sha256(
                             state,
                             media_id,
@@ -610,24 +699,13 @@ def _execute_run_operations(
                             media_lookup,
                             stop_event=stop_event,
                         )
-                        _move_file_safely(src_path, dst_path, src_sha, stop_event=stop_event)
-                        if preserve_dates and shot_ts is not None:
-                            set_file_time(dst_path, shot_ts, created=shot_ts)
-                            _record_folder_dates(
-                                folder_bounds,
-                                dst_path,
-                                target_dir,
-                                source_dir,
-                                shot_ts,
-                                target_real=target_real,
-                                source_real=source_real,
-                                target_key=target_key,
-                                source_key=source_key,
-                            )
-                        dst_inode = _stat_inode_str(dst_path)
+                        # Намерение — в журнал до переноса: после сбоя видно, что файл уже в целевой папке,
+                        # а откат вернёт файлу его прежнюю дату изменения
                         state.update_operation_status(
-                            op_id, "done", src_sha256=src_sha, dst_inode=dst_inode
+                            op_id, "pending", src_sha256=src_sha, src_mtime_ns=int(src_st.st_mtime_ns)
                         )
+                        _move_file_safely(src_path, dst_path, src_sha, stop_event=stop_event)
+                        _record_move(op_id, src_path, dst_path, shot_ts)
 
                     else:
                         raise ValueError(f"Неизвестный тип операции: {op_type!r}")
@@ -642,15 +720,21 @@ def _execute_run_operations(
                 except Exception as exc:  # noqa: BLE001
                     if is_fatal_storage_error(exc):
                         raise
+                    for folder in (source_dir, target_dir):
+                        if not os.path.isdir(to_long_path(folder)):
+                            raise RuntimeError(f"Папка недоступна (диск отключён?): {folder}") from exc
                     err_msg = f"{os.path.basename(src_path)}: {exc}"
                     log.warning("Sort op #%d failed (%s -> %s): %s", op_id, src_path, dst_path, exc)
                     errors.append(err_msg)
-                    if media_id is not None:
-                        failed_media_ids.add(media_id)
+                    failed_sources.add(path_key(src_path))
                     state.update_operation_status(op_id, "failed", error=err_msg)
                     failed_live += 1
                     processed += 1
                     _emit_progress(op_type, dst_path, error_text=err_msg)
+
+        lost_places = moved.flush()
+        if lost_places:
+            warnings.append(lost_places)
 
         if preserve_dates and folder_bounds:
             safe_folder_dates = [
@@ -704,6 +788,7 @@ def _execute_run_operations(
         )
     finally:
         if not finalized:
+            moved.flush()
             try:
                 state.refresh_sort_run_counts(run_id, status="partial", finished=True)
             except Exception as fin_exc:  # noqa: BLE001
@@ -721,8 +806,12 @@ def execute_sort_plan(
     allow_move: bool = False,
     stop_event: threading.Event | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    moved_cb: MovedCallback | None = None,
 ) -> ExecutionResult:
-    """Создаёт журнал sort_run в SQLite и выполняет все запланированные операции."""
+    """Создаёт журнал sort_run в SQLite и выполняет все запланированные операции.
+
+    moved_cb получает порции пар (прежний путь, новый путь) перенесённых файлов.
+    """
     has_move = plan.effective_mode == "move" or any(op.op_type == "move" for op in plan.ops)
     if has_move and not allow_move:
         raise ValueError(
@@ -730,13 +819,10 @@ def execute_sort_plan(
             "подтверждения allow_move=True"
         )
 
-    if not plan.enough_space:
-        raise RuntimeError(
-            f"Недостаточно свободного места на диске: требуется {human_bytes(plan.required_bytes)} "
-            f"(+100 МБ запас), доступно {human_bytes(plan.free_bytes)}"
-        )
-
     _validate_source_and_target(plan.source_dir, plan.target_dir)
+    switched = confirm_hardlinks(plan)
+    if not plan.enough_space:
+        raise RuntimeError(not_enough_space_text(plan))
 
     options_dict = (
         plan.options.to_dict()
@@ -772,13 +858,17 @@ def execute_sort_plan(
     )
 
     extra_shot_ts = {op.media_id: op.shot_ts for op in plan.ops}
-    return _execute_run_operations(
+    result = _execute_run_operations(
         state,
         run_id,
         extra_shot_ts=extra_shot_ts,
         stop_event=stop_event,
         progress_cb=progress_cb,
+        moved_cb=moved_cb,
     )
+    if switched:
+        result.warnings.insert(0, switched)
+    return result
 
 
 def resume_sort_run(
@@ -788,6 +878,7 @@ def resume_sort_run(
     allow_move: bool = False,
     stop_event: threading.Event | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    moved_cb: MovedCallback | None = None,
 ) -> ExecutionResult:
     """Продолжает выполнение незавершённых ('pending') операций прерванного запуска."""
     run = state.get_sort_run(run_id)
@@ -815,6 +906,7 @@ def resume_sort_run(
     source_dir, target_dir = _validate_source_and_target(
         str(run["source_dir"]), str(run["target_dir"])
     )
+    remove_stale_parts(str(pending_ops[0]["dst_path"]), target_dir)
     _check_free_space_for_ops(source_dir, target_dir, pending_ops)
 
     state.refresh_sort_run_counts(run_id, status="running", finished=False)
@@ -822,6 +914,8 @@ def resume_sort_run(
         state,
         run_id,
         extra_shot_ts=None,
+        resumed=True,
         stop_event=stop_event,
         progress_cb=progress_cb,
+        moved_cb=moved_cb,
     )

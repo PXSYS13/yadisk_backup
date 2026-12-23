@@ -215,6 +215,13 @@ def _row(**kw):
     (_row(listed_at=None, error="Нет связи с Яндексом"), {"running": True}, {}, "paused", "Нет связи с Яндексом"),
     (_row(pending=5, done=5, error="Яндекс попросил проверку на робота"), {"running": True}, {}, "waiting",
      "Ждут Яндекса: 5 файлов. Яндекс попросил проверку на робота"),
+    # Список пришёл не целиком: скачиванию это не мешает, но «все файлы скачаны» — неправда
+    (_row(done=10, error=f"{pd.SHORT_LIST}: не хватает примерно 4"), None, {}, "done_partial",
+     "не хватает примерно 4. Нажмите «Проверить новые файлы»"),
+    (_row(done=8, failed=2, error=f"{pd.SHORT_LIST}: не хватает примерно 4"), None, {}, "done_partial",
+     "не скачались: 2 файла. Яндекс отдал список файлов не целиком"),
+    (_row(pending=5, done=5, error=f"{pd.SHORT_LIST}: не хватает примерно 4"), {"running": True}, {},
+     "downloading", "Скачиваю"),
 ])
 def test_link_states_are_told_in_plain_words(row, task, meta, state, words):
     st = webapp.links.build_links_status([row], meta, task, 1000.0, "/dl/_ссылки")

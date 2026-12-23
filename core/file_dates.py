@@ -71,6 +71,25 @@ def plausible(ts, now: float | None = None) -> float | None:
     return value
 
 
+def untouched_copy(local_path: str, dated: float | None, downloaded_at: str | None) -> bool:
+    """На месте лежит копия, которую записала программа, и с тех пор её никто не менял.
+
+    У нетронутой копии — дата, которую мы ей поставили (dated), а без неё — дата самого скачивания:
+    она чуть раньше отметки в базе. Другая дата — правка человека, его файл в новой папке скачивания
+    или файл, который переложила сюда сортировка.
+    """
+    try:
+        mtime = os.stat(to_long_path(local_path)).st_mtime
+    except OSError:
+        return False
+    # FAT хранит местное время: после перевода часов дата сдвигается ровно на час
+    if dated is not None:
+        off = abs(mtime - dated)
+        return off <= TOLERANCE_SEC or abs(off - DOWNLOAD_SLACK_SEC) <= TOLERANCE_SEC
+    done = utc_ts(downloaded_at)
+    return done is not None and -DOWNLOAD_SLACK_SEC - 60.0 <= mtime - done <= 60.0
+
+
 _WIN_EPOCH_DIFF = 11_644_473_600.0  # секунд между 01.01.1601 и 01.01.1970 UTC
 
 

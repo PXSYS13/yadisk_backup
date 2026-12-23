@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import logging
 import os
 import stat
-import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from sorter.organizer.executor import (
+    MovedCallback,
+    MovedPairs,
+    _atomic_copy_and_hash,
+    copied_before_crash,
+    moved_before_crash,
+    remove_stale_parts,
+)
 from sorter.state import SorterState
 from sorter.utils import (
     CancelledError,
@@ -22,14 +28,14 @@ from sorter.utils import (
     is_path_inside,
     is_symlink_or_junction,
     path_key,
+    same_content,
+    same_inode,
     to_long_path,
     validate_dir_safe,
 )
 from utils import replace_with_retry
 
 log = logging.getLogger("photo_sorter.organizer.rollback")
-
-_RESTORE_CHUNK_SIZE = 1024 * 1024  # 1 МиБ
 
 
 @dataclass
@@ -58,13 +64,13 @@ class RollbackResult:
         }
 
 
-def _remove_part_quietly(part_path: str) -> None:
-    try:
-        lp = to_long_path(part_path)
-        if os.path.lexists(lp):
-            os.unlink(lp)
-    except OSError as exc:
-        log.debug("Failed to cleanup temp restore file %s: %s", part_path, exc)
+class FolderGoneError(RuntimeError):
+    """Папка пропала посреди отката: отсутствие файлов в ней ничего не значит."""
+
+
+def _require_dir(folder: str) -> None:
+    if not os.path.isdir(to_long_path(folder)):
+        raise FolderGoneError(f"Папка недоступна (диск отключён?): {folder}")
 
 
 def _restore_moved_file(
@@ -92,41 +98,8 @@ def _restore_moved_file(
             if exc.errno != errno.EXDEV and winerr != 17:
                 raise
 
-    # Межтомовое восстановление: потоковая копия в случайный .part + сверка SHA-256 + replace + unlink dst
-    fd, part_path = tempfile.mkstemp(
-        dir=to_long_path(src_parent),
-        prefix=".sorter.",
-        suffix=".part",
-    )
-    part_lp = to_long_path(part_path)
-    hasher = hashlib.sha256()
-    try:
-        with open(dst_lp, "rb") as rf, os.fdopen(fd, "wb") as wf:
-            fd = -1
-            while True:
-                if stop_event is not None and stop_event.is_set():
-                    raise CancelledError("Откат остановлен пользователем")
-                chunk = rf.read(_RESTORE_CHUNK_SIZE)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                wf.write(chunk)
-            wf.flush()
-        actual_sha = hasher.hexdigest()
-        if actual_sha != expected_sha256:
-            raise OSError("Контрольная сумма SHA-256 не совпала при возврате файла")
-        written_sha = compute_sha256(part_path, stop_event=stop_event)
-        if written_sha != expected_sha256:
-            raise OSError("Контрольная сумма SHA-256 временного файла не совпала при возврате")
-        replace_with_retry(part_lp, src_lp)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        _remove_part_quietly(part_path)
-        raise
+    # Межтомовое восстановление: копия через .part со сверкой SHA-256, затем удаление из целевой папки
+    _atomic_copy_and_hash(dst_path, src_path, expected_sha256=expected_sha256, stop_event=stop_event)
     try:
         os.unlink(dst_lp)
     except FileNotFoundError:
@@ -143,6 +116,34 @@ def _restore_moved_file(
                     cleanup_exc,
                 )
         raise
+
+
+def _restore_mtime(state: SorterState, op: dict[str, Any], src_path: str) -> None:
+    """Возвращает файлу дату изменения, которая была до переноса."""
+    mtime_ns = int(op.get("src_mtime_ns") or 0)
+    if not mtime_ns:  # запуск прошлой версии: дату помнит только прошлое сканирование
+        media = state.get_media_by_path_key(path_key(src_path))
+        if media is not None and int(media["size"]) == int(op.get("src_size") or 0):
+            mtime_ns = int(media["mtime_ns"])
+    if not mtime_ns:
+        return
+    try:
+        os.utime(to_long_path(src_path), ns=(mtime_ns, mtime_ns))
+    except (OSError, OverflowError, ValueError) as exc:
+        log.debug("Не удалось вернуть дату %s: %s", src_path, exc)
+
+
+def _interrupted_op(op: dict[str, Any]) -> dict[str, Any] | None:
+    """Операция, на которой программа закрылась: файл уже в целевой папке, а в журнале она не выполнена."""
+    if op["op_type"] == "hardlink":
+        try:
+            src_st = os.lstat(to_long_path(str(op["src_path"])))
+            if same_inode(src_st, os.lstat(to_long_path(str(op["dst_path"])))):
+                return op
+        except OSError:
+            return None
+    sha = copied_before_crash(op)
+    return {**op, "op_type": "copy", "src_sha256": sha} if sha else None
 
 
 def _collect_parent_dirs(dst_path: str, target_dir: str, out_dirs: dict[str, str]) -> None:
@@ -191,8 +192,12 @@ def rollback_sort_run(
     *,
     stop_event: threading.Event | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    moved_cb: MovedCallback | None = None,
 ) -> RollbackResult:
-    """Безопасно откатывает выполненные операции запуска в обратном порядке (id DESC)."""
+    """Безопасно откатывает выполненные операции запуска в обратном порядке (id DESC).
+
+    moved_cb получает порции пар (путь в целевой папке, прежний путь) возвращённых файлов.
+    """
     run = state.get_sort_run(run_id)
     if run is None:
         raise ValueError(f"Запуск сортировки #{run_id} не найден")
@@ -200,8 +205,19 @@ def rollback_sort_run(
     source_dir = validate_dir_safe(str(run["source_dir"]), label="исходная папка")
     target_dir = validate_dir_safe(str(run["target_dir"]), label="целевая папка")
 
-    done_ops = state.list_run_operations(run_id, status="done")
+    all_ops = state.list_run_operations(run_id)
+    done_ops = [
+        op
+        for op in all_ops
+        if op["status"] == "done"
+        or (op["status"] in ("pending", "failed") and op["op_type"] == "move" and moved_before_crash(op))
+    ]
     done_ops.reverse()  # Строго обратный порядок (id DESC)
+    # Операции выполнялись по порядку, значит сбой застал первую из оставшихся
+    first_pending = next((op for op in all_ops if op["status"] == "pending"), None)
+    interrupted = _interrupted_op(first_pending) if first_pending is not None else None
+    if interrupted is not None:
+        done_ops.insert(0, interrupted)
 
     has_move_ops = str(run.get("effective_mode") or "") == "move" or any(
         str(op.get("op_type") or "") == "move" for op in done_ops
@@ -221,6 +237,21 @@ def rollback_sort_run(
     finalized = False
 
     total = len(done_ops)
+
+    if first_pending is not None:
+        remove_stale_parts(str(first_pending["dst_path"]), target_dir)
+        _collect_parent_dirs(str(first_pending["dst_path"]), target_dir, candidate_dirs)
+    last_move = next((op for op in done_ops if op["op_type"] == "move"), None)
+    if last_move is not None:  # прошлый откат мог прерваться, возвращая этот файл
+        remove_stale_parts(str(last_move["src_path"]), source_dir)
+
+    moved = MovedPairs(moved_cb)
+    if moved_cb is not None:
+        # Прерванный откат мог не успеть сообщить о последних возвращённых файлах: повторяем
+        for op in all_ops:
+            if op["status"] == "rolled_back" and op["op_type"] == "move":
+                if os.path.lexists(to_long_path(str(op["src_path"]))):
+                    moved.add(str(op["dst_path"]), str(op["src_path"]))
 
     def _emit_progress(idx: int, dst_path: str) -> None:
         if progress_cb is None:
@@ -280,6 +311,7 @@ def rollback_sort_run(
                     try:
                         dst_st = os.lstat(dst_lp)
                     except FileNotFoundError:
+                        _require_dir(target_dir)
                         already_missing += 1
                         state.update_operation_status(op_id, "rolled_back")
                         _emit_progress(idx, dst_path)
@@ -360,24 +392,14 @@ def rollback_sort_run(
                         and src_st.st_nlink >= 2
                         and dst_st.st_nlink >= 2
                     )
-                    if not same_hardlink:
-                        if not expected_sha:
-                            skipped_modified += 1
-                            warnings.append(
-                                f"Не удалось подтвердить целостность копии исходника, файл сохранён: "
-                                f"{dst_path}"
-                            )
-                            _emit_progress(idx, dst_path)
-                            continue
-                        dst_sha = compute_sha256(dst_path, stop_event=stop_event)
-                        src_sha = compute_sha256(src_path, stop_event=stop_event)
-                        if dst_sha != expected_sha or src_sha != expected_sha:
-                            skipped_modified += 1
-                            warnings.append(
-                                f"Файл или исходник изменён после сортировки, сохранён: {dst_path}"
-                            )
-                            _emit_progress(idx, dst_path)
-                            continue
+                    # Связь разорвана (исходник пересохранили): удаляем, только если содержимое то же самое
+                    if not same_hardlink and not same_content(src_path, dst_path, stop_event=stop_event):
+                        skipped_modified += 1
+                        warnings.append(
+                            f"Файл или исходник изменён после сортировки, сохранён: {dst_path}"
+                        )
+                        _emit_progress(idx, dst_path)
+                        continue
 
                     os.unlink(dst_lp)
                     state.update_operation_status(op_id, "rolled_back")
@@ -387,6 +409,7 @@ def rollback_sort_run(
                     try:
                         dst_st = os.lstat(dst_lp)
                     except FileNotFoundError:
+                        _require_dir(target_dir)
                         already_missing += 1
                         state.update_operation_status(op_id, "rolled_back")
                         _emit_progress(idx, dst_path)
@@ -484,6 +507,7 @@ def rollback_sort_run(
                     try:
                         dst_st = os.lstat(dst_lp)
                     except FileNotFoundError:
+                        _require_dir(target_dir)
                         if not os.path.lexists(src_lp):
                             failed += 1
                             warnings.append(
@@ -493,6 +517,7 @@ def rollback_sort_run(
                         else:
                             already_missing += 1
                             state.update_operation_status(op_id, "rolled_back")
+                            moved.add(dst_path, src_path)
                         _emit_progress(idx, dst_path)
                         continue
 
@@ -522,15 +547,19 @@ def rollback_sort_run(
                         continue
 
                     if os.path.lexists(src_lp):
-                        skipped_modified += 1
-                        warnings.append(
-                            f"По исходному пути уже существует файл, возврат пропущен: {src_path}"
-                        )
-                        _emit_progress(idx, dst_path)
-                        continue
-
-                    _restore_moved_file(dst_path, src_path, expected_sha, stop_event=stop_event)
+                        if not copied_before_crash(op):
+                            skipped_modified += 1
+                            warnings.append(
+                                f"По исходному пути уже существует файл, возврат пропущен: {src_path}"
+                            )
+                            _emit_progress(idx, dst_path)
+                            continue
+                        os.unlink(dst_lp)  # прошлый откат уже вернул файл и прервался, осталась лишняя копия
+                    else:
+                        _restore_moved_file(dst_path, src_path, expected_sha, stop_event=stop_event)
+                    _restore_mtime(state, op, src_path)
                     state.update_operation_status(op_id, "rolled_back")
+                    moved.add(dst_path, src_path)
                     reverted += 1
 
                 else:
@@ -542,7 +571,7 @@ def rollback_sort_run(
                 warnings.append("Откат остановлен пользователем во время проверки файла")
                 break
             except Exception as exc:  # noqa: BLE001
-                if is_fatal_storage_error(exc):
+                if is_fatal_storage_error(exc) or isinstance(exc, FolderGoneError):
                     raise
                 failed += 1
                 msg = f"Ошибка отката {dst_path}: {exc}"
@@ -551,6 +580,9 @@ def rollback_sort_run(
 
             _emit_progress(idx, dst_path)
 
+        lost_places = moved.flush()
+        if lost_places:
+            warnings.append(lost_places)
         removed_dirs = _prune_empty_dirs(candidate_dirs, target_dir)
 
         final_status = (
@@ -573,6 +605,7 @@ def rollback_sort_run(
         )
     finally:
         if not finalized:
+            moved.flush()
             try:
                 state.refresh_sort_run_counts(run_id, status="partial", finished=True)
             except Exception as fin_exc:  # noqa: BLE001

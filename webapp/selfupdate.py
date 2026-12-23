@@ -89,6 +89,7 @@ RESTART_CODE = 75
 RESTART_ENV = "YADISK_RESTART_CODE"
 RESTART_DELAY_SEC = 2.5  # интерфейс успевает показать «Перезапускаю программу»
 EXIT_FALLBACK_SEC = 20  # сервер так и не остановился (завис запрос) — выходим жёстко
+AUTO_EVERY_SEC = 10 * 60  # как часто автообновление смотрит, не освободилась ли программа
 MARKER_NAME = "update_restart.json"  # в logs/: новая версия узнаёт, что её только что поставили
 MARKER_FRESH_SEC = 15 * 60
 UPDATED_SHOW_SEC = 10 * 60
@@ -126,6 +127,7 @@ _restart_timer: threading.Timer | None = None  # отложенный вызов
 _fallback: threading.Timer | None = None  # жёсткий выход, если сервер не остановился сам
 # Версия, которую автообновление уже пробовало поставить в этом запуске (чтобы не крутить в цикле)
 _auto_attempted_version: str | None = None
+_auto_stop: threading.Event | None = None  # остановить поток автообновления (start_auto_install)
 
 
 # ── Обёртки над selfupdate_pkg, учитывающие monkeypatch атрибутов webapp.selfupdate ──
@@ -452,13 +454,17 @@ def _hard_exit() -> None:
     os._exit(RESTART_CODE)
 
 
-def cancel_timers() -> None:
-    """Отменяет таймеры автоперезапуска и жёсткого выхода при остановке сервера."""
+def cancel_timers(keep_exit: bool = False) -> None:
+    """Отменяет таймеры автоперезапуска и жёсткого выхода при остановке сервера.
+
+    keep_exit — сервер остановлен ради новой версии, и жёсткий выход ещё нужен: открытое окно
+    «Выбрать папку» держит свой поток, и без таймера программа ждала бы, пока его не закроют.
+    """
     global _restart_timer, _fallback
     if _restart_timer is not None:
         _restart_timer.cancel()
         _restart_timer = None
-    if _fallback is not None:
+    if _fallback is not None and not keep_exit:
         _fallback.cancel()
         _fallback = None
 
@@ -585,8 +591,37 @@ def maybe_auto_install(_found: dict | None = None) -> bool:
     if ok:
         log.info("автообновление: запускаю установку версии %s", offered)
     else:
+        _auto_attempted_version = None  # установка и не начиналась — попробуем, когда программа освободится
         log.info("автообновление пропущено (%s): %s", offered, msg)
     return ok
+
+
+def start_auto_install() -> None:
+    """Каждые 10 минут пробует поставить найденную версию, и страница для этого не нужна.
+
+    GitHub отвечает раз в 6 часов. Если тогда шло скачивание, следующая попытка была бы только
+    через 6 часов — у кого программа качает часами, тот не обновился бы никогда.
+    """
+    global _auto_stop
+    stop_auto_install()
+    stop = _auto_stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(AUTO_EVERY_SEC):
+            try:
+                if os.environ.get("YADISK_DEMO") != "1" and config.get_settings().get("auto_update"):
+                    updates.snapshot()  # прошло 6 часов — спросит GitHub
+                    maybe_auto_install()
+            except Exception as e:  # ошибка одной попытки не отменяет следующих
+                log.warning("автообновление: %s: %s", type(e).__name__, e)
+
+    threading.Thread(target=loop, name="auto-update", daemon=True).start()
+
+
+def stop_auto_install() -> None:
+    """Программу закрывают: обновление уже не начнётся."""
+    if _auto_stop is not None:
+        _auto_stop.set()
 
 
 updates.set_on_found(maybe_auto_install)
