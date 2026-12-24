@@ -76,6 +76,21 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # README и программа ссылаются на releases/latest/download/yadisk_backup-main.zip, поэтому ZIP
+      # есть у последнего релиза всегда — и у вышедшего до того, как его стали прикладывать
+      - name: Give the latest release its ZIP
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LATEST=$(gh release view --json tagName,assets \
+            --jq 'select(all(.assets[]; .name != "yadisk_backup-main.zip")).tagName')
+          if [ -n "$LATEST" ]; then
+            git fetch -q --depth 1 origin "refs/tags/$LATEST:refs/tags/$LATEST"
+            git archive --format=zip --prefix=yadisk_backup-main/ -o yadisk_backup-main.zip "$LATEST"
+            gh release upload "$LATEST" yadisk_backup-main.zip
+          fi
+
   checks:
     name: CI
     needs: version
@@ -108,14 +123,19 @@ jobs:
             git push origin "$TAG"
           fi
 
+          # Программа одним файлом: его ставит кнопка «Обновить программу» (webapp/updates.py, ZIP_NAME).
+          # gh сначала прикладывает файл к черновику и только потом публикует релиз
+          ZIP="$RUNNER_TEMP/yadisk_backup-main.zip"
+          git archive --format=zip --prefix=yadisk_backup-main/ -o "$ZIP" "$TAG"
+
           # Описание, написанное заранее: первая строка — заголовок, остальное — текст выпуска
           NOTES="docs/releases/$TAG.md"
           if [ -f "$NOTES" ]; then
             tail -n +2 "$NOTES" > "$RUNNER_TEMP/notes.md"
-            gh release create "$TAG" \
+            gh release create "$TAG" "$ZIP" \
               --title "$(head -n 1 "$NOTES" | sed 's/^# *//')" \
               --notes-file "$RUNNER_TEMP/notes.md" \
               --latest
           else
-            gh release create "$TAG" --title "$TAG" --generate-notes --latest
+            gh release create "$TAG" "$ZIP" --title "$TAG" --generate-notes --latest
           fi

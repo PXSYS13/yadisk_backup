@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 import utils
+import webapp.selfupdate as su
+from webapp import updates
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -118,6 +120,50 @@ def test_release_uses_the_post_written_in_advance(tmp_path, written):
         assert (tmp_path / "sent.md").read_text(encoding="utf-8").strip() == "Текст $HOME выпуска"
     else:
         assert title == "v9.9.9" and "--generate-notes" in args
+
+
+@pytest.mark.parametrize("step,command", [("Publish release if missing", "create"),
+                                          ("Give the latest release its ZIP", "upload")])
+def test_release_carries_the_zip_that_the_update_installs(tmp_path, step, command):
+    """Шаги release.yml, выполненные по-настоящему: git настоящий, подменён только gh."""
+    bash = _bash()
+    if not bash or not shutil.which("git"):
+        pytest.skip("нет bash или git")
+    (tmp_path / "gitconfig").write_text("[user]\nname = t\nemail = t@example.com\n", encoding="utf-8")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
+           "TAG": "v9.9.9", "LATEST_WITHOUT_ZIP": "v9.9.9" if command == "upload" else "",
+           "RUNNER_TEMP": tmp_path.as_posix()}
+
+    def git(*args, cwd):
+        subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, timeout=60)
+
+    origin, work = tmp_path / "origin", tmp_path / "work"
+    for name in su.REQUIRED_FILES:
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        (origin / name).write_text('APP_VERSION = "9.9.9"\n', encoding="utf-8")
+    git("init", "-q", cwd=origin)
+    git("add", "-A", cwd=origin)
+    git("commit", "-qm", "release", cwd=origin)
+    if command == "upload":
+        git("tag", "v9.9.9", cwd=origin)
+    # Как actions/checkout: метки прежних релизов в рабочую копию не попадают
+    git("clone", "-q", "--no-tags", "--depth", "1", origin.as_uri(), str(work), cwd=tmp_path)
+
+    block = _workflow("release.yml").split(f"- name: {step}")[1].split("run: |\n")[1]
+    (work / "step.sh").write_text(textwrap.dedent(block.split("\n  checks:\n")[0]), encoding="utf-8", newline="\n")
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    gh.write_text('#!/bin/sh\nif [ "$2" = view ]; then [ -n "$LATEST_WITHOUT_ZIP" ] && echo "$LATEST_WITHOUT_ZIP"; '
+                  'exit; fi\nprintf "%s\\n" "$@" > args.txt\n'
+                  'for a in "$@"; do case "$a" in *.zip) cp "$a" sent.zip;; esac; done\n', encoding="utf-8", newline="\n")
+    gh.chmod(0o755)
+    r = subprocess.run([bash, "-c", 'PATH="$PWD/../bin:$PATH" exec bash -e step.sh'], cwd=work, env=env,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    assert r.returncode == 0, r.stderr
+    args = (work / "args.txt").read_text(encoding="utf-8").splitlines()
+    assert args[:3] == ["release", command, "v9.9.9"] and Path(args[3]).name == updates.ZIP_NAME
+    # Архив из релиза проходит те же проверки, что и перед установкой у человека
+    assert su.check_archive(work / "sent.zip", "9.9.8", expect="9.9.9").version == "9.9.9"
 
 
 def test_post_of_this_version_is_fit_to_publish():

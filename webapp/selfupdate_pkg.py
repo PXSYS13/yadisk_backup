@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import logging
 import os
@@ -38,7 +39,9 @@ log = logging.getLogger("webui")
 
 ZIP_URL = f"https://github.com/{updates.REPO}/archive/refs/heads/main.zip"
 ZIP_TOP = "yadisk_backup-main"
-GITHUB_HOSTS = ("github.com", "codeload.github.com")
+# С github.com архивы тега перенаправляются на codeload, а файлы релиза — на githubusercontent
+GITHUB_HOSTS = ("github.com", "codeload.github.com", "release-assets.githubusercontent.com",
+                "objects.githubusercontent.com")
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 # Сейчас архив ~1 МБ, распакованный ~3 МБ: потолки с запасом, но архив-бомбу не пропустят
 MAX_ZIP_BYTES = 30 * 1024 * 1024
@@ -96,6 +99,17 @@ class UpdateError(Exception):
         super().__init__(text)
         self.text = text
         self.rolled_back = rolled_back
+
+
+class NotDelivered(UpdateError):
+    """GitHub не отдал архив: можно попробовать другой его адрес."""
+
+
+@dataclass
+class Source:
+    url: str
+    top: str  # верхняя папка в архиве
+    sha256: str | None = None  # контрольная сумма, которую назвал GitHub
 
 
 @dataclass
@@ -176,11 +190,12 @@ def _mb(n: int) -> str:
 
 def download_zip(url: str, dest: Path, progress=None, *, session=None, max_bytes: int = MAX_ZIP_BYTES,
                  deadline_sec: float = DOWNLOAD_DEADLINE_SEC, clock=time.monotonic,
-                 zip_url: str = ZIP_URL) -> int:
+                 zip_url: str = ZIP_URL, sha256: str | None = None) -> int:
     """Скачивает архив в dest и возвращает его размер; любая беда — UpdateError с понятным текстом.
 
     Только https с GitHub (и локальный http для тестов), каждое перенаправление
     проверяется заново. Не больше max_bytes и не дольше deadline_sec на весь архив.
+    Архив не пришёл — NotDelivered; пришёл не тот (sha256) — просто UpdateError.
     """
     extra = None if url == zip_url else (urlsplit(url).hostname or "").lower() or None
     http = session or requests.Session()
@@ -190,15 +205,15 @@ def download_zip(url: str, dest: Path, progress=None, *, session=None, max_bytes
     try:
         for _hop in range(MAX_REDIRECTS + 1):
             if not _allowed_url(url, extra):
-                raise UpdateError(f"Архив предлагают скачать с чужого адреса ({urlsplit(url).hostname or url}). "
-                                  f"Обновление отменено. {UNCHANGED}")
+                raise NotDelivered(f"Архив предлагают скачать с чужого адреса ({urlsplit(url).hostname or url}). "
+                                   f"Обновление отменено. {UNCHANGED}")
             with http.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False,
                           headers={"User-Agent": f"yadisk_backup/{utils.APP_VERSION}"}) as r:
                 if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
                     url = urljoin(url, r.headers["Location"])
                     continue
                 if r.status_code != 200:
-                    raise UpdateError(f"GitHub ответил ошибкой {r.status_code}. Попробуйте позже. {UNCHANGED}")
+                    raise NotDelivered(f"GitHub ответил ошибкой {r.status_code}. Попробуйте позже. {UNCHANGED}")
                 try:
                     total = int(r.headers.get("Content-Length") or 0) or None
                 except ValueError:
@@ -206,6 +221,7 @@ def download_zip(url: str, dest: Path, progress=None, *, session=None, max_bytes
                 if total and total > max_bytes:
                     raise UpdateError(too_big)
                 got = 0
+                digest = hashlib.sha256()
                 with open(dest, "wb") as f:
                     for chunk in r.iter_content(64 * 1024):
                         if not chunk:
@@ -214,21 +230,27 @@ def download_zip(url: str, dest: Path, progress=None, *, session=None, max_bytes
                         if got > max_bytes:
                             raise UpdateError(too_big)
                         if clock() > deadline:
-                            raise UpdateError("GitHub отдаёт архив слишком медленно. Попробуйте позже. "
-                                              + UNCHANGED)
+                            raise NotDelivered("GitHub отдаёт архив слишком медленно. Попробуйте позже. "
+                                               + UNCHANGED)
                         f.write(chunk)
+                        digest.update(chunk)
                         if progress:
                             progress(got, total)
                 if not got:
-                    raise UpdateError(f"GitHub прислал пустой ответ. Попробуйте позже. {UNCHANGED}")
+                    raise NotDelivered(f"GitHub прислал пустой ответ. Попробуйте позже. {UNCHANGED}")
+                if sha256 is not None and digest.hexdigest() != sha256:
+                    log.warning("обновление: SHA-256 архива %s, а GitHub назвал %s", digest.hexdigest(), sha256)
+                    raise UpdateError("Скачанный архив отличается от того, что выложен на GitHub: он повредился "
+                                      f"или его подменили по дороге. Обновление отменено. {UNCHANGED} "
+                                      "Попробуйте ещё раз.")
                 return got
-        raise UpdateError(f"GitHub слишком долго перенаправлял на архив. Попробуйте позже. {UNCHANGED}")
+        raise NotDelivered(f"GitHub слишком долго перенаправлял на архив. Попробуйте позже. {UNCHANGED}")
     except UpdateError:
         raise
     except requests.exceptions.RequestException as e:
         log.warning("обновление: не скачалось: %s", e)
-        raise UpdateError("Не удалось скачать новую версию: GitHub не ответил "
-                          f"({e.__class__.__name__}). Проверьте интернет и попробуйте ещё раз. {UNCHANGED}") from None
+        raise NotDelivered("Не удалось скачать новую версию: GitHub не ответил "
+                           f"({e.__class__.__name__}). Проверьте интернет и попробуйте ещё раз. {UNCHANGED}") from None
     except OSError as e:
         raise UpdateError(f"Не удалось сохранить архив во временную папку ({_os_text(e)}). {UNCHANGED}") from None
     finally:

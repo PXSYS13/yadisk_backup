@@ -96,6 +96,27 @@ def test_fetch_latest_reads_tag_and_release_page(monkeypatch):
     assert updates.fetch_latest("https://example.test/latest") == {"version": "2.8.0", "url": updates.RELEASES_PAGE}
 
 
+def test_fetch_latest_finds_the_program_among_release_files(monkeypatch):
+    """ZIP релиза годится, только если GitHub назвал его контрольную сумму. Странный список файлов не мешает
+    узнать о новой версии."""
+    url = "https://github.com/PXSYS13/yadisk_backup/releases/download/v2.8.0/yadisk_backup-main.zip"
+    good = {"name": "yadisk_backup-main.zip", "browser_download_url": url, "digest": "sha256:" + "ab" * 32}
+
+    def found(assets):
+        answer = _Resp(200, {"tag_name": "v2.8.0", "html_url": PAGE, "assets": assets})
+        monkeypatch.setattr(updates.requests, "get", lambda url, **kw: answer)
+        release = updates.fetch_latest("https://example.test/latest")
+        assert release["version"] == "2.8.0" and release["url"] == PAGE
+        return release.get("zip")
+
+    assert found([{"name": "notes.txt"}, good]) == {"url": url, "sha256": "ab" * 32}
+    for bad in (None, {}, "zip", [], [None, 1], [{**good, "name": "other.zip"}], [{**good, "digest": None}],
+                [{**good, "digest": "sha256:abab"}], [{**good, "digest": "sha512:" + "ab" * 32}],
+                [{**good, "browser_download_url": None}],
+                [{**good, "browser_download_url": "https://example.com/yadisk_backup-main.zip"}]):
+        assert found(bad) is None, bad
+
+
 def test_fetch_latest_is_silent_on_any_failure(monkeypatch):
     answer = {}
 

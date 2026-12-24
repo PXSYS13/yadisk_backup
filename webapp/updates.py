@@ -29,11 +29,15 @@ REPO = "PXSYS13/yadisk_backup"
 RELEASES_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 # Запасная ссылка «Что нового», если GitHub прислал странную страницу релиза
 RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
+# Программа одним файлом: release.yml прикладывает его к каждому релизу. По числу скачиваний этого файла
+# автор видит, сколько людей пользуется программой, и ей не нужно ничего о себе сообщать
+ZIP_NAME = "yadisk_backup-main.zip"
 CHECK_EVERY_SEC = 6 * 3600
 FETCH_TIMEOUT = (3, 5)
 # Обычно ответ — несколько КБ; описание релиза бывает до 125 000 знаков, по-русски это до 250 КБ
 MAX_BYTES = 512 * 1024
 
+_SHA256_RE = re.compile(r"sha256:([0-9a-f]{64})")
 _VERSION_RE = re.compile(r"v?(\d{1,6})\.(\d{1,6})(?:\.(\d{1,6}))?")
 
 _lock = threading.Lock()
@@ -64,9 +68,22 @@ def is_newer(latest, current) -> bool:
     return a is not None and b is not None and a > b
 
 
+def _release_zip(assets) -> dict | None:
+    """ZIP программы среди файлов релиза: {"url", "sha256"}; None — его нет или GitHub не назвал его хеш."""
+    for asset in assets if isinstance(assets, list) else []:
+        if not isinstance(asset, dict) or asset.get("name") != ZIP_NAME:
+            continue
+        url = str(asset.get("browser_download_url"))
+        digest = _SHA256_RE.fullmatch(str(asset.get("digest")))
+        if digest and url.startswith(f"https://github.com/{REPO}/releases/download/"):
+            return {"url": url, "sha256": digest.group(1)}
+    return None
+
+
 def fetch_latest(url: str | None = None) -> dict | None:
     """Последний релиз на GitHub: {"version": "2.8.0", "url": страница релиза} или None.
 
+    Если к релизу приложен ZIP программы, в ответе есть и "zip": {"url", "sha256"}.
     None — нет сети, ответ не 200 (в том числе лимит запросов GitHub), слишком большой,
     не JSON или без номера версии. Проверка необязательная, поэтому ни одна ошибка
     отсюда не выходит.
@@ -94,15 +111,24 @@ def fetch_latest(url: str | None = None) -> dict | None:
     page = data.get("html_url")
     if not isinstance(page, str) or not page.startswith(f"https://github.com/{REPO}/releases/"):
         page = RELEASES_PAGE
-    return {"version": "%d.%d.%d" % version, "url": page}
+    found = {"version": "%d.%d.%d" % version, "url": page}
+    program = _release_zip(data.get("assets"))
+    if program:
+        found["zip"] = program
+    return found
+
+
+def offered() -> dict | None:
+    """Последний релиз (как в fetch_latest), если он новее нашей версии, иначе None. GitHub не спрашивает."""
+    with _lock:
+        latest = _state["latest"]
+    return latest if update_info(latest) else None
 
 
 def offered_version() -> str | None:
     """Версия последнего релиза, если она новее нашей (из памяти, без запроса к GitHub), иначе None."""
-    with _lock:
-        latest = _state["latest"]
-    info = update_info(latest)
-    return info["latest"] if info else None
+    release = offered()
+    return release["version"] if release else None
 
 
 def update_info(latest: dict | None, current: str | None = None) -> dict | None:
