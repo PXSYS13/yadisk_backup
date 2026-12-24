@@ -43,7 +43,9 @@ from webapp.selfupdate_pkg import (  # noqa: F401 — реэкспорт пуб�
     ZIP_TOP,
     ZIP_URL,
     Change,
+    NotDelivered,
     Release,
+    Source,
     UpdateError,
     _allowed_url,
     _backup_sort_key,
@@ -134,12 +136,12 @@ _auto_stop: threading.Event | None = None  # остановить поток а�
 
 
 def download_zip(url: str, dest: Path, progress=None, *, session=None, max_bytes: int | None = None,
-                 deadline_sec: float | None = None, clock=time.monotonic) -> int:
+                 deadline_sec: float | None = None, clock=time.monotonic, sha256: str | None = None) -> int:
     return selfupdate_pkg.download_zip(
         url, dest, progress=progress, session=session,
         max_bytes=MAX_ZIP_BYTES if max_bytes is None else max_bytes,
         deadline_sec=DOWNLOAD_DEADLINE_SEC if deadline_sec is None else deadline_sec,
-        clock=clock, zip_url=ZIP_URL,
+        clock=clock, zip_url=ZIP_URL, sha256=sha256,
     )
 
 
@@ -323,10 +325,11 @@ def start_install() -> tuple[bool, str]:
         if not info["ok"]:
             return False, info["why"]
         test_url = (_TEST_UPDATE_URL or "").strip()
-        offered = None if test_url else updates.offered_version()
+        offered = None if test_url else updates.offered()
         if not test_url and offered is None:
             return False, NO_OFFER_TEXT
-        url, top = (test_url, ZIP_TOP) if test_url else release_source(offered)
+        sources = release_sources(offered) if offered else [Source(test_url, ZIP_TOP)]
+        expect = offered["version"] if offered else None
         pre_busy = busy_text([], rescue_mod.rescue.is_running(), _upload_running(), _people_running())
         if pre_busy:
             return False, pre_busy
@@ -339,19 +342,49 @@ def start_install() -> tuple[bool, str]:
             return False, post_busy
         _job = _new_job()
         try:
-            _thread = threading.Thread(target=_run, args=(url, cfg.get("download_dir"), top, offered),
+            _thread = threading.Thread(target=_run, args=(sources, cfg.get("download_dir"), expect),
                                        name="self-update", daemon=True)
             _thread.start()
         except RuntimeError:
             _job = None
             tm.unfreeze()
             return False, "Не получилось начать обновление — попробуйте ещё раз"
-    log.info("обновление: начинаю (у нас %s, архив %s)", utils.APP_VERSION, url)
+    log.info("обновление: начинаю (у нас %s, архив %s)", utils.APP_VERSION, sources[0].url)
     return True, "Обновляю программу — это займёт около минуты"
+
+
+def release_sources(offered: dict) -> list[Source]:
+    """Где взять новую версию: ZIP релиза, а если его нет или GitHub его не отдаёт — архив того же тега."""
+    url, top = release_source(offered["version"])
+    sources = [Source(url, top)]
+    program = offered.get("zip")
+    if program:
+        sources.insert(0, Source(program["url"], ZIP_TOP, program["sha256"]))
+    return sources
 
 
 def _download_progress(got: int, total: int | None) -> None:
     _set(detail=f"{_mb(got)} из {_mb(total)}" if total else _mb(got))
+
+
+def _download(sources: list[Source], dest: Path) -> str:
+    """Скачивает архив и возвращает имя его верхней папки.
+
+    Следующий адрес — только если по этому архив не пришёл. Архив с чужой контрольной суммой
+    другим не заменяем: человек должен узнать, что ему прислали не то.
+    """
+    for source in sources[:-1]:
+        try:
+            return _download_from(source, dest)
+        except NotDelivered as e:
+            log.warning("обновление: не скачалось с %s (%s) — беру запасной архив", source.url, e.text)
+    return _download_from(sources[-1], dest)
+
+
+def _download_from(source: Source, dest: Path) -> str:
+    size = download_zip(source.url, dest, progress=_download_progress, sha256=source.sha256)
+    log.info("обновление: архив скачан, %d байт", size)
+    return source.top
 
 
 def _check_writable(project: Path) -> None:
@@ -365,7 +398,7 @@ def _check_writable(project: Path) -> None:
                           f"или обновите вручную. {UNCHANGED}") from None
 
 
-def _run(url: str, download_dir: str | None, top: str = ZIP_TOP, expect: str | None = None) -> None:
+def _run(sources: list[Source], download_dir: str | None, expect: str | None = None) -> None:
     tmp: Path | None = None
     try:
         project = paths.PROJECT
@@ -375,8 +408,7 @@ def _run(url: str, download_dir: str | None, top: str = ZIP_TOP, expect: str | N
         except OSError as e:
             raise UpdateError(f"Не удалось создать временную папку для архива ({_os_text(e)}). {UNCHANGED}") from None
         zip_path = tmp / "main.zip"
-        size = download_zip(url, zip_path, progress=_download_progress)
-        log.info("обновление: архив скачан, %d байт", size)
+        top = _download(sources, zip_path)
         _step("check")
         release = check_archive(zip_path, top=top, expect=expect)
         _set(to=release.version)

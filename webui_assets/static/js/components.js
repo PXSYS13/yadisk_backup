@@ -290,7 +290,7 @@
 
   // ── Новая версия программы. /api/status.update — вышла ли она и можно ли поставить её
   //    кнопкой (install), update_job — как идёт обновление, updated — только что обновились ──
-  App.UPDATE_ZIP_URL = 'https://github.com/PXSYS13/yadisk_backup/archive/refs/heads/main.zip';
+  App.UPDATE_ZIP_URL = 'https://github.com/PXSYS13/yadisk_backup/releases/latest/download/yadisk_backup-main.zip';
   const RELEASES_URL = 'https://github.com/PXSYS13/yadisk_backup/releases/latest';
   // Помнит одну версию: скрытую плашку или уже показанное «Программа обновлена».
   // Без хранилища (приватный режим) помнит до перезагрузки страницы

@@ -2,6 +2,7 @@
 откат при сбое, перезапуск и отказы, пока что-то качается/загружается/сортируется."""
 
 import errno
+import hashlib
 import json
 import os
 import stat
@@ -30,6 +31,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OLD = "3.0.0"
 NEW = "3.1.0"
 BACKUP = f"{su.BACKUP_DIRNAME}/{OLD}_20261019-213005"
+RELEASE_ZIP = f"https://github.com/PXSYS13/yadisk_backup/releases/download/v{NEW}/yadisk_backup-main.zip"
+TAG_ZIP = f"https://github.com/PXSYS13/yadisk_backup/archive/refs/tags/v{NEW}.zip"
 
 _BASE = {
     "webui.py": "from utils import APP_VERSION\n",
@@ -189,6 +192,18 @@ def test_download_errors_are_plain_russian(tmp_path):
         su.download_zip(su.ZIP_URL, tmp_path / "a.zip", session=loop)
     with pytest.raises(su.UpdateError, match="пустой ответ"):
         su.download_zip(su.ZIP_URL, tmp_path / "a.zip", session=FakeSession({su.ZIP_URL: FakeResp(200, b"")}))
+
+
+def test_download_compares_the_checksum(tmp_path):
+    body = b"PK" + os.urandom(100_000)
+    storage = "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=x"
+    routes = {RELEASE_ZIP: FakeResp(302, headers={"Location": storage}), storage: FakeResp(200, body)}
+    right = hashlib.sha256(body).hexdigest()
+    assert su.download_zip(RELEASE_ZIP, tmp_path / "a.zip", session=FakeSession(routes), sha256=right) == len(body)
+    with pytest.raises(su.UpdateError, match="отличается от того, что выложен") as e:
+        su.download_zip(RELEASE_ZIP, tmp_path / "b.zip", session=FakeSession(routes), sha256="0" * 64)
+    assert "Программа не изменилась" in e.value.text
+    assert not isinstance(e.value, su.NotDelivered)  # запасной архив вместо подменённого не берём
 
 
 # ── Тот ли это архив ──
@@ -1343,6 +1358,63 @@ def test_install_downloads_the_offered_release(app_dir, monkeypatch):
     assert su.start_install()[0]
     _finish()
     assert seen == ["https://github.com/PXSYS13/yadisk_backup/archive/refs/tags/v3.1.0.zip"]
+
+
+@pytest.fixture
+def release_with_zip(app_dir, tmp_path, monkeypatch):
+    """Вышел релиз NEW с ZIP программы. routes — что GitHub отвечает по каждому адресу, calls — куда обращались."""
+    body = make_zip(tmp_path / "release.zip", program(NEW)).read_bytes()
+    source = make_zip(tmp_path / "tag.zip", program(NEW), top=f"yadisk_backup-{NEW}").read_bytes()
+    monkeypatch.setattr(su, "release_source", su.selfupdate_pkg.release_source)
+    monkeypatch.setitem(webapp.updates._state, "latest", {
+        "version": NEW, "url": webapp.updates.RELEASES_PAGE,
+        "zip": {"url": RELEASE_ZIP, "sha256": hashlib.sha256(body).hexdigest()}})
+    github = FakeSession({RELEASE_ZIP: FakeResp(200, body), TAG_ZIP: FakeResp(200, source)})
+    github.close = lambda: None
+    monkeypatch.setattr(requests, "Session", lambda: github)
+    return github
+
+
+def test_update_installs_the_zip_of_the_release(release_with_zip, app_dir):
+    assert su.start_install()[0]
+    job = _finish()
+    assert job["state"] == "restart_manual" and job["to"] == NEW, job["error"]
+    assert (app_dir / "utils.py").read_bytes() == program(NEW)["utils.py"]
+    assert release_with_zip.calls == [RELEASE_ZIP]
+
+
+@pytest.mark.parametrize("answer", [
+    FakeResp(404), FakeResp(200, b""), FakeResp(302, headers={"Location": "https://evil.example/main.zip"}),
+    requests.ConnectionError("release-assets.githubusercontent.com не открывается"),
+])
+def test_tag_archive_is_the_spare_one(release_with_zip, app_dir, answer):
+    """Хранилище файлов релиза у части провайдеров не открывается — тогда обновляемся по-старому."""
+    release_with_zip.routes[RELEASE_ZIP] = answer
+    assert su.start_install()[0]
+    job = _finish()
+    assert job["state"] == "restart_manual" and job["to"] == NEW, job["error"]
+    assert (app_dir / "utils.py").read_bytes() == program(NEW)["utils.py"]
+    assert release_with_zip.calls == [RELEASE_ZIP, TAG_ZIP]
+
+
+def test_zip_with_a_wrong_checksum_is_not_installed(release_with_zip, app_dir, tmp_path):
+    before = snapshot(app_dir)
+    fake = make_zip(tmp_path / "fake.zip", program(NEW) | {"webapp/evil.py": b"x = 1\n"}).read_bytes()
+    release_with_zip.routes[RELEASE_ZIP] = FakeResp(200, fake)
+    assert su.start_install()[0]
+    job = _finish()
+    assert job["state"] == "failed" and job["rolled_back"] and "отличается от того" in job["error"]
+    assert release_with_zip.calls == [RELEASE_ZIP]
+    assert snapshot(app_dir) == before and webapp.tasks.tm.frozen() is None
+
+
+def test_no_internet_is_reported_once_both_archives_failed(release_with_zip, app_dir):
+    before = snapshot(app_dir)
+    release_with_zip.routes = dict.fromkeys((RELEASE_ZIP, TAG_ZIP), requests.ConnectionError("нет сети"))
+    assert su.start_install()[0]
+    job = _finish()
+    assert job["state"] == "failed" and "Проверьте интернет" in job["error"]
+    assert release_with_zip.calls == [RELEASE_ZIP, TAG_ZIP] and snapshot(app_dir) == before
 
 
 def test_install_waits_until_the_release_is_known(app_dir, monkeypatch):

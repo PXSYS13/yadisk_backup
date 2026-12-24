@@ -45,7 +45,7 @@
 
 ## Шаг 1. Скачайте программу
 
-1. Нажмите ссылку: **[скачать программу (ZIP-архив)](https://github.com/PXSYS13/yadisk_backup/archive/refs/heads/main.zip)**.
+1. Нажмите ссылку: **[скачать программу (ZIP-архив)](https://github.com/PXSYS13/yadisk_backup/releases/latest/download/yadisk_backup-main.zip)**.
 2. Браузер сохранит файл **yadisk_backup-main.zip** в папку «Загрузки».
 
 Это архив, внутри — папка с программой. В систему ничего не устанавливается.

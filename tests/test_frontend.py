@@ -923,7 +923,7 @@ def test_update_banner_button_steps_and_restart(monkeypatch):
     # Кнопкой нельзя (копия из git) — по-старому, архив вручную и причина
     git = out["git"]["home"]
     assert "update-install" not in git and "git pull" in git
-    assert 'href="https://github.com/PXSYS13/yadisk_backup/archive/refs/heads/main.zip"' in git
+    assert 'href="https://github.com/PXSYS13/yadisk_backup/releases/latest/download/yadisk_backup-main.zip"' in git
     assert "поверх старой папки" in git and "прогресс скачивания сохранятся" in git
     # Пока нужно действие — плашки о версии нет; новой версии нет — тоже
     assert out["action"]["home"] == "" and out["none"]["home"] == "" and out["none"]["help"] == ""
