@@ -29,6 +29,37 @@ def test_start_bat_delegates_cleanly_to_webui_bat():
     assert "powershell" not in text.lower() and "curl" not in text.lower()
 
 
+def test_launchers_portable_mode_keeps_runtime_in_app_folder():
+    """Маркер .portable переключает uv-кэш, Python и venv в папку программы (портативный режим).
+
+    Лаунчеры читают его до uv sync, поэтому в портативном режиме ничего не оседает
+    в профиле пользователя, у каждой ОС своё окружение в .uv/venv-*, и папку можно
+    переносить между компьютерами с разными ОС (Windows / macOS / Linux).
+    """
+    bat = (ROOT / "webui.bat").read_text(encoding="ascii")
+    sh = (ROOT / "webui.sh").read_text(encoding="utf-8")
+    assert 'if exist ".portable" (' in bat
+    assert r'set "UV_CACHE_DIR=%~dp0.uv\cache"' in bat
+    assert r'set "UV_PYTHON_INSTALL_DIR=%~dp0.uv\python"' in bat
+    assert r'set "UV_PYTHON_PREFERENCE=only-managed"' in bat
+    assert r'set "UV_PROJECT_ENVIRONMENT=%~dp0.uv\venv-windows"' in bat
+    assert '[ -f .portable ]' in sh
+    assert 'export UV_CACHE_DIR="$(pwd)/.uv/cache"' in sh
+    assert 'export UV_PYTHON_INSTALL_DIR="$(pwd)/.uv/python"' in sh
+    assert 'export UV_PYTHON_PREFERENCE="only-managed"' in sh
+    assert 'export UV_PROJECT_ENVIRONMENT="$(pwd)/.uv/venv-${os_name}-${arch_name}"' in sh
+    assert "pyvenv.cfg" in bat
+    assert "pyvenv.cfg" in sh
+    assert "bin/python" in sh
+    # Вспомогательные лаунчеры (stats/watch) находят тот же uv-кэш, Python и venv
+    for name in ("tools/stats.bat", "tools/watch.bat"):
+        helper = (ROOT / name).read_text(encoding="ascii")
+        assert r'set "UV_CACHE_DIR=%~dp0..\.uv\cache"' in helper
+        assert r'set "UV_PYTHON_INSTALL_DIR=%~dp0..\.uv\python"' in helper
+        assert r'set "UV_PYTHON_PREFERENCE=only-managed"' in helper
+        assert r'set "UV_PROJECT_ENVIRONMENT=%~dp0..\.uv\venv-windows"' in helper
+
+
 @pytest.mark.parametrize("name", ["webui.sh", "webui.command"])
 def test_unix_launchers_are_lf_with_shebang(name):
     data = (ROOT / name).read_bytes()
@@ -436,3 +467,14 @@ def test_uv_lock_has_wheels_for_pinned_python_on_all_desktop_platforms():
             for pkg in legacy_av
             for w in pkg.get("wheels", [])
         ), f"people-legacy av должен содержать {arch} wheel для Python 3.12"
+
+
+def test_launchers_handle_nosymlink_filesystems():
+    """На файловых системах без симлинков (exFAT/FAT32 на USB/Ventoy) venv выносится на хост."""
+    sh = (ROOT / "webui.sh").read_text(encoding="utf-8")
+    bat = (ROOT / "webui.bat").read_text(encoding="ascii")
+    assert "CAN_SYMLINK" in sh
+    assert 'UV_LINK_MODE="copy"' in sh
+    assert "yadisk_backup/venvs" in sh
+    assert "rm -rf .venv" in sh
+    assert 'if exist ".venv" if not exist ".venv\\Scripts\\python.exe"' in bat

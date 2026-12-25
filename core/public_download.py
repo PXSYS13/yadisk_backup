@@ -94,6 +94,7 @@ from utils import (  # noqa: E402
     previews_enabled,
     remove_quiet,
     repair_env_file,
+    resolve_download_dir,
     resolve_local_path,
     retry_every_sec,
     sanitize_component,
@@ -1473,7 +1474,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_add(conn, args.add)
         if args.status:
             return cmd_status(conn)
-        download_dir = (os.getenv("DOWNLOAD_DIR") or str(PROJECT / "downloads")).strip()
+        download_dir = resolve_download_dir(os.getenv("DOWNLOAD_DIR"), PROJECT)
         target = os.path.join(download_dir, LINKS_DIRNAME)
         try:
             ensure_dir(to_long_path(target))

@@ -77,6 +77,7 @@ from utils import (  # noqa: E402
     keep_awake,
     plural,
     repair_env_file,
+    resolve_download_dir,
     retry_every_sec,
     safe_int,
     to_disk_path,
@@ -148,8 +149,7 @@ def load_config(require_token: bool = True) -> dict:
         )
 
     token = os.getenv("YA_DISK_TOKEN", "").strip()
-    # Пустая строка «DOWNLOAD_DIR=» в .env — тоже «папка по умолчанию», а не папка с пустым именем
-    download_dir = os.getenv("DOWNLOAD_DIR", "").strip() or str(PROJECT_DIR / "downloads")
+    download_dir = resolve_download_dir(os.getenv("DOWNLOAD_DIR"), PROJECT_DIR)
     max_workers = safe_int(os.getenv("MAX_WORKERS"), default=4, min_val=1, max_val=16)
     log_level = os.getenv("LOG_LEVEL", "INFO").strip() or "INFO"
 

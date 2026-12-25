@@ -44,6 +44,7 @@ _BASE = {
 # Данные человека в папке программы: обновление обязано оставить их байт в байт
 USER_DATA = {
     ".env": b"YA_DISK_TOKEN='y0_secret'\nDOWNLOAD_DIR='D:\\\\backup'\n",
+    ".portable": b"",
     "cookies.json": b"[]",
     "cookies.json.tmp": b"[]",
     "upload_unlim_config.json": b'{"source_dir": "D:/photos"}',
@@ -329,7 +330,7 @@ def test_damaged_file_in_the_archive_is_caught_on_unpacking(tmp_path):
 
 
 @pytest.mark.parametrize("rel", [
-    ".env", ".env.local", "cookies.json", "cookies_old.json", "cookies.json.tmp",
+    ".env", ".env.local", ".portable", "cookies.json", "cookies_old.json", "cookies.json.tmp",
     "upload_unlim_config.json", "people_sorter_config.json",
     "state.db", "state.db-wal", "state.db-shm",
     "unlim_state.db-journal", "links_state.db", "upload_unlim_state.db", "people_sorter.db",
@@ -382,7 +383,7 @@ def test_no_file_of_the_repository_is_skipped_by_the_update():
 def test_plan_skips_user_data_even_if_the_archive_has_it(tmp_path):
     project = make_tree(tmp_path / "app", program(OLD) | USER_DATA | {"files/mine.txt": b"mine"})
     evil = {name: b"EVIL" for name in (
-        ".env", "cookies.json", "cookies.json.tmp", "upload_unlim_config.json", "people_sorter_config.json",
+        ".env", ".portable", "cookies.json", "cookies.json.tmp", "upload_unlim_config.json", "people_sorter_config.json",
         "state.db", "logs/x.log", "downloads/y.txt", ".uv/uv.exe", ".models/a.onnx", ".cache/1.jpg",
         "files/mine.txt", ".venv/pyvenv.cfg",
     )}

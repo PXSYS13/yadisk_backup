@@ -1,5 +1,6 @@
 """Тесты санитизации путей — главная защита от записи мимо DOWNLOAD_DIR."""
 
+import os
 import sqlite3
 import threading
 from contextlib import closing
@@ -12,6 +13,7 @@ from utils import (
     human_bytes,
     human_duration,
     human_duration_ru,
+    resolve_download_dir,
     sanitize_component,
     sanitize_remote_path,
     sqlite_ro_uri,
@@ -57,6 +59,25 @@ def test_empty_component():
 def test_sanitize_remote_path_strips_disk_prefix():
     assert sanitize_remote_path("disk:/foo/bar.jpg") == "foo/bar.jpg"
     assert sanitize_remote_path("/foo//bar.jpg") == "foo/bar.jpg"
+
+
+# ── DOWNLOAD_DIR: относительный путь разрешается от папки программы, а не от CWD ──
+
+def test_resolve_download_dir_defaults_to_downloads(tmp_path):
+    assert resolve_download_dir(None, tmp_path) == os.path.join(tmp_path, "downloads")
+    assert resolve_download_dir("", tmp_path) == os.path.join(tmp_path, "downloads")
+    assert resolve_download_dir("   ", tmp_path) == os.path.join(tmp_path, "downloads")
+
+
+def test_resolve_download_dir_relative_is_under_base(tmp_path):
+    assert resolve_download_dir("downloads", tmp_path) == os.path.join(tmp_path, "downloads")
+    assert resolve_download_dir("backup/data", tmp_path) == os.path.join(tmp_path, "backup", "data")
+
+
+def test_resolve_download_dir_absolute_is_kept(tmp_path):
+    target = os.path.join(tmp_path, "elsewhere")
+    assert resolve_download_dir(target, tmp_path) == target
+
 
 
 def test_sanitize_remote_path_blocks_traversal():
